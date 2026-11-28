@@ -2183,11 +2183,14 @@ fn plan_response(shared: &Shared, id: &str, rev: Option<i64>) -> Response {
     }
     let rev = rev.unwrap_or(current);
     let path = plan_file(shared, id, rev);
+    // The current page is a projection of the stored JSON. Re-render it so a
+    // layout fix reaches a plan that was written by an older binary. Older
+    // revisions stay as they were submitted.
     if rev == current {
-        if path.is_file() {
-            let _ = set_plan_relpath(shared, id, current);
-        } else if let Err(err) = publish_plan(shared, id) {
-            return fail(err);
+        if let Err(err) = publish_plan(shared, id) {
+            if !path.is_file() {
+                return fail(err);
+            }
         }
     }
     match fs::read_to_string(&path) {

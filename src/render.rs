@@ -145,7 +145,11 @@ pub fn plan_page(plan: &PlanView) -> String {
     let doc = plan_doc(plan);
     let rev = plan.plan_rev.to_string();
     let previous = match &plan.previous_url {
-        Some(url) => format!("<a href=\"{}\">r{}</a>", escape(url), plan.plan_rev - 1),
+        Some(url) => format!(
+            "<a href=\"{}\">r{}</a>",
+            escape(link_path(url)),
+            plan.plan_rev - 1
+        ),
         None => "none".to_string(),
     };
     fill(
@@ -294,7 +298,7 @@ pub fn queue_page(queue: &QueueView) -> String {
     let mut rows = String::new();
     for row in &queue.rows {
         rows.push_str("    <li><a href=\"");
-        rows.push_str(&escape(&row.url));
+        rows.push_str(&escape(link_path(&row.url)));
         rows.push_str("\"><span class=\"grow\">");
         rows.push_str(&escape(&row.title));
         rows.push_str("</span><span class=\"dim\">");
@@ -397,6 +401,18 @@ pub fn board_page(board: &BoardView) -> String {
     )
 }
 
+/// Browser links stay on the host that served the page. A tailnet URL must
+/// not send the click to this machine's loopback address.
+fn link_path(url: &str) -> &str {
+    let Some(rest) = url.split_once("://").map(|(_, rest)| rest) else {
+        return url;
+    };
+    match rest.find('/') {
+        Some(index) => &rest[index..],
+        None => url,
+    }
+}
+
 fn column_class(column: &str) -> &'static str {
     match column {
         "dropped" => "col dropped",
@@ -409,13 +425,13 @@ fn column_class(column: &str) -> &'static str {
 fn board_item_html(item: &BoardItemView) -> String {
     let mut out = String::new();
     out.push_str("<article class=\"card\">\n<h3><a href=\"");
-    out.push_str(&escape(&item.card_url));
+    out.push_str(&escape(link_path(&item.card_url)));
     out.push_str("\">");
     out.push_str(&escape(&item.title));
     out.push_str("</a></h3>\n");
     if let Some(plan) = &item.plan_url {
         out.push_str("<a class=\"plan\" href=\"");
-        out.push_str(&escape(plan));
+        out.push_str(&escape(link_path(plan)));
         out.push_str("\">plan</a>\n");
     }
     if !item.jobs.is_empty() {
@@ -709,6 +725,7 @@ mod tests {
         assert!(!html.to_ascii_lowercase().contains("<form"));
         assert!(html.contains("awaiting plan review"));
         assert!(html.contains("A &lt;b&gt;"));
+        assert!(html.contains("href=\"/i/k_abc/plan\""));
         assert!(html.contains("http://127.0.0.1:7431/i/k_abc/plan"));
         let doc = doc_json(&html);
         assert_eq!(doc["kind"], "queue");
@@ -723,9 +740,9 @@ mod tests {
             title: "Nested".into(),
             state: "awaiting_plan_review".into(),
             summary: "s".into(),
-            plan_rev: 1,
+            plan_rev: 2,
             updated_at: "2026-11-25T00:00:00Z".into(),
-            previous_url: None,
+            previous_url: Some("http://127.0.0.1:7431/i/k_abc/plan/r/1".into()),
             open_points: vec![],
             sections: vec![],
             jobs: vec![
@@ -748,6 +765,9 @@ mod tests {
         assert!(html.contains("<span class=\"chip\">container</span>"));
         assert!(html.contains("<li class=\"sub\">"));
         assert!(html.contains("padding-left: 1.25rem"));
+        assert!(html.contains("flex-direction: column"));
+        assert!(html.contains("href=\"/i/k_abc/plan/r/1\""));
+        assert!(!html.contains("href=\"http://127.0.0.1:7431/i/k_abc/plan/r/1\""));
         let doc = doc_json(&html);
         assert_eq!(doc["jobs"][1]["parent_id"], "box");
         assert!(doc["jobs"][0]["parent_id"].is_null());
@@ -826,6 +846,8 @@ mod tests {
             last = at;
         }
         assert!(html.contains("Pin &lt;walk&gt;"));
+        assert!(html.contains("href=\"/i/k_box/card\""));
+        assert!(html.contains("href=\"/i/k_box/plan\""));
         assert!(html.contains("http://127.0.0.1:7431/i/k_box/card"));
         assert!(html.contains("http://127.0.0.1:7431/i/k_box/plan"));
         assert!(html.contains("Leaf &lt;x&gt;"));
