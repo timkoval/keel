@@ -334,15 +334,22 @@ pub fn board_page(board: &BoardView) -> String {
     let mut columns = String::new();
     for column in &board.columns {
         // `dropped` stays on the board but is not an active flow step.
-        if column == "dropped" {
-            columns.push_str("<section class=\"col dropped\">\n");
-        } else {
-            columns.push_str("<section class=\"col\">\n");
-        }
-        columns.push_str("<h2>");
+        columns.push_str("<section class=\"");
+        columns.push_str(column_class(column));
+        columns.push_str("\">\n<header class=\"colhead\"><h2>");
         columns.push_str(&escape(column));
-        columns.push_str("</h2>\n");
-        for item in board.items.iter().filter(|item| item.state == *column) {
+        let rows: Vec<&BoardItemView> = board
+            .items
+            .iter()
+            .filter(|item| item.state == *column)
+            .collect();
+        columns.push_str("</h2><span class=\"n\">");
+        columns.push_str(&rows.len().to_string());
+        columns.push_str("</span></header>\n");
+        if rows.is_empty() {
+            columns.push_str("<p class=\"empty\">empty</p>\n");
+        }
+        for item in rows {
             columns.push_str(&board_item_html(item));
         }
         columns.push_str("</section>\n");
@@ -388,6 +395,15 @@ pub fn board_page(board: &BoardView) -> String {
             ("doc", &json_for_html(&doc)),
         ],
     )
+}
+
+fn column_class(column: &str) -> &'static str {
+    match column {
+        "dropped" => "col dropped",
+        "merge_conflict" => "col conflict",
+        "merged" => "col done",
+        _ => "col",
+    }
 }
 
 fn board_item_html(item: &BoardItemView) -> String {
@@ -444,7 +460,9 @@ fn board_job_html(job: &BoardJobView) -> String {
         out.push_str("\">");
     }
     // A container is a grouping label. Its own state is not an implementing chip.
-    if !job.container {
+    if job.container {
+        out.push_str("<span class=\"role\">group</span>");
+    } else {
         out.push_str("<span class=\"chip\">");
         out.push_str(&escape(&job.state));
         out.push_str("</span>");
