@@ -45,6 +45,7 @@ pub struct ClaimInput {
 pub struct Prepared {
     pub target: Target,
     pub id: String,
+    pub item_id: String,
     pub claim: Claim,
     /// None when the item has no repo (plan and revise only).
     pub worktree: Option<PathBuf>,
@@ -84,7 +85,9 @@ impl FakeAdapter {
 pub fn heartbeat_path(role: Role, id: &str) -> String {
     match role {
         Role::Implement | Role::Review => format!("/v1/jobs/{id}/heartbeat"),
-        Role::Plan | Role::Revise => format!("/v1/items/{id}/heartbeat"),
+        Role::Plan | Role::Revise | Role::Resolve | Role::ResolveReview => {
+            format!("/v1/items/{id}/heartbeat")
+        }
     }
 }
 
@@ -404,6 +407,8 @@ pub fn parse_role(value: &str) -> Result<Role> {
         "revise" => Ok(Role::Revise),
         "implement" => Ok(Role::Implement),
         "review" => Ok(Role::Review),
+        "resolve" => Ok(Role::Resolve),
+        "resolve_review" => Ok(Role::ResolveReview),
         other => Err(Error::Invalid(format!(
             "role must be plan, revise, implement, or review, not {other}"
         ))),
@@ -730,15 +735,19 @@ struct Facts {
     base_sha: Option<String>,
     diff_ref: Option<String>,
     latest_note: Option<String>,
+    integrate_sha: Option<String>,
+    merge_review_json: Option<String>,
 }
 
 fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Result<Facts> {
     let role = claim.role;
     match target {
         Target::Item => {
-            let (repo, target_branch, body, plan_relpath) = conn
-                .query_row(
-                    "SELECT repo, target_branch, body, plan_relpath FROM items WHERE id = ?1",
+            let (repo, target_branch, body, plan_relpath, base_sha, integrate_sha, merge_review) =
+                conn.query_row(
+                    "SELECT repo, target_branch, body, plan_relpath, base_sha, integrate_sha,
+                            merge_review_json
+                     FROM items WHERE id = ?1",
                     params![id],
                     |row| {
                         Ok((
@@ -746,6 +755,9 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                             row.get::<_, Option<String>>(1)?,
                             row.get::<_, String>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                            row.get::<_, Option<String>>(6)?,
                         ))
                     },
                 )
@@ -764,9 +776,11 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 plan_relpath,
                 review_relpath: None,
                 open_points,
-                base_sha: None,
+                base_sha,
                 diff_ref: None,
                 latest_note: None,
+                integrate_sha,
+                merge_review_json: merge_review,
             })
         }
         Target::Job => {
@@ -809,6 +823,8 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 plan_relpath: row.7,
                 open_points,
                 latest_note,
+                integrate_sha: None,
+                merge_review_json: None,
             })
         }
     }
@@ -865,6 +881,8 @@ fn plan_revise_worktree(
     let slot = match role.as_deref() {
         Some("plan") => "plan",
         Some("revise") => "revise",
+        // The integrate checkout itself stays. Only the reviewer's detached copy goes.
+        Some("resolve_review") => "integrate-review",
         _ => return Ok(None),
     };
     let Some(repo) = repo.filter(|path| !path.is_empty()) else {
@@ -927,6 +945,96 @@ impl Drop for PartialTree {
     }
 }
 
+/// The integrate checkout already exists. Resolve works in it and must not
+/// delete it. The reviewer gets a detached copy that release removes.
+fn prepare_resolution(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> Result<Prepared> {
+    let repo = facts
+        .repo
+        .clone()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| Error::Invalid("repo is unset".into()))?;
+    let integrate = data_dir
+        .join("worktrees")
+        .join(&facts.item_id)
+        .join("integrate");
+    let branch = format!("keel/{}/integrate", facts.item_id);
+    let found = git::linked_checkout(&repo, &integrate)?.ok_or_else(|| {
+        Error::Invalid(format!(
+            "integrate worktree is missing: {}",
+            integrate.display()
+        ))
+    })?;
+    if found.branch != branch {
+        return Err(Error::Invalid(format!(
+            "integrate worktree is on {}, not {branch}",
+            found.branch
+        )));
+    }
+    let prompt_path = data_dir.join("prompts").join(format!("{}.txt", facts.id));
+    let output_path = data_dir.join("results").join(format!("{}.json", facts.id));
+    let mut partial = PartialTree {
+        repo: repo.clone(),
+        worktree: None,
+        branch: None,
+        diff_path: None,
+        prompt_path: None,
+        keep: false,
+    };
+    let mut diff_path = None;
+    let mut truncated = false;
+    let mut diff_stat = None;
+    let worktree = if facts.role == Role::Resolve {
+        integrate
+    } else {
+        let slot = data_dir
+            .join("worktrees")
+            .join(&facts.item_id)
+            .join("integrate-review");
+        if git::linked_checkout(&repo, &slot)?.is_some() {
+            git::remove_worktree(&repo, &slot)?;
+        }
+        if let Some(parent) = slot.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        git::add_detached(&repo, &slot, &found.head)?;
+        partial.worktree = Some(slot.clone());
+        let anchor = facts
+            .integrate_sha
+            .clone()
+            .filter(|sha| !sha.is_empty())
+            .or_else(|| facts.base_sha.clone())
+            .ok_or_else(|| Error::Invalid("base_sha is unset".into()))?;
+        let path = data_dir.join("diffs").join(format!("{}.diff", facts.id));
+        partial.diff_path = Some(path.clone());
+        let written = write_diff(&repo, &anchor, &found.head, &path)?;
+        truncated = written.0;
+        diff_stat = written.1;
+        diff_path = Some(path);
+        slot
+    };
+    let snapshot = git::snapshot(&repo)?;
+    partial.prompt_path = Some(prompt_path.clone());
+    let text = build_prompt(
+        facts,
+        data_dir,
+        &output_path,
+        diff_path.as_deref(),
+        truncated,
+        diff_stat.as_deref(),
+    );
+    write_prompt(&prompt_path, &text)?;
+    let tree_head = git::rev_parse(&worktree, "HEAD")?;
+    record_item_snapshot(db, &facts.id, &facts.claim.token, &snapshot, &tree_head)?;
+    partial.keep = true;
+    Ok(prepared(
+        facts,
+        Some(worktree),
+        prompt_path,
+        diff_path,
+        Some(snapshot),
+    ))
+}
+
 fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> Result<Prepared> {
     if !crate::render::safe_id(&facts.id) || !crate::render::safe_id(&facts.item_id) {
         return Err(Error::Invalid("id is not a path segment".into()));
@@ -940,7 +1048,10 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
     {
         Some(repo) => repo.clone(),
         None => {
-            if matches!(facts.role, Role::Implement | Role::Review) {
+            if matches!(
+                facts.role,
+                Role::Implement | Role::Review | Role::Resolve | Role::ResolveReview
+            ) {
                 return Err(Error::Invalid("repo is unset".into()));
             }
             let text = build_prompt(facts, data_dir, &output_path, None, false, None);
@@ -949,6 +1060,9 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
         }
     };
 
+    if matches!(facts.role, Role::Resolve | Role::ResolveReview) {
+        return prepare_resolution(db, data_dir, facts);
+    }
     let mut partial = PartialTree {
         repo: repo.clone(),
         worktree: None,
@@ -963,6 +1077,7 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
         // Review is a second checkout. The implement worktree stays on the branch.
         Role::Implement => facts.id.clone(),
         Role::Review => format!("{}-review", facts.id),
+        Role::Resolve | Role::ResolveReview => unreachable!("resolve is prepared above"),
     };
     let worktree = data_dir.join("worktrees").join(&facts.item_id).join(slot);
     if let Some(parent) = worktree.parent() {
@@ -987,6 +1102,7 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
             let branch = job_branch(&facts.item_id, &facts.id);
             place_worktree(&mut partial, &repo, &worktree, facts.role, &branch, &base)?;
         }
+        Role::Resolve | Role::ResolveReview => unreachable!("resolve is prepared above"),
         Role::Review => {
             let base = required_sha(facts.base_sha.as_deref(), "base_sha")?;
             place_worktree(&mut partial, &repo, &worktree, facts.role, "", &base)?;
@@ -1043,6 +1159,7 @@ fn prepared(
     Prepared {
         target: facts.target,
         id: facts.id.clone(),
+        item_id: facts.item_id.clone(),
         claim: facts.claim.clone(),
         worktree,
         prompt_path,
@@ -1066,15 +1183,22 @@ fn place_worktree(
         let reuse = match role {
             Role::Implement => found.branch == branch,
             Role::Review => found.branch == "HEAD" && found.head == rev,
-            Role::Plan | Role::Revise => false,
+            Role::Plan | Role::Revise | Role::Resolve | Role::ResolveReview => false,
         };
         if reuse {
             return Ok(());
         }
-        return Err(Error::Invalid(format!(
-            "worktree {} is not the checkout this role created",
-            worktree.display()
-        )));
+        // A finished plan or revise leaves its slot behind. That slot is ours.
+        // Remove it and create a fresh detached checkout. Implement and review
+        // still refuse a checkout they do not own.
+        if matches!(role, Role::Plan | Role::Revise) {
+            git::remove_worktree(repo, worktree)?;
+        } else {
+            return Err(Error::Invalid(format!(
+                "worktree {} is not the checkout this role created",
+                worktree.display()
+            )));
+        }
     }
     match role {
         Role::Implement => {
@@ -1090,6 +1214,9 @@ fn place_worktree(
         Role::Plan | Role::Revise | Role::Review => {
             git::add_detached(repo, worktree, rev)?;
             partial.worktree = Some(worktree.to_path_buf());
+        }
+        Role::Resolve | Role::ResolveReview => {
+            return Err(Error::Invalid("resolve uses the integrate worktree".into()));
         }
     }
     Ok(())
@@ -1234,12 +1361,18 @@ fn build_prompt(
     match facts.role {
         Role::Plan => {
             out.push_str("Role: plan\n");
+            out.push_str(
+                "You are the Grok session for this card. Later turns resume this same session until the card is merged.\n",
+            );
             out.push_str("Do not edit the repo. Do not git checkout.\n\n");
             push_schema(&mut out, output_path);
             push_fence(&mut out, &facts.body);
         }
         Role::Revise => {
             out.push_str("Role: revise\n");
+            out.push_str(
+                "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
+            );
             out.push_str("Do not edit the repo. Do not git checkout.\n\n");
             out.push_str(&format!(
                 "Plan HTML: {}\n",
@@ -1260,7 +1393,10 @@ fn build_prompt(
             let branch = job_branch(&facts.item_id, &facts.id);
             out.push_str("Role: implement\n");
             out.push_str(
-                "Commit on this branch. Do not push. Do not touch the primary checkout.\n\n",
+                "Commit on this branch. Do not push. Do not touch the primary checkout.\n",
+            );
+            out.push_str(
+                "Spawn one subagent whose working directory is this job's worktree. The subagent does the edit and the commit. You keep the card's context, write the result JSON, and do not accept or merge.\n\n",
             );
             out.push_str(&format!(
                 "Plan HTML: {}\n",
@@ -1281,7 +1417,13 @@ fn build_prompt(
         Role::Review => {
             let branch = job_branch(&facts.item_id, &facts.id);
             out.push_str("Role: review\n");
-            out.push_str("Do not edit. Do not git checkout. Read the diff file.\n\n");
+            out.push_str("Do not edit. Do not git checkout. Read the diff file.\n");
+            out.push_str(
+                "Spawn one new subagent to review. It must not be the implementer. Its working directory is this job's worktree. You write the result JSON.\n",
+            );
+            out.push_str(
+                "Put anything that still needs a change in findings or residual_risk. If nothing remains to fix, verdict is approve and residual_risk is \"none\". A residual risk or a finding sends the job back to the implementer.\n\n",
+            );
             out.push_str(&format!("Branch: {branch}\n"));
             out.push_str(&format!(
                 "base_sha: {}\n",
@@ -1307,6 +1449,59 @@ fn build_prompt(
                     out.push('\n');
                 }
             }
+        }
+        Role::Resolve => {
+            out.push_str("Role: resolve\n");
+            out.push_str(
+                "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
+            );
+            out.push_str(
+                "The integrate worktree is the merge. Finish it yourself. Read both sides of every conflicted file and keep the behavior from both. Do not pick one side and drop the other.\n",
+            );
+            out.push_str(
+                "Do not leave conflict markers or unmerged paths. git add every path you resolve, then commit the merge on this branch. The worktree must be clean after that commit.\n",
+            );
+            out.push_str(
+                "Do not push. Do not touch the primary checkout. Do not merge into the target branch. The daemon lands that branch only after this merge commit is reviewed.\n",
+            );
+            out.push_str(
+                "Spawn one subagent whose working directory is this integrate worktree. The subagent resolves and commits. You write the result JSON and do not merge.\n\n",
+            );
+            out.push_str(&format!("Branch: keel/{}/integrate\n", facts.item_id));
+            if let Some(json) = facts.merge_review_json.as_deref() {
+                out.push_str("Previous resolution review:\n");
+                out.push_str(json);
+                out.push_str("\nFix every finding and residual risk in that review.\n");
+            }
+            out.push_str("Result schema (JSON object):\n{\"summary\":\"\"}\n");
+            out.push_str(&format!("Output path: {}\n", output_path.display()));
+        }
+        Role::ResolveReview => {
+            out.push_str("Role: resolve review\n");
+            out.push_str("Do not edit. Do not git checkout. Read the diff file.\n");
+            out.push_str(
+                "Spawn one new subagent to review this conflict resolution. It must not be the worker that resolved it. You write the result JSON.\n",
+            );
+            out.push_str(
+                "Put anything that still needs a change in findings or residual_risk. If nothing remains to fix, verdict is approve and residual_risk is \"none\". A clean review continues the merge. A finding or a residual risk sends the resolution back. Do not merge.\n\n",
+            );
+            out.push_str(&format!("Branch: keel/{}/integrate\n", facts.item_id));
+            match diff_path {
+                Some(path) => out.push_str(&format!("Diff file: {}\n", path.display())),
+                None => out.push_str("Diff file: unset\n"),
+            }
+            if diff_truncated {
+                out.push_str("\nThe diff file was truncated to 1 MiB.\n");
+                out.push_str("git diff --stat:\n");
+                out.push_str(diff_stat.unwrap_or(""));
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            out.push_str(
+                "Result schema (JSON object):\n{\"verdict\":\"approve\",\"summary\":\"\",\"findings\":[],\"residual_risk\":\"none\"}\n",
+            );
+            out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
     }
     out
@@ -1784,6 +1979,7 @@ mod tests {
         assert!(!prompt.contains("older note"), "{prompt}");
         assert!(prompt.contains("Do not push."));
         assert!(prompt.contains("Do not touch the primary checkout."));
+        assert!(prompt.contains("Spawn one subagent"));
         assert!(prompt.contains(&format!("docs/{item}/plan/r1.html")));
         assert!(prompt.contains("docs/rev/r1.html"));
         let stored: (String, String) = db

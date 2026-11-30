@@ -56,10 +56,13 @@ impl Slot {
 pub(crate) struct Launch {
     pub target: Target,
     pub id: String,
+    pub item_id: String,
     pub role: Role,
     pub token: String,
     pub worktree: Option<PathBuf>,
     pub prompt_path: PathBuf,
+    /// Set when this card already has a Grok transcript.
+    pub resume_session: Option<String>,
 }
 
 pub(crate) struct RunDone {
@@ -92,7 +95,7 @@ pub(crate) fn ensure_grok_on_path() -> Result<PathBuf> {
     ensure_grok(&std::env::var("PATH").unwrap_or_default())
 }
 
-pub(crate) fn serve_args(port: u16, secret: &str) -> Result<Vec<String>> {
+pub(crate) fn serve_args(port: u16, secret: &str, mode: &str) -> Result<Vec<String>> {
     if port == 0 || port == FORBIDDEN_PORT {
         return Err(Error::Invalid(
             "refusing to bind grok to port 0 or 2419".into(),
@@ -101,12 +104,15 @@ pub(crate) fn serve_args(port: u16, secret: &str) -> Result<Vec<String>> {
     if secret.is_empty() || secret.contains([' ', '\n', '\r']) {
         return Err(Error::Invalid("grok secret is empty".into()));
     }
-    // Clap has no `ask` value. `default` is the accepted spelling that turns
-    // config `always-approve` and `auto` off for this launch. It has to sit
-    // before `agent`; `serve` itself rejects `--permission-mode`.
+    // Implement, review, and revise use `auto`. Plan stays `default`, which
+    // turns a config `always-approve` or `auto` off for this launch. The flag
+    // has to sit before `agent`; `serve` itself rejects `--permission-mode`.
+    if mode != "default" && mode != "auto" {
+        return Err(Error::Invalid(format!("refusing permission mode {mode}")));
+    }
     Ok(vec![
         "--permission-mode".into(),
-        "default".into(),
+        mode.into(),
         "agent".into(),
         "--no-leader".into(),
         "serve".into(),
@@ -146,9 +152,16 @@ pub(crate) fn execute(
         &log_dir.join(format!("{}.secret", launch.id)),
         secret.as_bytes(),
     )?;
+    let mode = match launch.role {
+        Role::Implement | Role::Review | Role::Revise | Role::Resolve | Role::ResolveReview => {
+            "auto"
+        }
+        Role::Plan => "default",
+    };
     if launch.target == Target::Job {
         let mut conn = lock_db(db)?;
-        state::set_job_permission_ask(&mut conn, &launch.id, &launch.token)?;
+        let recorded = if mode == "auto" { "auto" } else { "ask" };
+        state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, recorded)?;
         drop(conn);
     }
     let _ = fs::create_dir_all(data_dir.join("results"));
@@ -167,7 +180,7 @@ pub(crate) fn execute(
     let mut previous_pid: Option<i64> = None;
     for attempt in 0..2 {
         let port = pick_port()?;
-        let args = serve_args(port, &secret)?;
+        let args = serve_args(port, &secret, mode)?;
         let spawned = spawn_grouped(&bin, &args, &log_path)?;
         let starttime = spawned.starttime.clone();
         let pid = spawned.pid;
@@ -237,12 +250,26 @@ pub(crate) fn execute(
                         log_path: log_path.clone(),
                         secret: secret.clone(),
                     };
-                    let result = speak(&cwd, &prompt, socket, &session);
+                    let result = speak(
+                        &cwd,
+                        &prompt,
+                        socket,
+                        &session,
+                        launch.resume_session.as_deref(),
+                        mode,
+                    );
                     stop.store(true, Ordering::SeqCst);
                     result
                 });
                 held.reap()?;
-                spoken?;
+                let session_id = spoken?;
+                if let Ok(mut conn) = lock_db(db) {
+                    if let Err(err) =
+                        state::set_item_grok_session(&mut conn, &launch.item_id, &session_id)
+                    {
+                        note(&log_path, &format!("grok session was not stored: {err}"));
+                    }
+                }
                 return Ok(RunDone {
                     output: read_output(&output_path)?,
                 });
@@ -272,10 +299,19 @@ fn stop_held<T>(held: &mut ChildGuard, err: Error) -> Result<T> {
     }
 }
 
-fn speak(cwd: &Path, prompt: &str, mut socket: Socket, session: &Session) -> Result<()> {
+fn speak(
+    cwd: &Path,
+    prompt: &str,
+    mut socket: Socket,
+    session: &Session,
+    resume: Option<&str>,
+    mode: &str,
+) -> Result<String> {
     let cwd = cwd
         .to_str()
         .ok_or_else(|| Error::Invalid("worktree path is not utf-8".into()))?;
+    NEXT_ID.with(|cell| cell.set(1));
+    SESSION_ID.with(|cell| cell.borrow_mut().clear());
     rpc(
         &mut socket,
         session,
@@ -289,12 +325,7 @@ fn speak(cwd: &Path, prompt: &str, mut socket: Socket, session: &Session) -> Res
             "clientInfo": { "name": "keel", "version": "0.1.0" }
         }),
     )?;
-    rpc(
-        &mut socket,
-        session,
-        "session/new",
-        json!({ "cwd": cwd, "mcpServers": [] }),
-    )?;
+    let session_id = open_ticket_session(&mut socket, session, cwd, resume, mode)?;
     rpc(
         &mut socket,
         session,
@@ -304,7 +335,73 @@ fn speak(cwd: &Path, prompt: &str, mut socket: Socket, session: &Session) -> Res
             "prompt": [{ "type": "text", "text": prompt }]
         }),
     )?;
-    Ok(())
+    Ok(session_id)
+}
+
+/// Load the card's session, or start one. A missing transcript starts a new one
+/// and that id replaces the stored one.
+fn open_ticket_session(
+    socket: &mut Socket,
+    session: &Session,
+    cwd: &str,
+    resume: Option<&str>,
+    mode: &str,
+) -> Result<String> {
+    let meta = if mode == "auto" {
+        json!({ "autoMode": true })
+    } else {
+        json!({})
+    };
+    if let Some(existing) = resume.map(str::trim).filter(|sid| valid_session_id(sid)) {
+        SESSION_ID.with(|cell| *cell.borrow_mut() = existing.to_string());
+        match rpc(
+            socket,
+            session,
+            "session/load",
+            json!({
+                "sessionId": existing,
+                "cwd": cwd,
+                "mcpServers": [],
+                "_meta": meta
+            }),
+        ) {
+            Ok(result) => {
+                if let Some(sid) = result
+                    .get("sessionId")
+                    .and_then(|value| value.as_str())
+                    .filter(|sid| valid_session_id(sid))
+                {
+                    SESSION_ID.with(|cell| *cell.borrow_mut() = sid.to_string());
+                }
+                return Ok(session_id_placeholder());
+            }
+            Err(err) => {
+                note(
+                    &session.log_path,
+                    &format!("session load failed, starting a new one: {err}"),
+                );
+                SESSION_ID.with(|cell| cell.borrow_mut().clear());
+            }
+        }
+    }
+    rpc(
+        socket,
+        session,
+        "session/new",
+        json!({ "cwd": cwd, "mcpServers": [], "_meta": meta }),
+    )?;
+    let sid = session_id_placeholder();
+    if sid.is_empty() {
+        return Err(Error::Invalid("session id is not usable".into()));
+    }
+    Ok(sid)
+}
+
+fn valid_session_id(session_id: &str) -> bool {
+    (8..=80).contains(&session_id.len())
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `session/new` returns the id the prompt must echo. The placeholder is replaced
@@ -352,14 +449,16 @@ fn rpc(socket: &mut Socket, session: &Session, method: &str, mut params: Value) 
         let msg = read_json(socket)?;
         match classify(&msg) {
             Incoming::RpcOk { id: rid, result } if rid == json!(id) => {
-                if method == "session/new" {
-                    let sid = result
-                        .get("sessionId")
-                        .and_then(|value| value.as_str())
-                        .filter(|sid| !sid.is_empty())
-                        .ok_or_else(|| Error::Invalid("session/new missing sessionId".into()))?
-                        .to_string();
-                    SESSION_ID.with(|cell| *cell.borrow_mut() = sid);
+                if matches!(method, "session/new" | "session/load") {
+                    if let Some(sid) = result.get("sessionId").and_then(|value| value.as_str()) {
+                        if !sid.is_empty() && !sid.contains([' ', '\n', '/', '\\']) {
+                            SESSION_ID.with(|cell| *cell.borrow_mut() = sid.to_string());
+                        } else if method == "session/new" {
+                            return Err(Error::Invalid("session/new missing sessionId".into()));
+                        }
+                    } else if method == "session/new" {
+                        return Err(Error::Invalid("session/new missing sessionId".into()));
+                    }
                 }
                 return Ok(result);
             }
@@ -1126,7 +1225,8 @@ mod tests {
     #[test]
     fn serve_command_is_the_private_agent_serve() {
         let secret = "not-a-url-secret";
-        let args = serve_args(4321, secret).unwrap();
+        let args = serve_args(4321, secret, "default").unwrap();
+        let implement = serve_args(4321, secret, "auto").unwrap();
         assert_eq!(
             args,
             vec![
@@ -1141,8 +1241,10 @@ mod tests {
                 secret,
             ]
         );
-        assert!(serve_args(2419, secret).is_err());
-        assert!(serve_args(0, secret).is_err());
+        assert_eq!(implement[1], "auto");
+        assert!(serve_args(2419, secret, "default").is_err());
+        assert!(serve_args(0, secret, "default").is_err());
+        assert!(serve_args(4321, secret, "bypassPermissions").is_err());
         assert!(!args.iter().any(|arg| arg.contains("always-approve")));
         let url = ws_url(4321);
         assert_eq!(url, "ws://127.0.0.1:4321/ws");
@@ -1182,6 +1284,8 @@ mod tests {
             created_at: "2026-11-25T00:00:00Z".into(),
             updated_at: "2026-11-25T00:00:00Z".into(),
             open_points: vec![],
+            turns: vec![],
+            fixer: None,
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));
@@ -1469,6 +1573,70 @@ mod tests {
             socket,
             &json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
         )
+    }
+
+    #[test]
+    fn load_resumes_the_ticket_session_and_a_missing_one_starts_over() {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let secret = "testsecret";
+        let server = thread::spawn(move || resume_server(listener, secret));
+        let db = Mutex::new(crate::db::open_in_memory().unwrap());
+        let log =
+            std::env::temp_dir().join(format!("keel-session-{}-{}.log", std::process::id(), port));
+        let session = Session {
+            db: &db,
+            target: Target::Item,
+            id: "k_card".into(),
+            token: "token".into(),
+            log_path: log.clone(),
+            secret: secret.into(),
+        };
+        let mut slot = Slot::default();
+        let mut socket = slot.connect_once(|| dial_once(port, secret)).unwrap();
+        NEXT_ID.with(|cell| cell.set(1));
+        let kept = "01a228aa-3321-73a1-bc46-e54fb44f9844";
+        let sid = open_ticket_session(&mut socket, &session, "/tmp", Some(kept), "auto").unwrap();
+        assert_eq!(sid, kept);
+        let sid = open_ticket_session(&mut socket, &session, "/tmp", Some(kept), "auto").unwrap();
+        assert_eq!(sid, "s1-new-session");
+        drop(socket);
+        server.join().unwrap().unwrap();
+        let _ = fs::remove_file(&log);
+    }
+
+    fn resume_server(listener: TcpListener, secret: &str) -> Result<()> {
+        let (stream, _) = listener.accept()?;
+        let mut socket =
+            tungstenite::accept(stream).map_err(|err| Error::Invalid(format!("accept: {err}")))?;
+        let _ = secret;
+        let load = expect_method(&mut socket, "session/load")?;
+        assert!(load
+            .to_string()
+            .contains("01a228aa-3321-73a1-bc46-e54fb44f9844"));
+        assert!(load.to_string().contains("autoMode"));
+        reply_ok(
+            &mut socket,
+            load["id"].clone(),
+            json!({"sessionId": "01a228aa-3321-73a1-bc46-e54fb44f9844"}),
+        )?;
+        let missing = expect_method(&mut socket, "session/load")?;
+        send_text(
+            &mut socket,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": missing["id"],
+                "error": {"code": -32000, "message": "no such session"}
+            })
+            .to_string(),
+        )?;
+        let created = expect_method(&mut socket, "session/new")?;
+        reply_ok(
+            &mut socket,
+            created["id"].clone(),
+            json!({"sessionId": "s1-new-session"}),
+        )?;
+        Ok(())
     }
 
     fn ensure_tool(name: &str) -> PathBuf {

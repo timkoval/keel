@@ -379,6 +379,7 @@ fn review_doc(row: &JobRow) -> ReviewDoc {
         head: row.diff_ref.clone().unwrap_or_default(),
         stat: String::new(),
         stored: value,
+        fixer: None,
     })
 }
 
@@ -1170,6 +1171,8 @@ mod tests {
             created_at: "2026-11-25T00:00:00Z".into(),
             updated_at: "2026-11-25T00:00:00Z".into(),
             open_points: Vec::new(),
+            turns: Vec::new(),
+            fixer: None,
         });
         let path = cfg.docs_dir.join(id).join("card.html");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

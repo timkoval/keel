@@ -1,5 +1,6 @@
 //! Card, plan, queue, and board shells. The daemon is the only writer. Text is escaped.
-//! There is no markdown twin and no author JavaScript.
+//! There is no markdown twin. The board and the card carry one pinned script that
+//! only restores scroll. Every other document stays `script-src 'none'`.
 
 use serde_json::{json, Value};
 
@@ -8,6 +9,7 @@ const CARD: &str = include_str!("../design/card.html");
 const PLAN: &str = include_str!("../design/plan.html");
 const QUEUE: &str = include_str!("../design/queue.html");
 const BOARD: &str = include_str!("../design/board.html");
+const KEEP_PLACE: &str = include_str!("../design/keep-place.js");
 
 #[derive(Debug, Clone)]
 pub struct PointView {
@@ -30,6 +32,19 @@ pub struct CardView {
     pub created_at: String,
     pub updated_at: String,
     pub open_points: Vec<PointView>,
+    /// Human remarks and plan-revision replies, oldest first.
+    pub turns: Vec<DiscussionTurn>,
+    /// Set only while the item is `merge_conflict`.
+    pub fixer: Option<FixerCount>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscussionTurn {
+    /// `you` or `revise`.
+    pub who: String,
+    pub text: String,
+    /// A resolved or waived remark stays, dimmed.
+    pub dim: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +103,12 @@ pub struct BoardJobView {
     pub parent_id: Option<String>,
     /// True when another job on this item lists this id as its parent.
     pub container: bool,
+    /// Current review page. Set once a review has been submitted.
+    pub review_url: Option<String>,
+    /// Board path that accepts this leaf. Only an approved review.
+    pub accept_path: Option<String>,
+    /// Board path that sends this review back to the implementer.
+    pub fix_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,8 +119,28 @@ pub struct BoardItemView {
     pub card_url: String,
     pub plan_url: Option<String>,
     pub jobs: Vec<BoardJobView>,
+    /// Newest remark, if the card has any. The thread itself is on the card.
+    pub latest: Option<String>,
     /// Set only for `merge_conflict`. The integrate checkout is a directory.
     pub integrate_worktree: Option<String>,
+    /// Set only for `merge_conflict`. How many fixer passes this conflict has used.
+    pub fixer: Option<FixerCount>,
+}
+
+/// Fixer launches since the latest merge attempt, and the cap that stops the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixerCount {
+    pub passes: i64,
+    pub cap: i64,
+}
+
+/// `fixer 2 of 3`, or `fixer stopped, 3 of 3` once the cap is reached.
+pub fn fixer_label(passes: i64, cap: i64) -> String {
+    if passes >= cap {
+        format!("fixer stopped, {passes} of {cap}")
+    } else {
+        format!("fixer {passes} of {cap}")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +169,8 @@ pub fn card_page(card: &CardView) -> String {
         CARD,
         &[
             ("tokens", TOKENS),
+            ("policy", &live_policy_meta()),
+            ("keep", &keep_tag()),
             ("title", &escape(&card.title)),
             ("item_id", &escape(&card.id)),
             ("state", &escape(&card.state)),
@@ -135,9 +178,63 @@ pub fn card_page(card: &CardView) -> String {
             ("source", &escape(&card.source)),
             ("created_at", &escape(&card.created_at)),
             ("repo_branch", &repo_branch),
+            ("passes", &passes_row(&card.fixer)),
             ("body", &escape(&card.body)),
+            ("thread", &thread_html(card)),
+            ("comment", &comment_form(card)),
             ("doc", &json_for_html(&doc)),
         ],
+    )
+}
+
+fn passes_row(fixer: &Option<FixerCount>) -> String {
+    let Some(fixer) = fixer else {
+        return String::new();
+    };
+    format!(
+        "<dt>fixer</dt><dd class=\"mono\">{}</dd>",
+        escape(&fixer_label(fixer.passes, fixer.cap))
+    )
+}
+
+fn fixer_span(fixer: &Option<FixerCount>) -> String {
+    let Some(fixer) = fixer else {
+        return String::new();
+    };
+    format!(
+        "<span class=\"mono dim\">{}</span>",
+        escape(&fixer_label(fixer.passes, fixer.cap))
+    )
+}
+
+fn thread_html(card: &CardView) -> String {
+    if card.turns.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<ul class=\"thread\">\n");
+    for turn in &card.turns {
+        if turn.dim {
+            out.push_str("  <li class=\"dim\">");
+        } else {
+            out.push_str("  <li>");
+        }
+        out.push_str("<span class=\"who\">");
+        out.push_str(&escape(&turn.who));
+        out.push_str("</span><p>");
+        out.push_str(&escape(&turn.text));
+        out.push_str("</p></li>\n");
+    }
+    out.push_str("</ul>\n");
+    out
+}
+
+fn comment_form(card: &CardView) -> String {
+    if card.state == "merged" || card.state == "dropped" {
+        return String::new();
+    }
+    format!(
+        "<form class=\"act\" method=\"post\" action=\"/i/{}/note\">\n<label>comment<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">comment</button>\n</form>\n",
+        escape(&card.id)
     )
 }
 
@@ -186,6 +283,8 @@ pub struct ReviewView {
     pub stat: String,
     /// Submitted `review_json`. Findings and residual risk stay in this object.
     pub stored: Value,
+    /// The parent item's fixer count, only while that item is `merge_conflict`.
+    pub fixer: Option<FixerCount>,
 }
 
 /// Current review document. Doctor re-renders this from `review_json` plus
@@ -204,7 +303,7 @@ pub fn review_page(review: &ReviewView) -> String {
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none'\">\n\
 <title>{title}</title>\n<style>\n{tokens}\n</style>\n</head>\n<body>\n\
 <header class=\"top\"><span class=\"brand\">keel</span><span class=\"mono id\">{item}</span>\
-<span class=\"mono dim\">{job}</span><span class=\"chip\">{state}</span></header>\n\
+<span class=\"mono dim\">{job}</span><span class=\"chip\">{state}</span>{fixer}</header>\n\
 <main><h1>{title}</h1><p class=\"chip\">{verdict}</p><pre class=\"body\">{summary}</pre>\
 <h2>findings</h2>\n<ul class=\"points\">\n{findings}</ul>\n\
 <h2>residual risk</h2>\n<pre class=\"body\">{residual}</pre>\n\
@@ -219,6 +318,7 @@ pub fn review_page(review: &ReviewView) -> String {
         summary = escape(&review.summary),
         findings = findings,
         residual = escape(&residual),
+        fixer = fixer_span(&review.fixer),
         base = escape(&review.base),
         head = escape(&review.head),
         stat = escape(&review.stat),
@@ -257,7 +357,86 @@ fn review_doc_value(review: &ReviewView) -> Value {
     } else {
         obj.insert("verdict".into(), json!(review.verdict));
     }
+    match review.fixer {
+        Some(count) => {
+            obj.insert("fixer_passes".into(), json!(count.passes));
+            obj.insert("fixer_cap".into(), json!(count.cap));
+        }
+        None => {
+            obj.insert("fixer_passes".into(), Value::Null);
+            obj.insert("fixer_cap".into(), Value::Null);
+        }
+    }
     doc
+}
+
+/// Verdict and the note an implementer should read. Empty when the document
+/// has no verdict.
+pub(crate) fn review_feedback(json: &str) -> Option<(String, String)> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let verdict = value
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if verdict.is_empty() {
+        return None;
+    }
+    let mut note = value
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    for line in finding_lines(&value) {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str("- ");
+        note.push_str(&line);
+    }
+    let residual = residual_text(&value);
+    let residual = residual.trim();
+    if !residual.is_empty() {
+        if !note.is_empty() {
+            note.push_str("\n\n");
+        }
+        note.push_str("Residual: ");
+        note.push_str(residual);
+    }
+    if note.chars().count() > 4000 {
+        note = note.chars().take(4000).collect();
+    }
+    if note.trim().is_empty() {
+        note = format!("review verdict is {verdict}");
+    }
+    Some((verdict, note))
+}
+
+/// A finding, or a residual risk that is not an explicit none, is still work.
+pub(crate) fn review_has_risk(json: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(json) else {
+        return false;
+    };
+    if !finding_lines(&value).is_empty() {
+        return true;
+    }
+    let residual = residual_text(&value);
+    let residual = residual.trim().trim_end_matches('.').trim();
+    let folded = residual.to_ascii_lowercase();
+    !matches!(
+        folded.as_str(),
+        "" | "none"
+            | "none left"
+            | "no residual risk"
+            | "no residual risks"
+            | "no risk"
+            | "no risks"
+            | "n/a"
+            | "na"
+            | "nothing"
+    )
 }
 
 fn finding_lines(stored: &Value) -> Vec<String> {
@@ -340,6 +519,8 @@ pub fn board_page(board: &BoardView) -> String {
         // `dropped` stays on the board but is not an active flow step.
         columns.push_str("<section class=\"");
         columns.push_str(column_class(column));
+        columns.push_str("\" data-state=\"");
+        columns.push_str(&escape(column));
         columns.push_str("\">\n<header class=\"colhead\"><h2>");
         columns.push_str(&escape(column));
         let rows: Vec<&BoardItemView> = board
@@ -381,6 +562,9 @@ pub fn board_page(board: &BoardView) -> String {
                 "state": item.state,
                 "card_url": item.card_url,
                 "plan_url": item.plan_url,
+                "latest": item.latest,
+                "fixer_passes": item.fixer.map(|count| count.passes),
+                "fixer_cap": item.fixer.map(|count| count.cap),
                 "jobs": jobs,
             })
         })
@@ -395,6 +579,8 @@ pub fn board_page(board: &BoardView) -> String {
         BOARD,
         &[
             ("tokens", TOKENS),
+            ("policy", &live_policy_meta()),
+            ("keep", &keep_tag()),
             ("columns", &columns),
             ("doc", &json_for_html(&doc)),
         ],
@@ -441,6 +627,26 @@ fn board_item_html(item: &BoardItemView) -> String {
         }
         out.push_str("</ul>\n");
     }
+    if let Some(text) = &item.latest {
+        out.push_str("<a class=\"latest\" href=\"");
+        out.push_str(&escape(link_path(&item.card_url)));
+        out.push_str("\">");
+        out.push_str(&escape(text));
+        out.push_str("</a>\n");
+    }
+    // Approve stays on the board. The thread and the next remark are on the card.
+    if item.state == "awaiting_plan_review" {
+        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+        out.push_str(&escape(&item.id));
+        out.push_str(
+            "/approve\">\n<button class=\"approve\" type=\"submit\">approve</button>\n</form>\n",
+        );
+    }
+    if let Some(fixer) = &item.fixer {
+        out.push_str("<p class=\"mono dim passes\">");
+        out.push_str(&escape(&fixer_label(fixer.passes, fixer.cap)));
+        out.push_str("</p>\n");
+    }
     if let Some(path) = &item.integrate_worktree {
         out.push_str("<p class=\"mono dim worktree\">");
         out.push_str(&escape(path));
@@ -485,7 +691,27 @@ fn board_job_html(job: &BoardJobView) -> String {
     }
     out.push_str("<span class=\"grow\">");
     out.push_str(&escape(&job.title));
-    out.push_str("</span></li>\n");
+    if let Some(url) = &job.review_url {
+        out.push_str(" <a class=\"review\" href=\"");
+        out.push_str(&escape(link_path(url)));
+        out.push_str("\">review</a>");
+    }
+    out.push_str("</span>");
+    if job.fix_path.is_some() || job.accept_path.is_some() {
+        out.push_str("<div class=\"acts\">");
+        if let Some(path) = &job.fix_path {
+            out.push_str("<form class=\"act\" method=\"post\" action=\"");
+            out.push_str(&escape(path));
+            out.push_str("\"><button class=\"fix\" type=\"submit\">fix</button></form>");
+        }
+        if let Some(path) = &job.accept_path {
+            out.push_str("<form class=\"act\" method=\"post\" action=\"");
+            out.push_str(&escape(path));
+            out.push_str("\"><button class=\"approve\" type=\"submit\">approve</button></form>");
+        }
+        out.push_str("</div>");
+    }
+    out.push_str("</li>\n");
     out
 }
 
@@ -608,7 +834,162 @@ fn card_doc(card: &CardView) -> Value {
         "jobs": [],
         "diff": Value::Null,
         "verdict": Value::Null,
+        "fixer_passes": card.fixer.map(|count| count.passes),
+        "fixer_cap": card.fixer.map(|count| count.cap),
     })
+}
+
+/// Header policy. A document that embeds the keep-place script is allowed to
+/// run that exact source. Every other document stays closed.
+pub(crate) fn csp_header(body: &str) -> String {
+    if body.contains(KEEP_PLACE) {
+        live_csp()
+    } else {
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none'".into()
+    }
+}
+
+fn live_policy_meta() -> String {
+    format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">",
+        live_csp()
+    )
+}
+
+fn live_csp() -> String {
+    format!(
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-{}'",
+        sha256_b64(KEEP_PLACE.as_bytes())
+    )
+}
+
+fn keep_tag() -> String {
+    format!("<script>{KEEP_PLACE}</script>\n")
+}
+
+fn sha256_b64(data: &[u8]) -> String {
+    b64(&sha256(data))
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h = [
+        0x6a09e667_u32,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).saturating_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0_u32; 64];
+        for i in 0..16 {
+            let mut word = [0_u8; 4];
+            word.copy_from_slice(&chunk[i * 4..i * 4 + 4]);
+            w[i] = u32::from_be_bytes(word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0_u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | bytes[i + 2] as u32;
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
+        out.push(ALPHABET[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem > 0 {
+        let mut n = (bytes[i] as u32) << 16;
+        if rem == 2 {
+            n |= (bytes[i + 1] as u32) << 8;
+        }
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        if rem == 2 {
+            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        } else {
+            out.push('=');
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// One pass. A value that itself contains `{{` is not expanded again.
@@ -632,7 +1013,7 @@ fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
     out
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
@@ -680,6 +1061,19 @@ mod tests {
             created_at: "2026-11-25T00:00:00Z".into(),
             updated_at: "2026-11-25T00:00:00Z".into(),
             open_points: vec![],
+            turns: vec![
+                DiscussionTurn {
+                    who: "you".into(),
+                    text: "keep the <wire>".into(),
+                    dim: true,
+                },
+                DiscussionTurn {
+                    who: "revise".into(),
+                    text: "Ship it".into(),
+                    dim: false,
+                },
+            ],
+            fixer: None,
         }
     }
 
@@ -689,8 +1083,13 @@ mod tests {
         assert!(html.contains("--bg: #0B0D10"));
         assert!(html.contains("color-scheme: dark"));
         assert!(!html.contains("fonts.googleapis.com"));
-        assert!(!html.to_ascii_lowercase().contains("<button"));
-        assert!(!html.to_ascii_lowercase().contains("<form"));
+        assert_keep_place(&html);
+        assert!(html.contains("action=\"/i/k_abc/note\""));
+        assert!(html.contains(">comment</button>"));
+        assert!(html.contains("keep the &lt;wire&gt;"));
+        assert!(html.contains("<span class=\"who\">revise</span>"));
+        assert!(html.contains("Ship it"));
+        assert!(html.contains("class=\"dim\""));
         assert!(html.contains("Pin &lt;walk&gt;"));
         assert!(html.contains("&lt;/script&gt;"));
         assert!(html.contains("unset"));
@@ -705,7 +1104,6 @@ mod tests {
         assert!(doc["verdict"].is_null());
         assert_eq!(doc["title"], "Pin <walk>");
         assert!(doc["body"].is_null());
-        assert!(html.contains("script-src 'none'"));
     }
 
     #[test]
@@ -723,6 +1121,8 @@ mod tests {
         });
         assert!(!html.to_ascii_lowercase().contains("<button"));
         assert!(!html.to_ascii_lowercase().contains("<form"));
+        assert!(html.contains("script-src 'none'"));
+        assert!(!html.contains("<script>"));
         assert!(html.contains("awaiting plan review"));
         assert!(html.contains("A &lt;b&gt;"));
         assert!(html.contains("href=\"/i/k_abc/plan\""));
@@ -768,6 +1168,9 @@ mod tests {
         assert!(html.contains("flex-direction: column"));
         assert!(html.contains("href=\"/i/k_abc/plan/r/1\""));
         assert!(!html.contains("href=\"http://127.0.0.1:7431/i/k_abc/plan/r/1\""));
+        assert!(html.contains("script-src 'none'"));
+        assert!(!html.contains("<script>"));
+        assert!(csp_header(&html).contains("script-src 'none'"));
         let doc = doc_json(&html);
         assert_eq!(doc["jobs"][1]["parent_id"], "box");
         assert!(doc["jobs"][0]["parent_id"].is_null());
@@ -797,7 +1200,9 @@ mod tests {
                     state: "inbox".into(),
                     card_url: "http://127.0.0.1:7431/i/k_box/card".into(),
                     plan_url: Some("http://127.0.0.1:7431/i/k_box/plan".into()),
+                    latest: Some("keep the <wire>".into()),
                     integrate_worktree: None,
+                    fixer: None,
                     jobs: vec![
                         BoardJobView {
                             id: "j_box".into(),
@@ -805,13 +1210,21 @@ mod tests {
                             state: "implementing".into(),
                             parent_id: None,
                             container: true,
+                            review_url: None,
+                            accept_path: None,
+                            fix_path: None,
                         },
                         BoardJobView {
                             id: "j_leaf".into(),
                             title: "Leaf <x>".into(),
-                            state: "queued".into(),
+                            state: "feedback_pending".into(),
                             parent_id: Some("j_box".into()),
                             container: false,
+                            review_url: Some(
+                                "http://127.0.0.1:7431/i/k_box/jobs/j_leaf/review".into(),
+                            ),
+                            accept_path: Some("/i/k_box/jobs/j_leaf/accept".into()),
+                            fix_path: Some("/i/k_box/jobs/j_leaf/fix".into()),
                         },
                         BoardJobView {
                             id: "j_stop".into(),
@@ -819,6 +1232,9 @@ mod tests {
                             state: "cancelled".into(),
                             parent_id: Some("j_box".into()),
                             container: false,
+                            review_url: None,
+                            accept_path: None,
+                            fix_path: None,
                         },
                     ],
                 },
@@ -828,16 +1244,46 @@ mod tests {
                     state: "merge_conflict".into(),
                     card_url: "http://127.0.0.1:7431/i/k_merge/card".into(),
                     plan_url: None,
+                    latest: None,
                     integrate_worktree: Some("/tmp/keel/worktrees/k_merge/integrate".into()),
+                    fixer: Some(FixerCount { passes: 2, cap: 3 }),
+                    jobs: vec![],
+                },
+                BoardItemView {
+                    id: "k_plan".into(),
+                    title: "Review me".into(),
+                    state: "awaiting_plan_review".into(),
+                    card_url: "http://127.0.0.1:7431/i/k_plan/card".into(),
+                    plan_url: Some("http://127.0.0.1:7431/i/k_plan/plan".into()),
+                    latest: None,
+                    integrate_worktree: None,
+                    fixer: None,
+                    jobs: vec![],
+                },
+                BoardItemView {
+                    id: "k_done".into(),
+                    title: "Done".into(),
+                    state: "merged".into(),
+                    card_url: "http://127.0.0.1:7431/i/k_done/card".into(),
+                    plan_url: None,
+                    latest: None,
+                    integrate_worktree: None,
+                    fixer: None,
                     jobs: vec![],
                 },
             ],
         });
-        assert!(html.contains("script-src 'none'"));
-        assert!(html.contains("http-equiv=\"refresh\" content=\"30\""));
-        assert!(html.contains("<section class=\"col dropped\">"));
-        assert!(!html.to_ascii_lowercase().contains("<form"));
-        assert!(!html.to_ascii_lowercase().contains("<button"));
+        assert_keep_place(&html);
+        assert!(html.contains("data-state=\"implementing\""));
+        assert!(html.contains("<section class=\"col dropped\" data-state=\"dropped\">"));
+        assert!(!html.contains("action=\"/i/k_box/note\""));
+        assert!(!html.contains(">comment</button>"));
+        assert!(html.contains("keep the &lt;wire&gt;"));
+        assert!(html.contains("href=\"/i/k_box/card\""));
+        assert!(html.contains("action=\"/i/k_plan/approve\""));
+        assert!(html.contains(">approve</button>"));
+        assert!(!html.contains("action=\"/i/k_box/approve\""));
+        assert!(!html.contains("action=\"/i/k_done/approve\""));
         assert_eq!(script_count(&html), 1);
         let mut last = 0;
         for name in columns {
@@ -852,11 +1298,18 @@ mod tests {
         assert!(html.contains("http://127.0.0.1:7431/i/k_box/plan"));
         assert!(html.contains("Leaf &lt;x&gt;"));
         assert!(html.contains("<li class=\"sub\">"));
-        assert!(html.contains("<span class=\"chip\">queued</span>"));
+        assert!(html.contains("href=\"/i/k_box/jobs/j_leaf/review\""));
+        assert!(html.contains(">review</a>"));
+        assert!(html.contains("action=\"/i/k_box/jobs/j_leaf/accept\""));
+        assert!(html.contains("action=\"/i/k_box/jobs/j_leaf/fix\""));
+        assert!(html.contains(">fix</button>"));
+        assert!(html.contains("<span class=\"chip\">feedback_pending</span>"));
         assert!(!html.contains("<span class=\"chip\">implementing</span>"));
         assert!(html.contains("class=\"sub cancelled\""));
         assert!(html.contains("padding-left: 1.25rem"));
         assert!(html.contains("/tmp/keel/worktrees/k_merge/integrate"));
+        assert!(html.contains("<p class=\"mono dim passes\">fixer 2 of 3</p>"));
+        assert!(!html.contains("fixer stopped"));
         let doc = doc_json(&html);
         assert_eq!(doc["keel"], 1);
         assert_eq!(doc["kind"], "board");
@@ -874,17 +1327,110 @@ mod tests {
             "http://127.0.0.1:7431/i/k_box/plan"
         );
         assert!(doc["items"][1]["plan_url"].is_null());
+        assert_eq!(doc["items"][1]["fixer_passes"], 2);
+        assert_eq!(doc["items"][1]["fixer_cap"], 3);
+        assert!(doc["items"][0]["fixer_passes"].is_null());
+    }
+
+    #[test]
+    fn card_names_fixer_passes_only_during_a_conflict() {
+        let quiet = card_page(&sample_card());
+        assert!(!quiet.contains(">fixer<"));
+        assert!(!quiet.contains("fixer "));
+        let quiet_doc = doc_json(&quiet);
+        assert!(quiet_doc["fixer_passes"].is_null());
+        assert!(quiet_doc["fixer_cap"].is_null());
+
+        let mut card = sample_card();
+        card.state = "merge_conflict".into();
+        card.fixer = Some(FixerCount { passes: 2, cap: 3 });
+        let html = card_page(&card);
+        assert!(html.contains("<dt>fixer</dt><dd class=\"mono\">fixer 2 of 3</dd>"));
+        let doc = doc_json(&html);
+        assert_eq!(doc["fixer_passes"], 2);
+        assert_eq!(doc["fixer_cap"], 3);
+
+        card.fixer = Some(FixerCount { passes: 3, cap: 3 });
+        let stopped = card_page(&card);
+        assert!(stopped.contains("<dd class=\"mono\">fixer stopped, 3 of 3</dd>"));
+        assert_eq!(doc_json(&stopped)["fixer_passes"], 3);
+
+        let review = review_page(&ReviewView {
+            item_id: "k_abc".into(),
+            job_id: "j_leaf".into(),
+            title: "Leaf".into(),
+            state: "feedback_pending".into(),
+            summary: "ok".into(),
+            rev: 1,
+            updated_at: "2026-11-25T00:00:00Z".into(),
+            verdict: "approve".into(),
+            base: "aaa".into(),
+            head: "bbb".into(),
+            stat: "1 file".into(),
+            stored: json!({"verdict": "approve", "summary": "ok"}),
+            fixer: Some(FixerCount { passes: 3, cap: 3 }),
+        });
+        assert!(review.contains("<span class=\"mono dim\">fixer stopped, 3 of 3</span>"));
+        assert!(review.contains("script-src 'none'"));
+        assert!(!review.contains("<script>"));
+        let review_doc = doc_json(&review);
+        assert_eq!(review_doc["fixer_passes"], 3);
+        assert_eq!(review_doc["fixer_cap"], 3);
+    }
+
+    fn assert_keep_place(html: &str) {
+        assert!(!html.contains("http-equiv=\"refresh\""));
+        assert!(html.contains("script-src 'sha256-"));
+        assert!(!html.contains("script-src 'none'"));
+        assert!(!html.contains("fetch("));
+        assert!(!html.contains("eval("));
+        assert!(!html.contains("innerHTML"));
+        assert_eq!(html.matches(&keep_tag()).count(), 1);
+        assert_eq!(csp_header(html), live_csp());
+        assert!(html.contains(&live_policy_meta()));
+    }
+
+    #[test]
+    fn sha256_matches_the_empty_and_abc_vectors() {
+        assert_eq!(
+            hex(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            b64(&sha256(b"")),
+            "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        const DIGITS: &[u8] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(DIGITS[(byte >> 4) as usize] as char);
+            out.push(DIGITS[(byte & 0xf) as usize] as char);
+        }
+        out
     }
 
     fn script_count(html: &str) -> usize {
         let mut rest = html;
         let mut count = 0;
         while let Some(idx) = rest.find("<script") {
-            count += 1;
-            assert!(
-                rest[idx..].starts_with("<script type=\"application/json\" id=\"keel-doc\">"),
-                "executable script"
-            );
+            let tail = &rest[idx..];
+            if tail.starts_with("<script>") {
+                let end = tail.find("</script>").expect("script closed");
+                assert_eq!(&tail["<script>".len()..end], KEEP_PLACE);
+            } else {
+                count += 1;
+                assert!(
+                    tail.starts_with("<script type=\"application/json\" id=\"keel-doc\">"),
+                    "executable script"
+                );
+            }
             rest = &rest[idx + 7..];
         }
         count

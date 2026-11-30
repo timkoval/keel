@@ -135,6 +135,10 @@ pub enum Role {
     Revise,
     Implement,
     Review,
+    /// Resolve conflict markers on the integrate worktree. Not a job.
+    Resolve,
+    /// Review that resolution. A clean result continues the merge.
+    ResolveReview,
 }
 
 impl Role {
@@ -144,6 +148,8 @@ impl Role {
             Role::Revise => "revise",
             Role::Implement => "implement",
             Role::Review => "review",
+            Role::Resolve => "resolve",
+            Role::ResolveReview => "resolve_review",
         }
     }
 }
@@ -408,17 +414,51 @@ pub fn claim_item(conn: &mut Connection, item_id: &str, spec: ClaimSpec) -> Resu
         let next = match (spec.role, item.state) {
             (Role::Plan, ItemState::Inbox) => ItemState::Planning,
             (Role::Revise, ItemState::RevisionRequested) => ItemState::Revising,
+            (Role::Resolve | Role::ResolveReview, ItemState::MergeConflict) => {
+                ItemState::MergeConflict
+            }
             (Role::Plan | Role::Revise, _) => {
                 return Err(conflict(item.state, "claim role does not match item state"));
             }
+            (Role::Resolve | Role::ResolveReview, _) => {
+                return Err(conflict(
+                    item.state,
+                    "resolve claim requires merge_conflict",
+                ));
+            }
             (Role::Implement | Role::Review, _) => {
                 return Err(Error::Invalid(
-                    "item claim role must be plan or revise".into(),
+                    "item claim role must be plan, revise, or resolve".into(),
                 ));
             }
         };
+        if spec.role == Role::ResolveReview {
+            let worker: Option<String> = tx
+                .query_row(
+                    "SELECT merge_worker FROM items WHERE id = ?1",
+                    params![item_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            match worker.as_deref() {
+                Some(worker) if !worker.is_empty() && worker != spec.worker_id => {}
+                _ => {
+                    return Err(conflict(
+                        item.state,
+                        "resolution reviewer must differ from merge_worker",
+                    ));
+                }
+            }
+        }
         let now = sql_now(tx)?;
         let claim = write_item_claim(tx, item_id, &spec, next, &now)?;
+        if spec.role == Role::Resolve {
+            tx.execute(
+                "UPDATE items SET merge_worker = ?1 WHERE id = ?2",
+                params![spec.worker_id, item_id],
+            )?;
+        }
         event(
             tx,
             &now,
@@ -489,7 +529,7 @@ pub fn claim_job(conn: &mut Connection, job_id: &str, spec: ClaimSpec) -> Result
                 }
                 JobState::InReview
             }
-            Role::Plan | Role::Revise => {
+            Role::Plan | Role::Revise | Role::Resolve | Role::ResolveReview => {
                 return Err(Error::Invalid(
                     "job claim role must be implement or review".into(),
                 ));
@@ -580,6 +620,8 @@ pub fn release_item(conn: &mut Connection, item_id: &str, release: Release) -> R
             ItemState::Planning => ItemState::Inbox,
             ItemState::Revising if open > 0 => ItemState::RevisionRequested,
             ItemState::Revising => ItemState::AwaitingPlanReview,
+            // The conflict stays. Releasing the fixer or the reviewer does not merge.
+            ItemState::MergeConflict => ItemState::MergeConflict,
             _ => {
                 return Err(conflict(
                     item.state,
@@ -771,9 +813,44 @@ pub fn heartbeat_item(conn: &mut Connection, item_id: &str, claim_token: &str) -
     })
 }
 
-/// Stored only because the grok argv passes `--permission-mode default`, which
-/// forces this launch out of config `always-approve` and `auto`. There is no
-/// path that writes `always-approve`.
+/// The Grok transcript for this card. Later plan, revise, and job runs load it.
+pub fn set_item_grok_session(conn: &mut Connection, item_id: &str, session_id: &str) -> Result<()> {
+    if !valid_grok_session_id(session_id) {
+        return Err(Error::Invalid("grok session id is not usable".into()));
+    }
+    with_tx(conn, |tx| {
+        let updated = tx.execute(
+            "UPDATE items SET grok_session_id = ?1 WHERE id = ?2",
+            params![session_id, item_id],
+        )?;
+        if updated != 1 {
+            return Err(Error::NotFound(item_id.to_string()));
+        }
+        Ok(())
+    })
+}
+
+pub fn item_grok_session(conn: &Connection, item_id: &str) -> Result<Option<String>> {
+    let found: Option<Option<String>> = conn
+        .query_row(
+            "SELECT grok_session_id FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.flatten().filter(|sid| valid_grok_session_id(sid)))
+}
+
+fn valid_grok_session_id(session_id: &str) -> bool {
+    (8..=80).contains(&session_id.len())
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Stored when a Grok plan job still launches in ask mode.
+/// Implement and review jobs record `auto`. There is no path that writes
+/// `always-approve`.
 pub fn set_job_permission_ask(
     conn: &mut Connection,
     job_id: &str,
@@ -1298,6 +1375,37 @@ pub fn fail_implement(
     })
 }
 
+/// The only dirt was machine-local, and it is gone, but the branch did not move.
+/// Queue the job without a `retry` event, so it is not started again.
+pub fn queue_local_noise(conn: &mut Connection, job_id: &str) -> Result<()> {
+    with_tx(conn, |tx| {
+        let job = load_job(tx, job_id)?;
+        if job.state != JobState::Implementing
+            || job.claim_token.is_some()
+            || job.blocked_reason.as_deref() != Some("dirty")
+        {
+            return Err(conflict(
+                job.state,
+                "local noise requires implementing, unclaimed, blocked_reason=dirty",
+            ));
+        }
+        let now = sql_now(tx)?;
+        clear_job_claim(tx, job_id, JobState::Queued, &now, None, None)?;
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(&job.item_id),
+            Some(job_id),
+            "fail_clean",
+            Some(job.state.as_str()),
+            Some(JobState::Queued.as_str()),
+            Some("local noise"),
+        )?;
+        Ok(())
+    })
+}
+
 pub fn retry_job(conn: &mut Connection, job_id: &str) -> Result<()> {
     with_tx(conn, |tx| {
         let job = load_job(tx, job_id)?;
@@ -1527,6 +1635,31 @@ pub fn merge_item(conn: &mut Connection, item_id: &str, merged_sha: &str) -> Res
     })
 }
 
+/// One note per conflict episode. The daemon stops launching the fixer after
+/// this, until `merge_abort` or a finished merge starts a new episode.
+pub fn record_resolve_cap(conn: &mut Connection, item_id: &str, cap: i64) -> Result<()> {
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.state != ItemState::MergeConflict {
+            return Err(conflict(item.state, "resolve cap requires merge_conflict"));
+        }
+        let now = sql_now(tx)?;
+        let detail = cap.to_string();
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(item_id),
+            None,
+            "resolve_cap",
+            Some(item.state.as_str()),
+            Some(item.state.as_str()),
+            Some(&detail),
+        )?;
+        Ok(())
+    })
+}
+
 pub fn mark_merge_conflict(conn: &mut Connection, item_id: &str, kind: ConflictKind) -> Result<()> {
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
@@ -1542,7 +1675,11 @@ pub fn mark_merge_conflict(conn: &mut Connection, item_id: &str, kind: ConflictK
         }
         let now = sql_now(tx)?;
         tx.execute(
-            "UPDATE items SET state = 'merge_conflict', conflict_kind = ?1, updated_at = ?2
+            "UPDATE items SET
+                state = 'merge_conflict',
+                conflict_kind = ?1,
+                merge_review_json = NULL,
+                updated_at = ?2
              WHERE id = ?3",
             params![kind.as_str(), now, item_id],
         )?;
@@ -1556,6 +1693,136 @@ pub fn mark_merge_conflict(conn: &mut Connection, item_id: &str, kind: ConflictK
             Some(item.state.as_str()),
             Some(ItemState::MergeConflict.as_str()),
             Some(kind.as_str()),
+        )?;
+        Ok(())
+    })
+}
+
+/// The integrate commit is in. The claim drops. The item stays `merge_conflict`
+/// until a clean resolution review continues the merge.
+pub fn submit_resolve(
+    conn: &mut Connection,
+    item_id: &str,
+    claim_token: &str,
+    head: &str,
+) -> Result<()> {
+    if head.len() != 40 || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::Invalid("resolve head is not a commit".into()));
+    }
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.state != ItemState::MergeConflict {
+            return Err(conflict(
+                item.state,
+                "resolve submit requires merge_conflict",
+            ));
+        }
+        match_token(item.claim_token.as_deref(), claim_token, item.state)?;
+        let role: Option<String> = tx
+            .query_row(
+                "SELECT claim_role FROM items WHERE id = ?1",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if role.as_deref() != Some("resolve") {
+            return Err(conflict(
+                item.state,
+                "resolve submit requires a resolve claim",
+            ));
+        }
+        let now = sql_now(tx)?;
+        clear_item_claim(
+            tx,
+            item_id,
+            ItemState::MergeConflict,
+            &now,
+            Some(claim_token),
+            None,
+        )?;
+        event(
+            tx,
+            &now,
+            WORKER,
+            Some(item_id),
+            None,
+            "submit_resolve",
+            Some(item.state.as_str()),
+            Some(ItemState::MergeConflict.as_str()),
+            Some(head),
+        )?;
+        Ok(())
+    })
+}
+
+/// Stores the resolution review and drops the claim. `clean` is the daemon's
+/// reading of verdict and residual risk. The merge itself is a later step.
+pub fn submit_resolve_review(
+    conn: &mut Connection,
+    item_id: &str,
+    claim_token: &str,
+    review_json: &str,
+    clean: bool,
+    tree: DetachedWorktree,
+) -> Result<()> {
+    if review_json.len() > DOC_MAX {
+        return Err(Error::Invalid("document exceeds 256 KiB".into()));
+    }
+    let review_value: serde_json::Value = serde_json::from_str(review_json)
+        .map_err(|err| Error::Invalid(format!("review is not JSON: {err}")))?;
+    if review_value.as_object().is_none() {
+        return Err(Error::Invalid(
+            "review document must be a JSON object".into(),
+        ));
+    }
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.state != ItemState::MergeConflict {
+            return Err(conflict(
+                item.state,
+                "resolution review requires merge_conflict",
+            ));
+        }
+        match_token(item.claim_token.as_deref(), claim_token, item.state)?;
+        check_detached(tree, item.state)?;
+        let role: Option<String> = tx
+            .query_row(
+                "SELECT claim_role FROM items WHERE id = ?1",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if role.as_deref() != Some("resolve_review") {
+            return Err(conflict(
+                item.state,
+                "resolution review requires a resolve_review claim",
+            ));
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET merge_review_json = ?1 WHERE id = ?2 AND claim_token = ?3",
+            params![review_json, item_id, claim_token],
+        )?;
+        clear_item_claim(
+            tx,
+            item_id,
+            ItemState::MergeConflict,
+            &now,
+            Some(claim_token),
+            None,
+        )?;
+        event(
+            tx,
+            &now,
+            WORKER,
+            Some(item_id),
+            None,
+            "submit_resolve_review",
+            Some(item.state.as_str()),
+            Some(ItemState::MergeConflict.as_str()),
+            Some(if clean { "clean" } else { "risk" }),
         )?;
         Ok(())
     })
@@ -3553,6 +3820,31 @@ mod tests {
         );
         assert_eq!(state, "implementing");
         assert!(message.contains("dirty"), "{message}");
+        let retried = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'retry'",
+                params![job],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        queue_local_noise(&mut conn, &job).unwrap();
+        assert_eq!(job_state(&mut conn, &job), "queued");
+        assert!(blocked(&mut conn, &job).is_none());
+        let retries = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'retry'",
+                params![job],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(retries, retried);
+        let claim = claim_job(
+            &mut conn,
+            &job,
+            ClaimSpec::daemon("grok:impl", Role::Implement),
+        )
+        .unwrap();
+        fail_implement(&mut conn, &job, &claim.token, true).unwrap();
         retry_job(&mut conn, &job).unwrap();
         assert_eq!(job_state(&mut conn, &job), "queued");
         assert!(blocked(&mut conn, &job).is_none());
@@ -4244,6 +4536,69 @@ mod tests {
             )
             .unwrap();
         assert!(kind.is_none());
+    }
+
+    #[test]
+    fn resolve_claim_stays_in_conflict_and_the_reviewer_differs() {
+        let mut conn = mem();
+        let (id, _) = to_awaiting_merge(&mut conn);
+        mark_merge_conflict(&mut conn, &id, ConflictKind::Integrate).unwrap();
+        let fixer =
+            claim_item(&mut conn, &id, ClaimSpec::daemon("grok:fix", Role::Resolve)).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "merge_conflict");
+        let worker: String = conn
+            .query_row(
+                "SELECT merge_worker FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(worker, "grok:fix");
+        let (state, message) = conflict_of(
+            claim_item(
+                &mut conn,
+                &id,
+                ClaimSpec::daemon("grok:same", Role::ResolveReview),
+            )
+            .map(|_| ()),
+        );
+        assert_eq!(state, "merge_conflict");
+        assert!(
+            message.contains("held") || message.contains("differ"),
+            "{message}"
+        );
+        release_item(&mut conn, &id, Release::human()).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "merge_conflict");
+        assert!(claim_token_item(&mut conn, &id).is_none());
+        let (state, message) = conflict_of(
+            claim_item(
+                &mut conn,
+                &id,
+                ClaimSpec::daemon("grok:fix", Role::ResolveReview),
+            )
+            .map(|_| ()),
+        );
+        assert_eq!(state, "merge_conflict");
+        assert!(message.contains("differ"), "{message}");
+        let reviewer = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:other", Role::ResolveReview),
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "merge_conflict");
+        submit_resolve_review(
+            &mut conn,
+            &id,
+            &reviewer.token,
+            r#"{"verdict":"approve","summary":"merged cleanly","residual_risk":"none"}"#,
+            true,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        assert!(claim_token_item(&mut conn, &id).is_none());
+        assert_eq!(item_state(&mut conn, &id), "merge_conflict");
+        let _ = fixer;
     }
 
     #[test]

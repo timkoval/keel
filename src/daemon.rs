@@ -1,5 +1,5 @@
-//! One process owns the database. Mutations stay on the Unix socket.
-//! `127.0.0.1` serves GET document routes only.
+//! One process owns the database. Mutations stay on the Unix socket, except
+//! the card comment form, the plan approve form, and the job approve and fix forms.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -25,8 +25,8 @@ use crate::db::{open, Error, Result};
 use crate::http::{self, Request, Response};
 use crate::proc;
 use crate::render::{
-    self, BoardItemView, BoardJobView, BoardView, CardView, PlanJobView, PlanSection, PlanView,
-    PointView, QueueLink, QueueView,
+    self, BoardItemView, BoardJobView, BoardView, CardView, DiscussionTurn, PlanJobView,
+    PlanSection, PlanView, PointView, QueueLink, QueueView, ReviewView,
 };
 use crate::state::{self, RawIntake};
 
@@ -34,6 +34,10 @@ const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 /// Same cap the state machine enforces. Status only reports it.
 const LEASE_CAP: i64 = 4;
+/// Fixer launches for one conflict. The last commit can still be reviewed.
+/// Abort starts the count over. This is what stops a review loop from spending
+/// another Grok session every pass.
+const RESOLVE_CAP: i64 = 3;
 
 pub(crate) const ITEM_STATES: &[&str] = &[
     "inbox",
@@ -56,6 +60,9 @@ extern "C" {
 struct Shared {
     db: Mutex<Connection>,
     config: Config,
+    /// Test daemons leave this off so a note, an approval, or a finished
+    /// implement job does not spawn Grok.
+    auto_revise: bool,
 }
 
 pub(crate) struct LockGuard {
@@ -78,6 +85,10 @@ impl Drop for LockGuard {
 }
 
 pub(crate) fn serve(config: &Config, shutdown: &AtomicBool) -> Result<()> {
+    serve_with(config, shutdown, true)
+}
+
+fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Result<()> {
     ensure_private_dir(&config.data_dir)?;
     // Held for the process lifetime. The socket is unlinked only while this
     // flock is ours, so a second runtime dir cannot open the same database.
@@ -124,6 +135,7 @@ pub(crate) fn serve(config: &Config, shutdown: &AtomicBool) -> Result<()> {
     let shared = Arc::new(Shared {
         db: Mutex::new(db),
         config: config.clone(),
+        auto_revise,
     });
     // Before accept, so a restart cannot hand the worktree to a new claim
     // while the previous group is still alive. Failures leave the row leased.
@@ -161,6 +173,12 @@ pub(crate) fn serve(config: &Config, shutdown: &AtomicBool) -> Result<()> {
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
                 let _ = claim::reap(&shared.db, &shared.config.data_dir, false);
+                sweep_auto_revise(&shared);
+                sweep_auto_implement(&shared);
+                sweep_dirty_local(&shared);
+                sweep_auto_review(&shared);
+                sweep_feedback(&shared);
+                sweep_auto_merge(&shared);
             });
         }
         if idle {
@@ -183,7 +201,7 @@ impl Running {
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
         let cfg = config.clone();
-        let mut thread = Some(thread::spawn(move || serve(&cfg, &flag)));
+        let mut thread = Some(thread::spawn(move || serve_with(&cfg, &flag, false)));
         let started = std::time::Instant::now();
         loop {
             if UnixStream::connect(&config.socket_path).is_ok() {
@@ -327,6 +345,7 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "permit"
             | "accept"
             | "reject"
+            | "retry"
             | "merge"
     ) {
         return None;
@@ -361,6 +380,22 @@ fn mutate_response(
                 if let Err(err) = grok::ensure_grok_on_path() {
                     return fail(err);
                 }
+                let busy = {
+                    let conn = match lock_db(&shared.db) {
+                        Ok(conn) => conn,
+                        Err(err) => return fail(err),
+                    };
+                    match ticket_session_busy(&conn, target, id) {
+                        Ok(busy) => busy,
+                        Err(err) => return fail(err),
+                    }
+                };
+                if busy {
+                    return fail(Error::Conflict {
+                        state: "session".into(),
+                        message: "ticket session is in use".into(),
+                    });
+                }
             }
             if claude_job {
                 if let Err(err) = claude::ensure_claude_on_path() {
@@ -371,30 +406,7 @@ fn mutate_response(
             {
                 Ok(prepared) => {
                     if grok_job {
-                        let launch = grok::Launch {
-                            target: prepared.target,
-                            id: prepared.id.clone(),
-                            role: prepared.claim.role,
-                            token: prepared.claim.token.clone(),
-                            worktree: prepared.worktree.clone(),
-                            prompt_path: prepared.prompt_path.clone(),
-                        };
-                        let shared = Arc::clone(shared);
-                        thread::spawn(move || {
-                            let expected = launch
-                                .worktree
-                                .as_ref()
-                                .and_then(|path| crate::git::rev_parse(path, "HEAD").ok());
-                            let held = WorkerLaunch::from_grok(&launch);
-                            let result =
-                                grok::execute(&shared.db, &shared.config.data_dir, &launch);
-                            finish_worker(
-                                &shared,
-                                &held,
-                                expected.as_deref(),
-                                result.map(|done| done.output),
-                            );
-                        });
+                        launch_grok(Arc::clone(shared), &prepared);
                     } else if claude_job {
                         let launch = claude::Launch {
                             target: prepared.target,
@@ -508,6 +520,7 @@ fn mutate_response(
         "reject" => job_action(target, action, || {
             reject_response(shared, id, req, surface_cli)
         }),
+        "retry" => job_action(target, action, || retry_response(shared, id, surface_cli)),
         "merge" => item_action(target, action, || {
             merge_response(shared, id, req, surface_cli)
         }),
@@ -549,10 +562,15 @@ fn resolve_response(shared: &Shared, id: Option<&str>) -> Response {
     }
 }
 
-/// The document port has no create route. Tailscale Serve would forward the whole port.
-fn route_tcp(req: &Request, shared: &Shared) -> Response {
+/// The document port serves pages. The only writes are the board's comment
+/// and approve forms. Tailscale Serve forwards the whole port, so nothing
+/// else on it accepts a POST.
+fn route_tcp(req: &Request, shared: &Arc<Shared>) -> Response {
+    if req.method == "POST" {
+        return route_board_post(req, shared);
+    }
     if req.method != "GET" {
-        return method_not_allowed("GET");
+        return method_not_allowed("GET, POST");
     }
     match req.path.as_str() {
         "/health" => Response::json(200, json!({ "ok": true })),
@@ -562,9 +580,1512 @@ fn route_tcp(req: &Request, shared: &Shared) -> Response {
         other => match doc_route(other) {
             Some(Doc::Card(id)) => card_response(shared, id),
             Some(Doc::Plan { id, rev }) => plan_response(shared, id, rev),
+            Some(Doc::Review { item, job }) => review_response(shared, item, job),
             None => missing(other),
         },
     }
+}
+
+/// `/i/<id>/note` and `/i/<id>/approve` from the board page. Nothing else.
+fn board_post_route(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/i/")?;
+    let mut parts = rest.split('/');
+    let id = parts.next()?;
+    let action = parts.next()?;
+    if parts.next().is_some() || !render::safe_id(id) {
+        return None;
+    }
+    if !matches!(action, "note" | "approve") {
+        return None;
+    }
+    Some((id, action))
+}
+
+/// `/i/<item>/jobs/<job>/accept` or `/fix` from the board.
+fn board_job_route(path: &str) -> Option<(&str, &str, &str)> {
+    let rest = path.strip_prefix("/i/")?;
+    let mut parts = rest.split('/');
+    let item_id = parts.next()?;
+    if parts.next() != Some("jobs") {
+        return None;
+    }
+    let job_id = parts.next()?;
+    let action = parts.next()?;
+    if parts.next().is_some() || !matches!(action, "accept" | "fix") {
+        return None;
+    }
+    if !render::safe_id(item_id) || !render::safe_id(job_id) {
+        return None;
+    }
+    Some((item_id, job_id, action))
+}
+
+/// A page on another site cannot submit the form. A browser sets
+/// `Sec-Fetch-Site` and cannot change it. A client on the tailnet that sends
+/// neither that header nor `Origin` is allowed, which is the same reach as
+/// opening the board.
+fn same_origin_form(req: &Request) -> bool {
+    match http::header(&req.headers, "sec-fetch-site").map(str::trim) {
+        Some("same-origin") => true,
+        Some(_) => false,
+        None => match http::header(&req.headers, "origin").map(str::trim) {
+            None => true,
+            Some(origin) => origin_matches_request_host(origin, req),
+        },
+    }
+}
+
+fn origin_matches_request_host(origin: &str, req: &Request) -> bool {
+    let Some(origin_host) = origin
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest))
+        .filter(|host| !host.is_empty())
+    else {
+        return false;
+    };
+    http::header(&req.headers, "host")
+        .map(str::trim)
+        .is_some_and(|host| host.eq_ignore_ascii_case(origin_host))
+}
+
+fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
+    if let Some((item_id, job_id, action)) = board_job_route(&req.path) {
+        if !same_origin_form(req) {
+            return board_message(403, "This form only submits from the board page.");
+        }
+        return match action {
+            "accept" => board_accept(shared, item_id, job_id),
+            "fix" => board_fix(shared, item_id, job_id),
+            _ => method_not_allowed("GET"),
+        };
+    }
+    let Some((id, action)) = board_post_route(&req.path) else {
+        return method_not_allowed("GET");
+    };
+    if !same_origin_form(req) {
+        return board_message(403, "This form only submits from the board page.");
+    }
+    match action {
+        "note" => board_note(shared, id, req),
+        "approve" => board_approve(shared, id),
+        _ => method_not_allowed("GET"),
+    }
+}
+
+fn board_note(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
+    let text = match form_field(&req.body, "text") {
+        Ok(text) => text,
+        Err(err) => return board_fail(err),
+    };
+    if text.trim().chars().count() > 4000 {
+        return board_fail(Error::Invalid("note text is too long".into()));
+    }
+    let noted = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::note(&mut conn, id, &text)
+    };
+    if let Err(err) = noted {
+        return board_fail(err);
+    }
+    if let Err(err) = publish_plan(shared, id) {
+        return board_fail(err);
+    }
+    let _ = publish_card(shared, id);
+    maybe_auto_revise(shared, id);
+    see_other(&format!("/i/{id}/card"))
+}
+
+fn board_approve(shared: &Arc<Shared>, id: &str) -> Response {
+    let located = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match conn.query_row(
+            "SELECT state, repo, target_branch FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                ))
+            },
+        ) {
+            Ok(row) => Ok(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(id.to_string())),
+            Err(err) => Err(Error::Sqlite(err)),
+        }
+    };
+    let (state_name, repo, branch) = match located {
+        Ok(row) => row,
+        Err(err) => return board_fail(err),
+    };
+    if state_name != "awaiting_plan_review" {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "approve requires awaiting_plan_review".into(),
+        });
+    }
+    if repo.is_empty() || branch.is_empty() {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "repo and target_branch must be set".into(),
+        });
+    }
+    let sha = match crate::git::rev_parse(std::path::Path::new(&repo), &branch) {
+        Ok(sha) => sha,
+        Err(err) => return board_fail(err),
+    };
+    let approved = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::approve(&mut conn, id, &sha)
+    };
+    if let Err(err) = approved {
+        return board_fail(err);
+    }
+    if let Err(err) = publish_plan(shared, id) {
+        return board_fail(err);
+    }
+    maybe_auto_implement_item(shared, id);
+    see_other("/board")
+}
+
+fn board_accept(shared: &Shared, item_id: &str, job_id: &str) -> Response {
+    let accepted = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        let owner: Result<String> = conn
+            .query_row(
+                "SELECT item_id FROM jobs WHERE id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+            .and_then(|found| found.ok_or_else(|| Error::NotFound(job_id.to_string())));
+        match owner {
+            Ok(owner) if owner == item_id => state::accept_job(&mut conn, job_id),
+            Ok(_) => Err(Error::NotFound(job_id.to_string())),
+            Err(err) => Err(err),
+        }
+    };
+    if let Err(err) = accepted {
+        return board_fail(err);
+    }
+    see_other("/board")
+}
+
+/// Send an approved review back. The implementer reads that review and fixes
+/// the points it still leaves open. This does not accept the leaf or merge.
+fn board_fix(shared: &Arc<Shared>, item_id: &str, job_id: &str) -> Response {
+    let loaded = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match conn.query_row(
+            "SELECT item_id, state, review_json FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        ) {
+            Ok(row) => Ok(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(job_id.to_string())),
+            Err(err) => Err(Error::Sqlite(err)),
+        }
+    };
+    let (owner, state_name, json) = match loaded {
+        Ok(row) => row,
+        Err(err) => return board_fail(err),
+    };
+    if owner != item_id {
+        return board_fail(Error::NotFound(job_id.to_string()));
+    }
+    if state_name != "feedback_pending" {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "fix requires feedback_pending".into(),
+        });
+    }
+    let Some(json) = json.filter(|text| !text.is_empty()) else {
+        return board_fail(Error::Invalid("review is empty".into()));
+    };
+    let Some(note) = fix_note(&json) else {
+        return board_fail(Error::Invalid("review has no verdict".into()));
+    };
+    if let Err(err) = publish_review(shared, item_id, job_id) {
+        note_log(
+            &shared.config.data_dir,
+            job_id,
+            &format!("review html: {err}"),
+        );
+    }
+    let rejected = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::reject_job(&mut conn, job_id, &note)
+    };
+    if let Err(err) = rejected {
+        return board_fail(err);
+    }
+    maybe_auto_implement(shared, job_id);
+    see_other("/board")
+}
+
+fn fix_note(json: &str) -> Option<String> {
+    let (_, body) = render::review_feedback(json)?;
+    let mut text = String::from(
+        "Read the previous review and fix every point it still leaves open. Commit on this branch.\n\n",
+    );
+    text.push_str(&body);
+    if text.chars().count() > 4000 {
+        text = text.chars().take(4000).collect();
+    }
+    Some(text)
+}
+
+fn see_other(location: &str) -> Response {
+    let mut response = Response::text(303, "text/plain; charset=utf-8", "see other");
+    response
+        .extra
+        .push(("Location".into(), location.to_string()));
+    response
+}
+
+/// A comment during plan review starts one Grok revise. A later comment starts
+/// the next one. A revise that exits without a new comment is not started again.
+fn maybe_auto_revise(shared: &Arc<Shared>, id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    let wants = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match wants_auto_revise(&conn, id) {
+            Ok(wants) => wants,
+            Err(err) => {
+                note_log(&shared.config.data_dir, id, &format!("auto revise: {err}"));
+                return;
+            }
+        }
+    };
+    if !wants {
+        return;
+    }
+    if ticket_is_busy(shared, Target::Item, id) {
+        return;
+    }
+    if let Err(err) = grok::ensure_grok_on_path() {
+        note_log(&shared.config.data_dir, id, &format!("auto revise: {err}"));
+        return;
+    }
+    let input = claim::ClaimInput {
+        role: state::Role::Revise,
+        adapter: Some("grok".into()),
+        worker_id: None,
+        pid: None,
+    };
+    match claim::claim_and_prepare(
+        &shared.db,
+        Target::Item,
+        id,
+        &input,
+        &shared.config.data_dir,
+    ) {
+        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
+        Err(err) => note_log(&shared.config.data_dir, id, &format!("auto revise: {err}")),
+    }
+}
+
+fn sweep_auto_revise(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM items
+             WHERE state = 'revision_requested' AND claim_token IS NULL
+             ORDER BY updated_at, id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        let mut ids = Vec::new();
+        for id in rows.flatten() {
+            ids.push(id);
+        }
+        ids
+    };
+    for id in ids {
+        maybe_auto_revise(shared, &id);
+    }
+}
+
+fn wants_auto_revise(conn: &Connection, id: &str) -> Result<bool> {
+    let found = conn
+        .query_row(
+            "SELECT state, claim_token IS NOT NULL FROM items WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    let Some((state_name, claimed)) = found else {
+        return Ok(false);
+    };
+    if state_name != "revision_requested" || claimed {
+        return Ok(false);
+    }
+    let newest = conn
+        .query_row(
+            "SELECT MAX(created_at) FROM open_points
+             WHERE item_id = ?1 AND status = 'open'",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(point_at) = newest else {
+        return Ok(false);
+    };
+    let claimed_at = conn
+        .query_row(
+            "SELECT MAX(e.at) FROM events e
+             WHERE e.item_id = ?1 AND e.kind = 'claim' AND e.detail = 'revise'
+               AND NOT EXISTS (
+                 SELECT 1 FROM events r
+                 WHERE r.item_id = e.item_id AND r.kind = 'release' AND r.at = e.at
+               )",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    // Same-second claim and remark compare equal. A later claim is newer and
+    // stays put, so a revise that dies after it started does not loop. A claim
+    // released in that same second never started, so it does not count.
+    Ok(claimed_at.is_none_or(|at| point_at >= at))
+}
+
+/// One Grok process loads the card session. Another claim on the card waits.
+fn ticket_is_busy(shared: &Shared, target: Target, id: &str) -> bool {
+    let Ok(conn) = lock_db(&shared.db) else {
+        return true;
+    };
+    ticket_session_busy(&conn, target, id).unwrap_or(true)
+}
+
+fn ticket_session_busy(conn: &Connection, target: Target, id: &str) -> Result<bool> {
+    let item_id = match target {
+        Target::Item => id.to_string(),
+        Target::Job => match conn.query_row(
+            "SELECT item_id FROM jobs WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(item_id) => item_id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Err(Error::NotFound(id.to_string()))
+            }
+            Err(err) => return Err(Error::Sqlite(err)),
+        },
+    };
+    let other_job: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM jobs
+         WHERE item_id = ?1 AND claim_token IS NOT NULL AND id != ?2",
+        params![item_id, id],
+        |row| row.get(0),
+    )?;
+    if other_job > 0 {
+        return Ok(true);
+    }
+    if target == Target::Job {
+        let held: bool = conn.query_row(
+            "SELECT claim_token IS NOT NULL FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        return Ok(held);
+    }
+    Ok(false)
+}
+
+/// Approve starts every leaf. Reject and retry start that one leaf again.
+/// A claim that already happened is not started again, so a dead run stays queued.
+fn maybe_auto_implement_item(shared: &Arc<Shared>, item_id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match queued_job_ids(&conn, Some(item_id)) {
+            Ok(ids) => ids,
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    item_id,
+                    &format!("auto implement: {err}"),
+                );
+                return;
+            }
+        }
+    };
+    for id in ids {
+        maybe_auto_implement(shared, &id);
+    }
+}
+
+fn maybe_auto_implement(shared: &Arc<Shared>, id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    let wants = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match wants_auto_implement(&conn, id) {
+            Ok(wants) => wants,
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    id,
+                    &format!("auto implement: {err}"),
+                );
+                return;
+            }
+        }
+    };
+    if !wants {
+        return;
+    }
+    if ticket_is_busy(shared, Target::Job, id) {
+        return;
+    }
+    if let Err(err) = grok::ensure_grok_on_path() {
+        note_log(
+            &shared.config.data_dir,
+            id,
+            &format!("auto implement: {err}"),
+        );
+        return;
+    }
+    let input = claim::ClaimInput {
+        role: state::Role::Implement,
+        adapter: Some("grok".into()),
+        worker_id: None,
+        pid: None,
+    };
+    match claim::claim_and_prepare(&shared.db, Target::Job, id, &input, &shared.config.data_dir) {
+        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
+        Err(err) => note_log(
+            &shared.config.data_dir,
+            id,
+            &format!("auto implement: {err}"),
+        ),
+    }
+}
+
+/// An implement that already exited dirty, when the only dirt is machine-local.
+/// A commit on the branch is retried. No commit is queued and not started again.
+fn sweep_dirty_local(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    let rows = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, item_id, worktree, base_sha, branch FROM jobs
+             WHERE state = 'implementing' AND claim_token IS NULL
+               AND blocked_reason = 'dirty' AND worktree IS NOT NULL",
+        ) else {
+            return;
+        };
+        let Ok(found) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        }) else {
+            return;
+        };
+        found
+            .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()
+            .unwrap_or_default()
+    };
+    for (id, item_id, worktree, base, branch) in rows {
+        let path = PathBuf::from(&worktree);
+        if let Err(err) = crate::git::restore_local_noise(&path) {
+            note_log(&shared.config.data_dir, &id, &format!("local noise: {err}"));
+            continue;
+        }
+        let Ok(snap) = crate::git::snapshot(&path) else {
+            continue;
+        };
+        if !snap.porcelain.trim().is_empty() {
+            continue;
+        }
+        let branch = branch.unwrap_or_else(|| format!("keel/{item_id}/{id}"));
+        if snap.branch != branch {
+            continue;
+        }
+        let moved = base
+            .filter(|sha| !sha.is_empty())
+            .is_some_and(|sha| sha != snap.head);
+        let acted = {
+            let Ok(mut conn) = lock_db(&shared.db) else {
+                continue;
+            };
+            if moved {
+                state::retry_job(&mut conn, &id)
+            } else {
+                state::queue_local_noise(&mut conn, &id)
+            }
+        };
+        if let Err(err) = acted {
+            note_log(&shared.config.data_dir, &id, &format!("local noise: {err}"));
+            continue;
+        }
+        if moved {
+            maybe_auto_implement(shared, &id);
+        }
+    }
+}
+
+fn sweep_auto_implement(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        queued_job_ids(&conn, None).unwrap_or_default()
+    };
+    for id in ids {
+        maybe_auto_implement(shared, &id);
+    }
+}
+
+/// A submitted implement starts a different worker. A review that already
+/// claimed this submit is not started again, so a dead review stays put.
+fn maybe_auto_review(shared: &Arc<Shared>, id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    let wants = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match wants_auto_review(&conn, id) {
+            Ok(wants) => wants,
+            Err(err) => {
+                note_log(&shared.config.data_dir, id, &format!("auto review: {err}"));
+                return;
+            }
+        }
+    };
+    if !wants {
+        return;
+    }
+    if ticket_is_busy(shared, Target::Job, id) {
+        return;
+    }
+    if let Err(err) = grok::ensure_grok_on_path() {
+        note_log(&shared.config.data_dir, id, &format!("auto review: {err}"));
+        return;
+    }
+    let input = claim::ClaimInput {
+        role: state::Role::Review,
+        adapter: Some("grok".into()),
+        worker_id: None,
+        pid: None,
+    };
+    match claim::claim_and_prepare(&shared.db, Target::Job, id, &input, &shared.config.data_dir) {
+        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
+        Err(err) => note_log(&shared.config.data_dir, id, &format!("auto review: {err}")),
+    }
+}
+
+fn sweep_auto_review(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT j.id FROM jobs j
+             JOIN items i ON i.id = j.item_id
+             WHERE j.state = 'ready_for_review' AND j.claim_token IS NULL
+               AND i.state = 'implementing'
+             ORDER BY j.ord, j.id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        let mut ids = Vec::new();
+        for id in rows.flatten() {
+            ids.push(id);
+        }
+        ids
+    };
+    for id in ids {
+        maybe_auto_review(shared, &id);
+    }
+}
+
+fn wants_auto_review(conn: &Connection, id: &str) -> Result<bool> {
+    let found = conn
+        .query_row(
+            "SELECT j.state, j.claim_token IS NOT NULL,
+                    COALESCE(j.blocked_reason, '') != '',
+                    EXISTS(SELECT 1 FROM jobs c WHERE c.parent_job_id = j.id),
+                    i.state, j.implementer_worker IS NOT NULL
+             FROM jobs j JOIN items i ON i.id = j.item_id
+             WHERE j.id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, bool>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state_name, claimed, blocked, container, item_state, has_implementer)) = found else {
+        return Ok(false);
+    };
+    if state_name != "ready_for_review"
+        || claimed
+        || blocked
+        || container
+        || !has_implementer
+        || item_state != "implementing"
+    {
+        return Ok(false);
+    }
+    let trigger = conn
+        .query_row(
+            "SELECT MAX(at) FROM events
+             WHERE job_id = ?1 AND kind = 'submit_implement'",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(trigger_at) = trigger else {
+        return Ok(false);
+    };
+    let claimed_at = conn
+        .query_row(
+            "SELECT MAX(at) FROM events
+             WHERE job_id = ?1 AND kind = 'claim' AND detail = 'review'",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(claimed_at.is_none_or(|at| trigger_at > at))
+}
+
+/// A comments verdict, a finding, or a residual risk goes back to the
+/// implementer. A clean approve stays for the board button. Anything else waits.
+fn settle_review(shared: &Arc<Shared>, id: &str) {
+    let pending = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match review_pending(&conn, id) {
+            Ok(pending) => pending,
+            Err(err) => {
+                note_log(&shared.config.data_dir, id, &format!("review: {err}"));
+                return;
+            }
+        }
+    };
+    let Some((item_id, json)) = pending else {
+        return;
+    };
+    if let Err(err) = publish_review(shared, &item_id, id) {
+        note_log(&shared.config.data_dir, id, &format!("review html: {err}"));
+    }
+    let Some((verdict, mut note)) = render::review_feedback(&json) else {
+        return;
+    };
+    let risk = render::review_has_risk(&json);
+    if verdict != "comments" && !risk {
+        return;
+    }
+    if risk {
+        note = format!(
+            "The review still names a risk. Fix every finding and residual risk. Commit on this branch.\n\n{note}"
+        );
+        if note.chars().count() > 4000 {
+            note = note.chars().take(4000).collect();
+        }
+    }
+    {
+        let Ok(mut conn) = lock_db(&shared.db) else {
+            return;
+        };
+        if let Err(err) = state::reject_job(&mut conn, id, &note) {
+            note_log(
+                &shared.config.data_dir,
+                id,
+                &format!("review comments: {err}"),
+            );
+            return;
+        }
+    }
+    maybe_auto_implement(shared, id);
+}
+
+fn sweep_feedback(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM jobs
+             WHERE state = 'feedback_pending' AND claim_token IS NULL
+             ORDER BY updated_at, id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        rows.flatten().collect::<Vec<_>>()
+    };
+    for id in ids {
+        settle_review(shared, &id);
+    }
+}
+
+fn review_pending(conn: &Connection, id: &str) -> Result<Option<(String, String)>> {
+    let row = conn
+        .query_row(
+            "SELECT item_id, state, review_json FROM jobs WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((item_id, state_name, json)) = row else {
+        return Ok(None);
+    };
+    if state_name != "feedback_pending" {
+        return Ok(None);
+    }
+    let Some(json) = json.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some((item_id, json)))
+}
+
+fn queued_job_ids(conn: &Connection, item_id: Option<&str>) -> Result<Vec<String>> {
+    let sql = match item_id {
+        Some(_) => {
+            "SELECT j.id FROM jobs j
+             JOIN items i ON i.id = j.item_id
+             WHERE j.item_id = ?1 AND j.state = 'queued' AND j.claim_token IS NULL
+               AND i.state IN ('awaiting_implementation', 'implementing')
+             ORDER BY j.ord, j.id"
+        }
+        None => {
+            "SELECT j.id FROM jobs j
+             JOIN items i ON i.id = j.item_id
+             WHERE j.state = 'queued' AND j.claim_token IS NULL
+               AND i.state IN ('awaiting_implementation', 'implementing')
+             ORDER BY j.ord, j.id"
+        }
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let mut ids = Vec::new();
+    match item_id {
+        Some(id) => {
+            for id in stmt.query_map(params![id], |row| row.get::<_, String>(0))? {
+                ids.push(id?);
+            }
+        }
+        None => {
+            for id in stmt.query_map([], |row| row.get::<_, String>(0))? {
+                ids.push(id?);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+fn wants_auto_implement(conn: &Connection, id: &str) -> Result<bool> {
+    let found = conn
+        .query_row(
+            "SELECT j.state, j.claim_token IS NOT NULL,
+                    COALESCE(j.blocked_reason, '') != '',
+                    EXISTS(SELECT 1 FROM jobs c WHERE c.parent_job_id = j.id),
+                    i.state
+             FROM jobs j JOIN items i ON i.id = j.item_id
+             WHERE j.id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state_name, claimed, blocked, container, item_state)) = found else {
+        return Ok(false);
+    };
+    if state_name != "queued" || claimed || blocked || container {
+        return Ok(false);
+    }
+    if item_state != "awaiting_implementation" && item_state != "implementing" {
+        return Ok(false);
+    }
+    let trigger = conn
+        .query_row(
+            "SELECT MAX(at) FROM (
+                SELECT e.at AS at FROM events e
+                JOIN jobs j ON j.item_id = e.item_id
+                WHERE j.id = ?1 AND e.kind = 'approve'
+                UNION ALL
+                SELECT at FROM events
+                WHERE job_id = ?1 AND kind IN ('reject', 'retry')
+             )",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(trigger_at) = trigger else {
+        return Ok(false);
+    };
+    let claimed_at = conn
+        .query_row(
+            "SELECT MAX(at) FROM events
+             WHERE job_id = ?1 AND kind = 'claim' AND detail = 'implement'",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(claimed_at.is_none_or(|at| trigger_at > at))
+}
+
+/// One item per repo, then each repo's oldest conflict. A conflict blocks only
+/// its own repo. Nothing is pushed.
+fn sweep_auto_merge(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    merge_waiting(shared);
+    for id in open_conflicts(shared) {
+        drive_one_conflict(shared, &id);
+    }
+}
+
+fn merge_waiting(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT i.id FROM items i
+             WHERE i.state = 'awaiting_merge'
+               AND i.id = (
+                 SELECT o.id FROM items o
+                 WHERE o.state = 'awaiting_merge' AND o.repo IS i.repo
+                 ORDER BY o.updated_at, o.id
+                 LIMIT 1
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM items b
+                 WHERE b.repo IS i.repo
+                   AND (
+                     b.state = 'merge_conflict'
+                     OR b.claim_role IN ('resolve', 'resolve_review')
+                   )
+               )
+             ORDER BY i.updated_at, i.id",
+        ) else {
+            return;
+        };
+        let Ok(found) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+            return;
+        };
+        found
+            .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()
+            .unwrap_or_default()
+    };
+    for id in ids {
+        merge_item(shared, &id, crate::git::MergeMode::Auto);
+    }
+}
+
+fn open_conflicts(shared: &Shared) -> Vec<String> {
+    let Ok(conn) = lock_db(&shared.db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT i.id FROM items i
+         WHERE i.state = 'merge_conflict' AND i.claim_token IS NULL
+           AND i.id = (
+             SELECT o.id FROM items o
+             WHERE o.state = 'merge_conflict' AND o.claim_token IS NULL
+               AND o.repo IS i.repo
+             ORDER BY o.updated_at, o.id
+             LIMIT 1
+           )
+         ORDER BY i.updated_at, i.id",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(found) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    found
+        .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()
+        .unwrap_or_default()
+}
+
+fn drive_one_conflict(shared: &Arc<Shared>, id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    let next = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match conflict_step(&conn, id) {
+            Ok(step) => step,
+            Err(err) => {
+                note_log(&shared.config.data_dir, id, &format!("auto merge: {err}"));
+                return;
+            }
+        }
+    };
+    match next {
+        ConflictStep::Continue => {
+            // A clean review does not mean the merge commit exists. Unmerged
+            // paths stay with the fixer. The daemon does not retry git merge.
+            if integrate_still_open(shared, id) {
+                hand_merge_to_fixer(shared, id);
+            } else {
+                continue_resolution(shared, id);
+            }
+        }
+        ConflictStep::Review => launch_resolve(shared, id, state::Role::ResolveReview),
+        ConflictStep::Resolve => launch_resolve(shared, id, state::Role::Resolve),
+        ConflictStep::Wait => note_resolve_cap(shared, id),
+    }
+}
+
+fn resolve_passes(conn: &Connection, id: &str) -> Result<i64> {
+    let count = conn.query_row(
+        "SELECT COUNT(*) FROM events
+         WHERE item_id = ?1 AND kind = 'claim' AND detail = 'resolve'
+           AND id > COALESCE((
+             SELECT MAX(id) FROM events
+             WHERE item_id = ?1 AND kind IN ('awaiting_merge', 'merge', 'merge_abort')
+           ), 0)",
+        params![id],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok(count)
+}
+
+fn resolve_capped(conn: &Connection, id: &str) -> Result<bool> {
+    Ok(resolve_passes(conn, id)? >= RESOLVE_CAP)
+}
+
+fn note_resolve_cap(shared: &Arc<Shared>, id: &str) {
+    let Ok(mut conn) = lock_db(&shared.db) else {
+        return;
+    };
+    let Ok(true) = resolve_capped(&conn, id) else {
+        return;
+    };
+    let Ok(true) = conflict_idle(&conn, id) else {
+        return;
+    };
+    let already = conn
+        .query_row(
+            "SELECT 1 FROM events
+             WHERE item_id = ?1 AND kind = 'resolve_cap'
+               AND id > COALESCE((
+                 SELECT MAX(id) FROM events
+                 WHERE item_id = ?1 AND kind IN ('awaiting_merge', 'merge', 'merge_abort')
+               ), 0)
+             LIMIT 1",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional();
+    if matches!(already, Ok(Some(()))) {
+        return;
+    }
+    if let Err(err) = state::record_resolve_cap(&mut conn, id, RESOLVE_CAP) {
+        note_log(&shared.config.data_dir, id, &format!("resolve cap: {err}"));
+        return;
+    }
+    note_log(
+        &shared.config.data_dir,
+        id,
+        &format!("resolve loop stopped after {RESOLVE_CAP} fixer passes"),
+    );
+}
+
+enum ConflictStep {
+    Continue,
+    Review,
+    Resolve,
+    Wait,
+}
+
+fn conflict_step(conn: &Connection, id: &str) -> Result<ConflictStep> {
+    let found = conn
+        .query_row(
+            "SELECT state, claim_token IS NOT NULL FROM items WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    let Some((state_name, claimed)) = found else {
+        return Ok(ConflictStep::Wait);
+    };
+    if state_name != "merge_conflict" || claimed {
+        return Ok(ConflictStep::Wait);
+    }
+    if resolution_accepted(conn, id)? {
+        return Ok(ConflictStep::Continue);
+    }
+    if wants_auto_resolve_review(conn, id)? {
+        return Ok(ConflictStep::Review);
+    }
+    if wants_auto_resolve(conn, id)? {
+        return Ok(ConflictStep::Resolve);
+    }
+    Ok(ConflictStep::Wait)
+}
+
+fn continue_resolution(shared: &Arc<Shared>, id: &str) {
+    let report = match crate::git::merge_local(
+        &shared.db,
+        &shared.config.data_dir,
+        id,
+        crate::git::MergeMode::AutoContinue,
+    ) {
+        Ok(report) => report,
+        Err(err) => {
+            let message = err.to_string();
+            note_log(
+                &shared.config.data_dir,
+                id,
+                &format!("auto merge continue: {message}"),
+            );
+            if fixer_must_finish(&message) {
+                hand_merge_to_fixer(shared, id);
+            }
+            return;
+        }
+    };
+    if report.state == "merge_conflict" {
+        launch_resolve(shared, id, state::Role::Resolve);
+    }
+}
+
+fn integrate_still_open(shared: &Shared, id: &str) -> bool {
+    let path = shared
+        .config
+        .data_dir
+        .join("worktrees")
+        .join(id)
+        .join("integrate");
+    if crate::git::conflicts_open(&path).unwrap_or(false) {
+        return true;
+    }
+    // Machine-local dirt is not an open merge. Restoring it keeps a clean
+    // review from spending another fixer pass.
+    let _ = crate::git::restore_local_noise(&path);
+    match crate::git::snapshot(&path) {
+        Ok(snap) => !snap.porcelain.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+fn fixer_must_finish(message: &str) -> bool {
+    message.contains("unmerged paths")
+        || message.contains("integrate worktree is dirty")
+        || message.contains("integrate HEAD did not move")
+}
+
+/// The merge is still open. Record that and give it to the fixer. A clean
+/// merge never comes through here.
+fn hand_merge_to_fixer(shared: &Arc<Shared>, id: &str) {
+    {
+        let Ok(mut conn) = lock_db(&shared.db) else {
+            return;
+        };
+        if let Err(err) = state::mark_merge_conflict(&mut conn, id, state::ConflictKind::Integrate)
+        {
+            note_log(&shared.config.data_dir, id, &format!("auto merge: {err}"));
+            return;
+        }
+    }
+    launch_resolve(shared, id, state::Role::Resolve);
+}
+
+fn merge_item(shared: &Shared, id: &str, mode: crate::git::MergeMode) {
+    if let Err(err) = crate::git::merge_local(&shared.db, &shared.config.data_dir, id, mode) {
+        note_log(&shared.config.data_dir, id, &format!("auto merge: {err}"));
+    }
+}
+
+fn launch_resolve(shared: &Arc<Shared>, id: &str, role: state::Role) {
+    if !shared.auto_revise {
+        return;
+    }
+    let wants = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let wants = match role {
+            state::Role::Resolve => wants_auto_resolve(&conn, id),
+            state::Role::ResolveReview => wants_auto_resolve_review(&conn, id),
+            _ => return,
+        };
+        match wants {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    id,
+                    &format!("auto {role}: {err}", role = role.as_str()),
+                );
+                return;
+            }
+        }
+    };
+    if !wants {
+        return;
+    }
+    if ticket_is_busy(shared, Target::Item, id) {
+        return;
+    }
+    if let Err(err) = grok::ensure_grok_on_path() {
+        note_log(
+            &shared.config.data_dir,
+            id,
+            &format!("auto {}: {err}", role.as_str()),
+        );
+        return;
+    }
+    let input = claim::ClaimInput {
+        role,
+        adapter: Some("grok".into()),
+        worker_id: None,
+        pid: None,
+    };
+    match claim::claim_and_prepare(
+        &shared.db,
+        Target::Item,
+        id,
+        &input,
+        &shared.config.data_dir,
+    ) {
+        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
+        Err(err) => note_log(
+            &shared.config.data_dir,
+            id,
+            &format!("auto {}: {err}", role.as_str()),
+        ),
+    }
+}
+
+fn wants_auto_resolve(conn: &Connection, id: &str) -> Result<bool> {
+    if !conflict_idle(conn, id)? || resolution_accepted(conn, id)? || resolve_capped(conn, id)? {
+        return Ok(false);
+    }
+    let trigger = later_at(
+        max_event(conn, id, "merge_conflict", None)?,
+        max_event(conn, id, "submit_resolve_review", Some("risk"))?,
+    );
+    let Some(trigger_at) = trigger else {
+        return Ok(false);
+    };
+    let claimed_at = role_claim_at(conn, id, "resolve")?;
+    Ok(claimed_at.is_none_or(|at| trigger_at > at))
+}
+
+fn wants_auto_resolve_review(conn: &Connection, id: &str) -> Result<bool> {
+    if !conflict_idle(conn, id)? {
+        return Ok(false);
+    }
+    let Some(submit_at) = max_event(conn, id, "submit_resolve", None)? else {
+        return Ok(false);
+    };
+    if let Some(conflict_at) = max_event(conn, id, "merge_conflict", None)? {
+        if conflict_at > submit_at {
+            return Ok(false);
+        }
+    }
+    if let Some(reviewed_at) = max_event(conn, id, "submit_resolve_review", None)? {
+        if reviewed_at >= submit_at {
+            return Ok(false);
+        }
+    }
+    let claimed_at = role_claim_at(conn, id, "resolve_review")?;
+    Ok(claimed_at.is_none_or(|at| submit_at > at))
+}
+
+fn resolution_accepted(conn: &Connection, id: &str) -> Result<bool> {
+    if !conflict_idle(conn, id)? {
+        return Ok(false);
+    }
+    let Some((review_id, at, detail)) = conn
+        .query_row(
+            "SELECT id, at, detail FROM events
+             WHERE item_id = ?1 AND kind = 'submit_resolve_review'
+             ORDER BY at DESC, id DESC LIMIT 1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if detail.as_deref() != Some("clean") {
+        return Ok(false);
+    }
+    let Some(submit_at) = max_event(conn, id, "submit_resolve", None)? else {
+        return Ok(false);
+    };
+    if at <= submit_at {
+        return Ok(false);
+    }
+    // A conflict recorded in the same second is still later. `at` is only
+    // second resolution, so the row id is what says the continue failed.
+    let conflict_after = conn
+        .query_row(
+            "SELECT 1 FROM events
+             WHERE item_id = ?1 AND kind = 'merge_conflict'
+               AND (at > ?2 OR (at = ?2 AND id > ?3))
+             LIMIT 1",
+            params![id, at, review_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    Ok(!conflict_after)
+}
+
+fn conflict_idle(conn: &Connection, id: &str) -> Result<bool> {
+    let found = conn
+        .query_row(
+            "SELECT state, claim_token IS NOT NULL FROM items WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?;
+    Ok(matches!(found, Some((state, false)) if state == "merge_conflict"))
+}
+
+fn max_event(
+    conn: &Connection,
+    id: &str,
+    kind: &str,
+    detail: Option<&str>,
+) -> Result<Option<String>> {
+    let at = if let Some(detail) = detail {
+        conn.query_row(
+            "SELECT MAX(at) FROM events
+             WHERE item_id = ?1 AND kind = ?2 AND detail = ?3",
+            params![id, kind, detail],
+            |row| row.get::<_, Option<String>>(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT MAX(at) FROM events WHERE item_id = ?1 AND kind = ?2",
+            params![id, kind],
+            |row| row.get::<_, Option<String>>(0),
+        )?
+    };
+    Ok(at)
+}
+
+fn role_claim_at(conn: &Connection, id: &str, detail: &str) -> Result<Option<String>> {
+    let at = conn.query_row(
+        "SELECT MAX(e.at) FROM events e
+         WHERE e.item_id = ?1 AND e.kind = 'claim' AND e.detail = ?2
+           AND NOT EXISTS (
+             SELECT 1 FROM events r
+             WHERE r.item_id = e.item_id AND r.kind = 'release' AND r.at = e.at
+           )",
+        params![id, detail],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    Ok(at)
+}
+
+fn later_at(left: Option<String>, right: Option<String>) -> Option<String> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(if left > right { left } else { right }),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    }
+}
+
+fn launch_grok(shared: Arc<Shared>, prepared: &claim::Prepared) {
+    let resume_session = {
+        let conn = lock_db(&shared.db).ok();
+        conn.and_then(|conn| {
+            state::item_grok_session(&conn, &prepared.item_id)
+                .ok()
+                .flatten()
+        })
+    };
+    let launch = grok::Launch {
+        target: prepared.target,
+        id: prepared.id.clone(),
+        item_id: prepared.item_id.clone(),
+        role: prepared.claim.role,
+        token: prepared.claim.token.clone(),
+        worktree: prepared.worktree.clone(),
+        prompt_path: prepared.prompt_path.clone(),
+        resume_session,
+    };
+    thread::spawn(move || {
+        let expected = launch
+            .worktree
+            .as_ref()
+            .and_then(|path| crate::git::rev_parse(path, "HEAD").ok());
+        let held = WorkerLaunch::from_grok(&launch);
+        let result = grok::execute(&shared.db, &shared.config.data_dir, &launch);
+        finish_worker(
+            &shared,
+            &held,
+            expected.as_deref(),
+            result.map(|done| done.output),
+        );
+    });
+}
+
+fn board_fail(err: Error) -> Response {
+    board_message(http::status_code(&err), &err.to_string())
+}
+
+fn board_message(status: u16, message: &str) -> Response {
+    let mut response = Response::html(format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>board</title></head><body><p>{}</p><p><a href=\"/board\">board</a></p></body></html>",
+        render::escape(message)
+    ));
+    response.status = status;
+    response
+}
+
+fn form_field(body: &[u8], name: &str) -> Result<String> {
+    let text = std::str::from_utf8(body).map_err(|_| Error::Invalid("form is not utf-8".into()))?;
+    for pair in text.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_form(key)? == name {
+            return decode_form(value);
+        }
+    }
+    Err(Error::Invalid(format!("{name} is required")))
+}
+
+fn decode_form(raw: &str) -> Result<String> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => out.push(b' '),
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
+                    .ok()
+                    .and_then(|text| u8::from_str_radix(text, 16).ok());
+                let Some(byte) = hex else {
+                    return Err(Error::Invalid("form escape is invalid".into()));
+                };
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+            b'%' => return Err(Error::Invalid("form escape is invalid".into())),
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    String::from_utf8(out).map_err(|_| Error::Invalid("form is not utf-8".into()))
 }
 
 fn method_not_allowed(allow: &str) -> Response {
@@ -654,7 +2175,7 @@ fn accept_response(shared: &Shared, id: &str, surface_cli: bool) -> Response {
     }
 }
 
-fn reject_response(shared: &Shared, id: &str, req: &Request, surface_cli: bool) -> Response {
+fn reject_response(shared: &Arc<Shared>, id: &str, req: &Request, surface_cli: bool) -> Response {
     if let Err(err) = require_cli(surface_cli) {
         return fail(err);
     }
@@ -677,15 +2198,49 @@ fn reject_response(shared: &Shared, id: &str, req: &Request, surface_cli: bool) 
         }
     };
     match rejected {
-        Ok((job_state, item_id, item_state)) => Response::json(
-            200,
-            json!({
-                "id": id,
-                "state": job_state,
-                "item_id": item_id,
-                "item_state": item_state,
-            }),
-        ),
+        Ok((job_state, item_id, item_state)) => {
+            maybe_auto_implement(shared, id);
+            Response::json(
+                200,
+                json!({
+                    "id": id,
+                    "state": job_state,
+                    "item_id": item_id,
+                    "item_state": item_state,
+                }),
+            )
+        }
+        Err(err) => fail(err),
+    }
+}
+
+fn retry_response(shared: &Arc<Shared>, id: &str, surface_cli: bool) -> Response {
+    if let Err(err) = require_cli(surface_cli) {
+        return fail(err);
+    }
+    let retried = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return fail(err),
+        };
+        match state::retry_job(&mut conn, id) {
+            Ok(()) => job_view(&conn, id),
+            Err(err) => Err(err),
+        }
+    };
+    match retried {
+        Ok((job_state, item_id, item_state)) => {
+            maybe_auto_implement(shared, id);
+            Response::json(
+                200,
+                json!({
+                    "id": id,
+                    "state": job_state,
+                    "item_id": item_id,
+                    "item_state": item_state,
+                }),
+            )
+        }
         Err(err) => fail(err),
     }
 }
@@ -879,7 +2434,7 @@ impl WorkerLaunch {
 }
 
 fn finish_worker(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     launch: &WorkerLaunch,
     expected_head: Option<&str>,
     result: Result<Option<String>>,
@@ -888,6 +2443,20 @@ fn finish_worker(
         Ok(output) => apply_outcome(shared, launch, expected_head, output.as_deref()),
         Err(err) => Err(err),
     };
+    if outcome.is_ok() && launch.role == state::Role::Implement {
+        maybe_auto_review(shared, &launch.id);
+    }
+    if outcome.is_ok() && launch.role == state::Role::Review {
+        settle_review(shared, &launch.id);
+    }
+    if outcome.is_ok()
+        && matches!(
+            launch.role,
+            state::Role::Resolve | state::Role::ResolveReview
+        )
+    {
+        drive_one_conflict(shared, &launch.id);
+    }
     if let Err(err) = outcome {
         // A group that survived SIGKILL stays leased. fail_implement and a
         // human release would clear the row without signaling it.
@@ -898,6 +2467,21 @@ fn finish_worker(
                 &format!("{} process group is still live; lease kept", launch.adapter),
             );
             return;
+        }
+        // A crash after the commit still counts. Local noise is restored first.
+        if launch.role == state::Role::Implement {
+            match settle_implement(shared, launch) {
+                Ok(true) => {
+                    maybe_auto_review(shared, &launch.id);
+                    return;
+                }
+                Ok(false) => return,
+                Err(settle_err) => note_log(
+                    &shared.config.data_dir,
+                    &launch.id,
+                    &format!("settle implement: {settle_err}"),
+                ),
+            }
         }
         let _ = abandon_worker(shared, launch, &err.to_string());
     }
@@ -942,24 +2526,29 @@ fn apply_outcome(
                     &format!("plan html: {err}"),
                 );
             }
-            Ok(())
-        }
-        state::Role::Implement => {
-            let facts = implement_facts(shared, launch)?;
-            let mut conn = lock_db(&shared.db)?;
-            if facts.tree.clean && facts.tree.on_branch && !facts.tree.head_is_base {
-                state::submit_implement(
-                    &mut conn,
-                    &launch.id,
-                    &launch.token,
-                    &facts.head,
-                    facts.tree,
-                )?;
-            } else {
-                state::fail_implement(&mut conn, &launch.id, &launch.token, !facts.tree.clean)?;
+            // A finished plan or revise must not leave the slot for the next one.
+            if let Some(path) = launch.worktree.as_ref() {
+                let repo = {
+                    let conn = lock_db(&shared.db)?;
+                    conn.query_row(
+                        "SELECT repo FROM items WHERE id = ?1",
+                        params![launch.id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )?
+                };
+                if let Some(repo) = repo.filter(|path| !path.is_empty()) {
+                    if let Err(err) = crate::git::remove_worktree(Path::new(&repo), path) {
+                        note_log(
+                            &shared.config.data_dir,
+                            &launch.id,
+                            &format!("plan worktree: {err}"),
+                        );
+                    }
+                }
             }
             Ok(())
         }
+        state::Role::Implement => settle_implement(shared, launch).map(|_| ()),
         state::Role::Review => {
             let document = output.ok_or_else(|| {
                 Error::Invalid(format!("{} did not write a review", launch.adapter))
@@ -975,7 +2564,76 @@ fn apply_outcome(
             state::submit_review(&mut conn, &launch.id, &launch.token, document, tree)?;
             Ok(())
         }
+        state::Role::Resolve => {
+            let head = resolve_committed(shared, launch, expected_head)?;
+            let mut conn = lock_db(&shared.db)?;
+            state::submit_resolve(&mut conn, &launch.id, &launch.token, &head)?;
+            Ok(())
+        }
+        state::Role::ResolveReview => {
+            let document = output.ok_or_else(|| {
+                Error::Invalid(format!("{} did not write a review", launch.adapter))
+            })?;
+            let expected = expected_head
+                .ok_or_else(|| Error::Invalid("resolution review head was not recorded".into()))?;
+            let path = launch
+                .worktree
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("resolution review worktree is missing".into()))?;
+            let tree = detached_tree(path, expected)?;
+            // No verdict, a finding, or a residual risk is not clean. The fixer
+            // gets another turn. A clean review continues the merge.
+            let clean = render::review_feedback(document).is_some_and(|(verdict, _)| {
+                verdict == "approve" && !render::review_has_risk(document)
+            });
+            let mut conn = lock_db(&shared.db)?;
+            state::submit_resolve_review(
+                &mut conn,
+                &launch.id,
+                &launch.token,
+                document,
+                clean,
+                tree,
+            )?;
+            Ok(())
+        }
     }
+}
+
+fn resolve_committed(
+    _shared: &Shared,
+    launch: &WorkerLaunch,
+    expected_head: Option<&str>,
+) -> Result<String> {
+    let path = launch
+        .worktree
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("integrate worktree is missing".into()))?;
+    let expected =
+        expected_head.ok_or_else(|| Error::Invalid("integrate HEAD was not recorded".into()))?;
+    if crate::git::conflicts_open(path)? {
+        return Err(Error::Invalid(
+            "integrate worktree still has a conflict".into(),
+        ));
+    }
+    // The fixer works in the integrate worktree. The human may keep using
+    // the primary checkout, so that tree is not part of this gate.
+    let _ = crate::git::restore_local_noise(path);
+    let snap = crate::git::snapshot(path)?;
+    if !snap.porcelain.is_empty() {
+        return Err(Error::Invalid("integrate worktree is dirty".into()));
+    }
+    if snap.head == expected {
+        return Err(Error::Invalid("integrate HEAD did not move".into()));
+    }
+    let branch = format!("keel/{}/integrate", launch.id);
+    if snap.branch != branch {
+        return Err(Error::Invalid(format!(
+            "integrate worktree is on {}, not {branch}",
+            snap.branch
+        )));
+    }
+    Ok(snap.head)
 }
 
 fn detached_tree(path: &Path, expected_head: &str) -> Result<state::DetachedWorktree> {
@@ -989,6 +2647,34 @@ fn detached_tree(path: &Path, expected_head: &str) -> Result<state::DetachedWork
 struct ImplementFacts {
     tree: state::ImplementWorktree,
     head: String,
+}
+
+/// `Ok(true)` when the commit was submitted. Local-only dirt is restored first.
+fn settle_implement(shared: &Shared, launch: &WorkerLaunch) -> Result<bool> {
+    if let Some(path) = launch.worktree.as_ref() {
+        if let Err(err) = crate::git::restore_local_noise(path) {
+            note_log(
+                &shared.config.data_dir,
+                &launch.id,
+                &format!("local noise: {err}"),
+            );
+        }
+    }
+    let facts = implement_facts(shared, launch)?;
+    let submitted = facts.tree.clean && facts.tree.on_branch && !facts.tree.head_is_base;
+    let mut conn = lock_db(&shared.db)?;
+    if submitted {
+        state::submit_implement(
+            &mut conn,
+            &launch.id,
+            &launch.token,
+            &facts.head,
+            facts.tree,
+        )?;
+    } else {
+        state::fail_implement(&mut conn, &launch.id, &launch.token, !facts.tree.clean)?;
+    }
+    Ok(submitted)
 }
 
 fn implement_facts(shared: &Shared, launch: &WorkerLaunch) -> Result<ImplementFacts> {
@@ -1201,11 +2887,12 @@ fn status_response(shared: &Shared) -> Response {
 
 fn card_response(shared: &Shared, id: &str) -> Response {
     let path = shared.config.docs_dir.join(id).join("card.html");
-    if path.is_file() {
-        // A committed card whose relpath update failed is still the record.
-        let _ = set_card_relpath(shared, id);
-    } else if let Err(err) = publish_card(shared, id) {
-        return fail(err);
+    // The card is the discussion. Re-render it so a new remark or revision
+    // shows up without waiting for the next submit.
+    if let Err(err) = publish_card(shared, id) {
+        if !path.is_file() {
+            return fail(err);
+        }
     }
     match fs::read_to_string(&path) {
         Ok(text) => Response::html(text),
@@ -1263,14 +2950,17 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
         } else {
             None
         };
+        let fixer = fixer_count(conn, &id, &state_name)?;
         items.push(BoardItemView {
             id: id.clone(),
             title,
             state: state_name,
             card_url: config.card_url(&id),
             plan_url,
-            jobs: load_board_jobs(conn, &id)?,
+            jobs: load_board_jobs(conn, config, &id)?,
+            latest: load_latest_note(conn, &id)?,
             integrate_worktree,
+            fixer,
         });
     }
     Ok(BoardView {
@@ -1282,18 +2972,34 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     })
 }
 
-fn load_board_jobs(conn: &Connection, item_id: &str) -> Result<Vec<BoardJobView>> {
+fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<Vec<BoardJobView>> {
     let mut stmt = conn.prepare(
-        "SELECT id, parent_job_id, title, state
+        "SELECT id, parent_job_id, title, state, review_rev, review_json
          FROM jobs WHERE item_id = ?1 ORDER BY ord, id",
     )?;
     let rows = stmt.query_map(params![item_id], |row| {
+        let id: String = row.get(0)?;
+        let state_name: String = row.get(3)?;
+        let review_rev: i64 = row.get(4)?;
+        let review_json: Option<String> = row.get(5)?;
+        let verdict = review_json
+            .as_deref()
+            .and_then(render::review_feedback)
+            .map(|(verdict, _)| verdict);
+        let reviewed = review_rev >= 1 && render::safe_id(&id);
+        let approved =
+            reviewed && state_name == "feedback_pending" && verdict.as_deref() == Some("approve");
+        let risk = review_json.as_deref().is_some_and(render::review_has_risk);
+        let fixable = approved || (reviewed && state_name == "feedback_pending" && risk);
         Ok(BoardJobView {
-            id: row.get(0)?,
+            id: id.clone(),
             title: row.get(2)?,
-            state: row.get(3)?,
+            state: state_name,
             parent_id: row.get(1)?,
             container: false,
+            review_url: reviewed.then(|| config.review_url(item_id, &id)),
+            accept_path: (approved && !risk).then(|| format!("/i/{item_id}/jobs/{id}/accept")),
+            fix_path: fixable.then(|| format!("/i/{item_id}/jobs/{id}/fix")),
         })
     })?;
     let mut jobs = Vec::new();
@@ -1310,6 +3016,19 @@ fn load_board_jobs(conn: &Connection, item_id: &str) -> Result<Vec<BoardJobView>
         }
     }
     Ok(jobs)
+}
+
+fn load_latest_note(conn: &Connection, item_id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT text FROM open_points
+         WHERE item_id = ?1
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1",
+        params![item_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Error::Sqlite)
 }
 
 fn queue_response(shared: &Shared, kind: QueueKind) -> Response {
@@ -1373,7 +3092,7 @@ fn publish_card(shared: &Shared, id: &str) -> Result<()> {
     }
     let card = {
         let conn = lock_db(&shared.db)?;
-        load_card(&conn, id)?
+        load_card(&conn, id, &shared.config)?
     };
     let html = render::card_page(&card);
     let canonical = shared.config.docs_dir.join(&card.id).join("card.html");
@@ -1396,7 +3115,7 @@ fn publish_card(shared: &Shared, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_card(conn: &Connection, id: &str) -> Result<CardView> {
+fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     let row = conn
         .query_row(
             "SELECT id, title, body, source, repo, target_branch, state, summary,
@@ -1417,6 +3136,8 @@ fn load_card(conn: &Connection, id: &str) -> Result<CardView> {
                     created_at: row.get(9)?,
                     updated_at: row.get(10)?,
                     open_points: Vec::new(),
+                    turns: Vec::new(),
+                    fixer: None,
                 })
             },
         )
@@ -1425,7 +3146,109 @@ fn load_card(conn: &Connection, id: &str) -> Result<CardView> {
         return Err(Error::NotFound(id.to_string()));
     };
     card.open_points = load_points(conn, id)?;
+    card.turns = load_discussion(conn, config, &card)?;
+    card.fixer = fixer_count(conn, id, &card.state)?;
     Ok(card)
+}
+
+fn fixer_count(conn: &Connection, id: &str, state: &str) -> Result<Option<render::FixerCount>> {
+    if state != "merge_conflict" {
+        return Ok(None);
+    }
+    Ok(Some(render::FixerCount {
+        passes: resolve_passes(conn, id)?,
+        cap: RESOLVE_CAP,
+    }))
+}
+
+fn load_discussion(
+    conn: &Connection,
+    config: &Config,
+    card: &CardView,
+) -> Result<Vec<DiscussionTurn>> {
+    let mut stmt = conn.prepare(
+        "SELECT text, status, created_at FROM open_points
+         WHERE item_id = ?1
+         ORDER BY created_at, id",
+    )?;
+    let point_rows = stmt.query_map(params![card.id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut stamped = Vec::new();
+    for (seq, row) in point_rows.enumerate() {
+        let (text, status, at) = row?;
+        stamped.push((at, 0u8, seq, text, status != "open"));
+    }
+    let mut events = conn.prepare(
+        "SELECT at FROM events
+         WHERE item_id = ?1 AND kind IN ('submit_plan', 'submit_revision')
+         ORDER BY id",
+    )?;
+    let event_rows = events.query_map(params![card.id], |row| row.get::<_, String>(0))?;
+    let mut times = Vec::new();
+    for at in event_rows {
+        times.push(at?);
+    }
+    for rev in 1..=card.plan_rev {
+        let Some(text) = revision_summary(config, &card.id, rev, card.plan_rev, &card.summary)
+        else {
+            continue;
+        };
+        let at = times
+            .get((rev - 1) as usize)
+            .cloned()
+            .unwrap_or_else(|| card.updated_at.clone());
+        stamped.push((at, 1u8, rev as usize, text, false));
+    }
+    stamped.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    Ok(stamped
+        .into_iter()
+        .map(|(_, rank, _, text, dim)| DiscussionTurn {
+            who: if rank == 0 { "you" } else { "revise" }.into(),
+            text,
+            dim,
+        })
+        .collect())
+}
+
+fn revision_summary(
+    config: &Config,
+    id: &str,
+    rev: i64,
+    current: i64,
+    current_summary: &str,
+) -> Option<String> {
+    let path = config
+        .docs_dir
+        .join(id)
+        .join("plan")
+        .join(format!("r{rev}.html"));
+    if let Ok(html) = fs::read_to_string(&path) {
+        if let Some(summary) = summary_from_plan_html(&html) {
+            if !summary.is_empty() {
+                return Some(summary);
+            }
+        }
+    }
+    if rev == current && !current_summary.is_empty() {
+        return Some(current_summary.to_string());
+    }
+    None
+}
+
+fn summary_from_plan_html(html: &str) -> Option<String> {
+    const START: &str = "<script type=\"application/json\" id=\"keel-doc\">";
+    let rest = html.split_once(START)?.1;
+    let json = rest.split_once("</script>")?.0;
+    let value: Value = serde_json::from_str(json).ok()?;
+    value
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 fn list_items(conn: &Connection, state: Option<&str>) -> Result<Vec<Value>> {
@@ -1648,6 +3471,7 @@ fn load_queue(conn: &Connection, config: &Config, kind: QueueKind) -> Result<Que
 enum Doc<'a> {
     Card(&'a str),
     Plan { id: &'a str, rev: Option<i64> },
+    Review { item: &'a str, job: &'a str },
 }
 
 fn doc_route(path: &str) -> Option<Doc<'_>> {
@@ -1663,6 +3487,9 @@ fn doc_route(path: &str) -> Option<Doc<'_>> {
         (Some("plan"), Some("r"), Some(rev), None) => {
             let rev = parse_rev(rev)?;
             Some(Doc::Plan { id, rev: Some(rev) })
+        }
+        (Some("jobs"), Some(job), Some("review"), None) if render::safe_id(job) => {
+            Some(Doc::Review { item: id, job })
         }
         _ => None,
     }
@@ -1680,7 +3507,7 @@ fn parse_rev(text: &str) -> Option<i64> {
     }
 }
 
-fn note_response(shared: &Shared, id: &str, req: &Request) -> Response {
+fn note_response(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
     let obj = match json_object(&req.body) {
         Ok(obj) => obj,
         Err(err) => return fail(err),
@@ -1703,16 +3530,20 @@ fn note_response(shared: &Shared, id: &str, req: &Request) -> Response {
         }
     };
     match noted {
-        Ok((point_id, state_name)) => finish_plan(
-            shared,
-            id,
-            json!({
-                "id": id,
-                "point_id": point_id,
-                "state": state_name,
-            }),
-            None,
-        ),
+        Ok((point_id, state_name)) => {
+            let _ = publish_card(shared, id);
+            maybe_auto_revise(shared, id);
+            finish_plan(
+                shared,
+                id,
+                json!({
+                    "id": id,
+                    "point_id": point_id,
+                    "state": state_name,
+                }),
+                None,
+            )
+        }
         Err(err) => fail(err),
     }
 }
@@ -1754,7 +3585,7 @@ fn waive_response(shared: &Shared, id: &str, req: &Request, surface_cli: bool) -
     }
 }
 
-fn approve_response(shared: &Shared, id: &str, req: &Request, surface_cli: bool) -> Response {
+fn approve_response(shared: &Arc<Shared>, id: &str, req: &Request, surface_cli: bool) -> Response {
     if let Err(err) = require_cli(surface_cli) {
         return fail(err);
     }
@@ -1781,17 +3612,20 @@ fn approve_response(shared: &Shared, id: &str, req: &Request, surface_cli: bool)
         }
     };
     match approved {
-        Ok((job_ids, state_name)) => finish_plan(
-            shared,
-            id,
-            json!({
-                "id": id,
-                "state": state_name,
-                "base_sha": base_sha,
-                "job_ids": job_ids,
-            }),
-            None,
-        ),
+        Ok((job_ids, state_name)) => {
+            maybe_auto_implement_item(shared, id);
+            finish_plan(
+                shared,
+                id,
+                json!({
+                    "id": id,
+                    "state": state_name,
+                    "base_sha": base_sha,
+                    "job_ids": job_ids,
+                }),
+                None,
+            )
+        }
         Err(err) => fail(err),
     }
 }
@@ -2207,6 +4041,177 @@ fn plan_file(shared: &Shared, id: &str, rev: i64) -> PathBuf {
         .join(id)
         .join("plan")
         .join(format!("r{rev}.html"))
+}
+
+fn review_response(shared: &Shared, item_id: &str, job_id: &str) -> Response {
+    let rev = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return fail(err),
+        };
+        match read_review_rev(&conn, item_id, job_id) {
+            Ok(rev) => rev,
+            Err(err) => return fail(err),
+        }
+    };
+    let Some(rev) = rev else {
+        return missing(&format!("{item_id}/jobs/{job_id}/review"));
+    };
+    let path = review_file(shared, item_id, job_id, rev);
+    if let Err(err) = publish_review(shared, item_id, job_id) {
+        if !path.is_file() {
+            return fail(err);
+        }
+    }
+    match fs::read_to_string(&path) {
+        Ok(text) => Response::html(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            missing(&format!("review r{rev}"))
+        }
+        Err(err) => fail(err.into()),
+    }
+}
+
+fn review_file(shared: &Shared, item_id: &str, job_id: &str, rev: i64) -> PathBuf {
+    shared
+        .config
+        .docs_dir
+        .join(item_id)
+        .join("jobs")
+        .join(job_id)
+        .join("review")
+        .join(format!("r{rev}.html"))
+}
+
+fn read_review_rev(conn: &Connection, item_id: &str, job_id: &str) -> Result<Option<i64>> {
+    let row = conn
+        .query_row(
+            "SELECT item_id, review_rev FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((owner, rev)) = row else {
+        return Err(Error::NotFound(job_id.to_string()));
+    };
+    if owner != item_id || rev < 1 {
+        return Ok(None);
+    }
+    Ok(Some(rev))
+}
+
+fn publish_review(shared: &Shared, item_id: &str, job_id: &str) -> Result<()> {
+    if !render::safe_id(item_id) || !render::safe_id(job_id) {
+        return Err(Error::NotFound(job_id.to_string()));
+    }
+    let review = {
+        let conn = lock_db(&shared.db)?;
+        match load_review(&conn, item_id, job_id)? {
+            Some(review) => review,
+            None => return Ok(()),
+        }
+    };
+    let html = render::review_page(&review);
+    let canonical = review_file(shared, item_id, job_id, review.rev);
+    write_atomic(&canonical, html.as_bytes())?;
+    if let Err(err) = set_review_relpath(shared, job_id, item_id, review.rev) {
+        eprintln!("keel: review {job_id} relpath not recorded: {err}");
+    }
+    let published = shared
+        .config
+        .publish_root
+        .join("keel")
+        .join(item_id)
+        .join(format!("review-{job_id}.html"));
+    if let Err(err) = write_atomic(&published, html.as_bytes()) {
+        eprintln!("keel: publish review {job_id} failed: {err}");
+    }
+    Ok(())
+}
+
+fn load_review(conn: &Connection, item_id: &str, job_id: &str) -> Result<Option<ReviewView>> {
+    let row = conn
+        .query_row(
+            "SELECT j.title, j.state, j.review_rev, j.review_json, j.updated_at,
+                    j.base_sha, j.diff_ref, i.repo, i.state
+             FROM jobs j JOIN items i ON i.id = j.item_id
+             WHERE j.id = ?1 AND j.item_id = ?2",
+            params![job_id, item_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((title, state_name, rev, json, updated_at, base, head, repo, item_state)) = row else {
+        return Ok(None);
+    };
+    let Some(json) = json.filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    if rev < 1 {
+        return Ok(None);
+    }
+    let stored: Value = serde_json::from_str(&json)
+        .map_err(|err| Error::Invalid(format!("review is not JSON: {err}")))?;
+    if !stored.is_object() {
+        return Err(Error::Invalid(
+            "review document must be a JSON object".into(),
+        ));
+    }
+    let verdict = stored
+        .get("verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let summary = stored
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let base = base.unwrap_or_default();
+    let head = head.unwrap_or_default();
+    let stat = match repo {
+        Some(repo) if !base.is_empty() && !head.is_empty() => {
+            crate::git::diff_stat(std::path::Path::new(&repo), &base, &head).unwrap_or_default()
+        }
+        _ => String::new(),
+    };
+    Ok(Some(ReviewView {
+        item_id: item_id.to_string(),
+        job_id: job_id.to_string(),
+        title,
+        state: state_name,
+        summary,
+        rev,
+        updated_at,
+        verdict,
+        base,
+        head,
+        stat,
+        stored,
+        fixer: fixer_count(conn, item_id, &item_state)?,
+    }))
+}
+
+fn set_review_relpath(shared: &Shared, job_id: &str, item_id: &str, rev: i64) -> Result<()> {
+    let rel = format!("docs/{item_id}/jobs/{job_id}/review/r{rev}.html");
+    let conn = lock_db(&shared.db)?;
+    conn.execute(
+        "UPDATE jobs SET review_relpath = ?1
+         WHERE id = ?2 AND item_id = ?3 AND review_relpath IS NOT ?1",
+        params![rel, job_id, item_id],
+    )?;
+    Ok(())
 }
 
 /// Same path as the card: canonical file, then a best-effort artifact copy.
@@ -2675,6 +4680,16 @@ mod tests {
     }
 
     fn tcp(cfg: &Config, method: &str, path: &str, body: Option<&[u8]>) -> Response {
+        tcp_with(cfg, method, path, body, &[])
+    }
+
+    fn tcp_with(
+        cfg: &Config,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        headers: &[(&str, &str)],
+    ) -> Response {
         let mut stream = TcpStream::connect(("127.0.0.1", cfg.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -2682,7 +4697,7 @@ mod tests {
         stream
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        http::exchange(&mut stream, method, path, body).unwrap()
+        http::exchange_with(&mut stream, method, path, body, headers).unwrap()
     }
 
     fn post_item(cfg: &Config, title: &str, body: &str) -> Value {
@@ -2948,7 +4963,7 @@ mod tests {
                 "missing column {name}"
             );
         }
-        assert!(html.contains("<section class=\"col dropped\">"));
+        assert!(html.contains("<section class=\"col dropped\" data-state=\"dropped\">"));
         assert!(html.contains("Pin &lt;walk&gt;"));
         assert!(html.contains(&format!("/i/{id}/card")));
         assert!(html.contains("Leaf &lt;x&gt;"));
@@ -2964,16 +4979,24 @@ mod tests {
                 .to_string()
         ));
         assert!(html.contains(&format!("/i/{stuck_id}/plan")));
-        assert!(!html.to_ascii_lowercase().contains("<form"));
-        assert!(!html.to_ascii_lowercase().contains("<button"));
+        assert!(!html.contains("action=\"/i/"));
+        assert!(!html.contains(">approve</button>"));
+        assert!(!html.contains(">comment</button>"));
+        let policy = crate::render::csp_header(&html);
+        assert!(policy.contains("script-src 'sha256-"));
+        assert!(!html.contains("http-equiv=\"refresh\""));
+        assert!(html.contains(&policy));
         let mut rest = html.as_str();
         let mut scripts = 0;
         while let Some(idx) = rest.find("<script") {
             scripts += 1;
-            assert!(rest[idx..].starts_with("<script type=\"application/json\" id=\"keel-doc\">"));
+            let tail = &rest[idx..];
+            let allowed = tail.starts_with("<script type=\"application/json\" id=\"keel-doc\">")
+                || tail.starts_with("<script>");
+            assert!(allowed, "executable script");
             rest = &rest[idx + 7..];
         }
-        assert_eq!(scripts, 1);
+        assert_eq!(scripts, 2);
         let doc = keel_doc(&html);
         assert_eq!(doc["kind"], "board");
         assert_eq!(doc["columns"].as_array().unwrap().len(), ITEM_STATES.len());
@@ -2991,6 +5014,1124 @@ mod tests {
         let posted = tcp(&cfg, "POST", "/board", Some(b"{}"));
         assert_eq!(posted.status, 405);
         assert!(String::from_utf8_lossy(&posted.body).contains("method not allowed"));
+        drop(running);
+    }
+
+    #[test]
+    fn board_comment_and_approve_are_same_origin_forms() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let created = post_item(&cfg, "Plan me", "body");
+        let id = created["id"].as_str().unwrap().to_string();
+        let repo = _rm.0.join("repo");
+        let sha = crate::git::init_repo(&repo);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items
+                 SET state = 'awaiting_plan_review', plan_rev = 1, summary = 'Pinned the wire',
+                     plan_json = ?1, repo = ?2, target_branch = 'main'
+                 WHERE id = ?3",
+                params![
+                    r#"{"summary":"s","jobs":[]}"#,
+                    repo.display().to_string(),
+                    id
+                ],
+            )
+            .unwrap();
+        }
+
+        let cross = tcp_with(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/note"),
+            Some(b"text=from+elsewhere"),
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://evil.example"),
+            ],
+        );
+        assert_eq!(cross.status, 403);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM open_points WHERE item_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+
+        let noted = tcp(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/note"),
+            Some(b"text=Watch+the+%3Cwire%3E"),
+        );
+        assert_eq!(noted.status, 303);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let (state_name, text): (String, String) = conn
+                .query_row(
+                    "SELECT i.state, p.text FROM items i
+                     JOIN open_points p ON p.item_id = i.id
+                     WHERE i.id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state_name, "revision_requested");
+            assert_eq!(text, "Watch the <wire>");
+        }
+        let board = tcp(&cfg, "GET", "/board", None);
+        let html = String::from_utf8(board.body).unwrap();
+        assert!(html.contains("Watch the &lt;wire&gt;"));
+        assert!(html.contains(&format!("href=\"/i/{id}/card\"")));
+        assert!(!html.contains(&format!("action=\"/i/{id}/note\"")));
+        assert!(!html.contains(&format!("action=\"/i/{id}/approve\"")));
+        let card = tcp(&cfg, "GET", &format!("/i/{id}/card"), None);
+        let card_html = String::from_utf8(card.body).unwrap();
+        assert!(card_html.contains("Watch the &lt;wire&gt;"));
+        assert!(card_html.contains("<span class=\"who\">you</span>"));
+        assert!(card_html.contains("<span class=\"who\">revise</span>"));
+        assert!(card_html.contains("Pinned the wire"));
+        assert!(card_html.contains(&format!("action=\"/i/{id}/note\"")));
+        assert!(card_html.contains(">comment</button>"));
+        assert!(!card_html.contains(">approve</button>"));
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let token: Option<String> = conn
+                .query_row(
+                    "SELECT claim_token FROM items WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(token.is_none());
+            assert!(wants_auto_revise(&conn, &id).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2999-01-01T00:00:00Z', 'daemon', ?1, 'claim', 'revise')",
+                params![id],
+            )
+            .unwrap();
+            assert!(!wants_auto_revise(&conn, &id).unwrap());
+            conn.execute(
+                "DELETE FROM events WHERE item_id = ?1 AND kind = 'claim'",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 SELECT created_at, 'daemon', item_id, 'claim', 'revise'
+                 FROM open_points WHERE item_id = ?1 AND status = 'open'",
+                params![id],
+            )
+            .unwrap();
+            assert!(wants_auto_revise(&conn, &id).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 SELECT created_at, 'daemon', item_id, 'release', ''
+                 FROM open_points WHERE item_id = ?1 AND status = 'open'",
+                params![id],
+            )
+            .unwrap();
+            assert!(wants_auto_revise(&conn, &id).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2999-01-01T00:00:01Z', 'daemon', ?1, 'claim', 'revise'),
+                        ('2999-01-01T00:00:01Z', 'daemon', ?1, 'release', '')",
+                params![id],
+            )
+            .unwrap();
+            assert!(wants_auto_revise(&conn, &id).unwrap());
+            conn.execute(
+                "DELETE FROM events WHERE item_id = ?1 AND kind = 'claim'",
+                params![id],
+            )
+            .unwrap();
+        }
+
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE open_points SET status = 'waived' WHERE item_id = ?1",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE items SET state = 'awaiting_plan_review' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        let approved = tcp(&cfg, "POST", &format!("/i/{id}/approve"), Some(b""));
+        assert_eq!(approved.status, 303);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let (state_name, base): (String, String) = conn
+                .query_row(
+                    "SELECT state, base_sha FROM items WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state_name, "awaiting_implementation");
+            assert_eq!(base, sha);
+            let jobs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM jobs WHERE item_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(jobs, 1);
+            let job_id: String = conn
+                .query_row(
+                    "SELECT id FROM jobs WHERE item_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let token: Option<String> = conn
+                .query_row(
+                    "SELECT claim_token FROM jobs WHERE id = ?1",
+                    params![job_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(token.is_none());
+            assert!(wants_auto_implement(&conn, &job_id).unwrap());
+        }
+        assert_eq!(crate::git::rev_parse(&repo, "HEAD").unwrap(), sha);
+
+        let other = tcp(&cfg, "POST", &format!("/i/{id}/merge"), Some(b""));
+        assert_eq!(other.status, 405);
+        drop(running);
+    }
+
+    #[test]
+    fn auto_implement_follows_approve_reject_and_retry_not_a_dead_claim() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let created = post_item(&cfg, "Build the leaves", "body");
+        let id = created["id"].as_str().unwrap().to_string();
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items
+                 SET state = 'awaiting_plan_review', plan_rev = 1,
+                     plan_json = ?1, repo = '/tmp/keel-repo', target_branch = 'main'
+                 WHERE id = ?2",
+                params![
+                    r#"{"summary":"s","jobs":[{"title":"Box","acceptance":"","subjobs":[{"title":"Leaf","acceptance":"do it"}]}]}"#,
+                    id
+                ],
+            )
+            .unwrap();
+        }
+        let approved = post_cli(
+            &cfg,
+            &format!("/v1/items/{id}/approve"),
+            json!({"base_sha": "abc"}),
+        );
+        assert_eq!(
+            approved.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&approved.body)
+        );
+        let (parent, leaf) = {
+            let conn = open(&cfg.db_path).unwrap();
+            let rows: Vec<(String, bool)> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, parent_job_id IS NOT NULL FROM jobs
+                         WHERE item_id = ?1 ORDER BY ord",
+                    )
+                    .unwrap();
+                stmt.query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .map(|row| row.unwrap())
+                    .collect()
+            };
+            assert_eq!(rows.len(), 2);
+            assert!(!rows[0].1);
+            assert!(rows[1].1);
+            assert!(!wants_auto_implement(&conn, &rows[0].0).unwrap());
+            assert!(wants_auto_implement(&conn, &rows[1].0).unwrap());
+            (rows[0].0.clone(), rows[1].0.clone())
+        };
+
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, job_id, kind, detail)
+                 VALUES ('2999-01-01T00:00:00Z', 'daemon', ?1, ?2, 'claim', 'implement')",
+                params![id, leaf],
+            )
+            .unwrap();
+            assert!(!wants_auto_implement(&conn, &leaf).unwrap());
+            conn.execute(
+                "DELETE FROM events WHERE job_id = ?1 AND at = '2999-01-01T00:00:00Z'",
+                params![leaf],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, job_id, kind, detail)
+                 SELECT at, 'daemon', item_id, ?2, 'claim', 'implement' FROM events
+                 WHERE item_id = ?1 AND kind = 'approve'",
+                params![id, leaf],
+            )
+            .unwrap();
+            assert!(!wants_auto_implement(&conn, &leaf).unwrap());
+            conn.execute(
+                "UPDATE jobs SET state = 'feedback_pending' WHERE id = ?1",
+                params![leaf],
+            )
+            .unwrap();
+        }
+        let rejected = post_cli(
+            &cfg,
+            &format!("/v1/jobs/{leaf}/reject"),
+            json!({"text": "do the other edge"}),
+        );
+        assert_eq!(
+            rejected.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&rejected.body)
+        );
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            // Approve and reject can share a timestamp. The comparison is strict.
+            conn.execute(
+                "UPDATE events SET at = '2099-01-01T00:00:00Z'
+                 WHERE job_id = ?1 AND kind = 'reject'",
+                params![leaf],
+            )
+            .unwrap();
+            assert!(wants_auto_implement(&conn, &leaf).unwrap());
+            assert!(!wants_auto_implement(&conn, &parent).unwrap());
+            let state_name: String = conn
+                .query_row(
+                    "SELECT state FROM jobs WHERE id = ?1",
+                    params![leaf],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state_name, "queued");
+            let token: Option<String> = conn
+                .query_row(
+                    "SELECT claim_token FROM jobs WHERE id = ?1",
+                    params![leaf],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(token.is_none());
+            conn.execute(
+                "UPDATE jobs SET state = 'implementing', blocked_reason = 'dirty'
+                 WHERE id = ?1",
+                params![leaf],
+            )
+            .unwrap();
+            assert!(!wants_auto_implement(&conn, &leaf).unwrap());
+        }
+        let refused = post(&cfg, &format!("/v1/jobs/{leaf}/retry"), json!({}));
+        assert_eq!(refused.status, 400);
+        let retried = post_cli(&cfg, &format!("/v1/jobs/{leaf}/retry"), json!({}));
+        assert_eq!(
+            retried.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&retried.body)
+        );
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let (state_name, blocked): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT state, blocked_reason FROM jobs WHERE id = ?1",
+                    params![leaf],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state_name, "queued");
+            assert!(blocked.is_none());
+            conn.execute(
+                "UPDATE events SET at = '2100-01-01T00:00:00Z'
+                 WHERE job_id = ?1 AND kind = 'retry'",
+                params![leaf],
+            )
+            .unwrap();
+            assert!(wants_auto_implement(&conn, &leaf).unwrap());
+        }
+        drop(running);
+    }
+
+    #[test]
+    fn auto_review_follows_a_submit_and_not_a_dead_review() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let created = post_item(&cfg, "Review the leaf", "body");
+        let id = created["id"].as_str().unwrap().to_string();
+        let conn = open(&cfg.db_path).unwrap();
+        conn.execute(
+            "UPDATE items SET state = 'implementing' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs
+                (id, item_id, title, state, depth, ord, implementer_worker, updated_at)
+             VALUES
+                ('j_box', ?1, 'Box', 'ready_for_review', 1, 0, NULL, '2026-11-29T00:00:00Z'),
+                ('j_leaf', ?1, 'Leaf', 'ready_for_review', 2, 1, 'grok:impl', '2026-11-29T00:00:00Z')",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE jobs SET parent_job_id = 'j_box' WHERE id = 'j_leaf'",
+            [],
+        )
+        .unwrap();
+        assert!(!wants_auto_review(&conn, "j_box").unwrap());
+        assert!(!wants_auto_review(&conn, "j_leaf").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, job_id, kind, from_state, to_state)
+             VALUES ('2026-11-29T00:00:01Z', 'worker', ?1, 'j_leaf',
+                     'submit_implement', 'implementing', 'ready_for_review')",
+            params![id],
+        )
+        .unwrap();
+        assert!(wants_auto_review(&conn, "j_leaf").unwrap());
+        assert!(!wants_auto_review(&conn, "j_box").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, job_id, kind, detail)
+             VALUES ('2026-11-29T00:00:02Z', 'daemon', ?1, 'j_leaf', 'claim', 'review')",
+            params![id],
+        )
+        .unwrap();
+        assert!(!wants_auto_review(&conn, "j_leaf").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, job_id, kind, from_state, to_state)
+             VALUES ('2026-11-29T00:00:03Z', 'worker', ?1, 'j_leaf',
+                     'submit_implement', 'implementing', 'ready_for_review')",
+            params![id],
+        )
+        .unwrap();
+        assert!(wants_auto_review(&conn, "j_leaf").unwrap());
+        let token: Option<String> = conn
+            .query_row(
+                "SELECT claim_token FROM jobs WHERE id = 'j_leaf'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(token.is_none());
+        drop(running);
+    }
+
+    #[test]
+    fn auto_merge_lands_a_clean_checkout_and_a_conflict_waits_for_review() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 9);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        open(&cfg.db_path).unwrap();
+        let shared = Arc::new(Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: true,
+        });
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, state, created_at, updated_at
+                 ) VALUES (
+                    'k_gate', 'gate', '', 'cli', 'merge_conflict',
+                    '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'
+                 )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2026-11-25T00:00:01Z', 'daemon', 'k_gate', 'merge_conflict', 'integrate')",
+                [],
+            )
+            .unwrap();
+            assert!(wants_auto_resolve(&conn, "k_gate").unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2026-11-25T00:00:01Z', 'dispatcher', 'k_gate', 'claim', 'resolve'),
+                        ('2026-11-25T00:00:01Z', 'human', 'k_gate', 'release', NULL)",
+                [],
+            )
+            .unwrap();
+            assert!(wants_auto_resolve(&conn, "k_gate").unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2026-11-25T00:00:02Z', 'dispatcher', 'k_gate', 'claim', 'resolve')",
+                [],
+            )
+            .unwrap();
+            assert!(!wants_auto_resolve(&conn, "k_gate").unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2026-11-25T00:00:03Z', 'worker', 'k_gate', 'submit_resolve', 'abc')",
+                [],
+            )
+            .unwrap();
+            assert!(wants_auto_resolve_review(&conn, "k_gate").unwrap());
+            assert!(!wants_auto_resolve(&conn, "k_gate").unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2026-11-25T00:00:04Z', 'worker', 'k_gate', 'submit_resolve_review', 'risk')",
+                [],
+            )
+            .unwrap();
+            assert!(wants_auto_resolve(&conn, "k_gate").unwrap());
+            assert!(!wants_auto_resolve_review(&conn, "k_gate").unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2026-11-25T00:00:05Z', 'worker', 'k_gate', 'submit_resolve', 'def'),
+                        ('2026-11-25T00:00:06Z', 'worker', 'k_gate', 'submit_resolve_review', 'clean')",
+                [],
+            )
+            .unwrap();
+            assert!(resolution_accepted(&conn, "k_gate").unwrap());
+            assert!(!wants_auto_resolve(&conn, "k_gate").unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2026-11-25T00:00:06Z', 'daemon', 'k_gate', 'merge_conflict', 'integrate')",
+                [],
+            )
+            .unwrap();
+            assert!(!resolution_accepted(&conn, "k_gate").unwrap());
+            assert!(wants_auto_resolve(&conn, "k_gate").unwrap());
+            conn.execute(
+                "DELETE FROM events WHERE item_id = 'k_gate' AND kind = 'merge_conflict'
+                   AND at = '2026-11-25T00:00:06Z'",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE items SET state = 'dropped' WHERE id = 'k_gate'", [])
+                .unwrap();
+        }
+
+        let repo = _rm.0.join("repo");
+        let base = crate::git::init_repo(&repo);
+        let branch = "keel/k_conflict/j_leaf";
+        let leaf = _rm.0.join("leaf");
+        crate::git::add_branch(&repo, &leaf, branch, &base).unwrap();
+        crate::git::commit_file(&leaf, "README", b"leaf\n");
+        let moved = crate::git::commit_file(&repo, "README", b"primary\n");
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, repo, target_branch, base_sha, state,
+                    created_at, updated_at
+                 ) VALUES (
+                    'k_conflict', 'Conflict', '', 'cli', ?1, 'main', ?2, 'awaiting_merge',
+                    '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'
+                 )",
+                params![repo.to_str().unwrap(), base],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, title, acceptance, state, depth, ord, branch, base_sha, updated_at
+                 ) VALUES (
+                    'j_leaf', 'k_conflict', 'leaf', '', 'accepted', 1, 0, ?1, ?2,
+                    '2026-11-25T00:00:00Z'
+                 )",
+                params![branch, base],
+            )
+            .unwrap();
+        }
+        merge_waiting(&shared);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row(
+                    "SELECT state FROM items WHERE id = 'k_conflict'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state_name, "merge_conflict");
+            assert!(wants_auto_resolve(&conn, "k_conflict").unwrap());
+            assert!(!resolution_accepted(&conn, "k_conflict").unwrap());
+        }
+        assert_eq!(crate::git::snapshot(&repo).unwrap().head, moved);
+        let integ = cfg
+            .data_dir
+            .join("worktrees")
+            .join("k_conflict")
+            .join("integrate");
+        std::fs::write(integ.join("README"), "resolved\n").unwrap();
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&integ)
+            .args(["add", "--", "README"])
+            .status()
+            .unwrap();
+        assert!(added.success());
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES ('2099-01-01T00:00:00Z', 'worker', 'k_conflict', 'submit_resolve', 'head'),
+                        ('2099-01-01T00:00:01Z', 'worker', 'k_conflict', 'submit_resolve_review', 'clean')",
+                [],
+            )
+            .unwrap();
+            assert!(resolution_accepted(&conn, "k_conflict").unwrap());
+        }
+        continue_resolution(&shared, "k_conflict");
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row(
+                    "SELECT state FROM items WHERE id = 'k_conflict'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state_name, "merged");
+        }
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README")).unwrap(),
+            "resolved\n"
+        );
+
+        let clean = _rm.0.join("clean");
+        let clean_base = crate::git::init_repo(&clean);
+        for (id, job, when) in [
+            ("k_one", "j_one", "2026-11-25T00:00:01Z"),
+            ("k_two", "j_two", "2026-11-25T00:00:02Z"),
+        ] {
+            let branch = format!("keel/{id}/{job}");
+            let tree = _rm.0.join(job);
+            crate::git::add_branch(&clean, &tree, &branch, &clean_base).unwrap();
+            crate::git::commit_file(&tree, job, b"leaf\n");
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, repo, target_branch, base_sha, state,
+                    created_at, updated_at
+                 ) VALUES (?1, ?1, '', 'cli', ?2, 'main', ?3, 'awaiting_merge', ?4, ?4)",
+                params![id, clean.to_str().unwrap(), clean_base, when],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, title, acceptance, state, depth, ord, branch, base_sha, updated_at
+                 ) VALUES (?1, ?2, 'leaf', '', 'accepted', 1, 0, ?3, ?4, ?5)",
+                params![job, id, branch, clean_base, when],
+            )
+            .unwrap();
+        }
+        std::fs::write(clean.join("README"), "dirty\n").unwrap();
+        merge_waiting(&shared);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row("SELECT state FROM items WHERE id = 'k_one'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(state_name, "awaiting_merge");
+        }
+        std::fs::write(clean.join("README"), "one\n").unwrap();
+        merge_waiting(&shared);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let one: String = conn
+                .query_row("SELECT state FROM items WHERE id = 'k_one'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let two: String = conn
+                .query_row("SELECT state FROM items WHERE id = 'k_two'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(one, "merged");
+            assert_eq!(two, "awaiting_merge");
+        }
+        merge_waiting(&shared);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let two: String = conn
+                .query_row("SELECT state FROM items WHERE id = 'k_two'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(two, "merged");
+        }
+    }
+
+    #[test]
+    fn resolve_loop_stops_after_three_fixer_passes() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 13);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let conn = open(&cfg.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO items (
+                id, title, body, source, state, created_at, updated_at
+             ) VALUES (
+                'k_loop', 'loop', '', 'cli', 'merge_conflict',
+                '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'
+             )",
+            [],
+        )
+        .unwrap();
+        for (at, kind, detail) in [
+            ("2026-11-25T00:00:01Z", "merge_conflict", "integrate"),
+            ("2026-11-25T00:00:02Z", "claim", "resolve"),
+            ("2026-11-25T00:00:03Z", "submit_resolve", "aaa"),
+            ("2026-11-25T00:00:04Z", "submit_resolve_review", "risk"),
+            ("2026-11-25T00:00:05Z", "claim", "resolve"),
+            ("2026-11-25T00:00:06Z", "submit_resolve", "bbb"),
+            ("2026-11-25T00:00:07Z", "submit_resolve_review", "risk"),
+        ] {
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES (?1, 'worker', 'k_loop', ?2, ?3)",
+                params![at, kind, detail],
+            )
+            .unwrap();
+        }
+        assert!(wants_auto_resolve(&conn, "k_loop").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-11-25T00:00:08Z', 'dispatcher', 'k_loop', 'claim', 'resolve')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-11-25T00:00:09Z', 'worker', 'k_loop', 'submit_resolve', 'ccc'),
+                    ('2026-11-25T00:00:10Z', 'worker', 'k_loop', 'submit_resolve_review', 'risk')",
+            [],
+        )
+        .unwrap();
+        assert!(!wants_auto_resolve(&conn, "k_loop").unwrap());
+        assert!(!wants_auto_resolve_review(&conn, "k_loop").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-11-25T00:00:11Z', 'worker', 'k_loop', 'submit_resolve', 'ddd')",
+            [],
+        )
+        .unwrap();
+        assert!(wants_auto_resolve_review(&conn, "k_loop").unwrap());
+        assert!(!wants_auto_resolve(&conn, "k_loop").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-11-25T00:00:12Z', 'human', 'k_loop', 'merge_abort', NULL),
+                    ('2026-11-25T00:00:13Z', 'daemon', 'k_loop', 'merge_conflict', 'integrate'),
+                    ('2026-11-25T00:00:14Z', 'worker', 'k_loop', 'submit_resolve_review', 'risk')",
+            [],
+        )
+        .unwrap();
+        assert!(wants_auto_resolve(&conn, "k_loop").unwrap());
+    }
+
+    #[test]
+    fn unfinished_merge_goes_back_to_the_fixer() {
+        assert!(fixer_must_finish("unmerged paths in /tmp/integrate"));
+        assert!(fixer_must_finish("integrate worktree is dirty"));
+        assert!(fixer_must_finish(
+            "integrate HEAD did not move; run keel merge --abort"
+        ));
+        assert!(!fixer_must_finish("primary checkout is dirty"));
+    }
+
+    #[test]
+    fn a_conflict_blocks_only_its_own_repo() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 12);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        open(&cfg.db_path).unwrap();
+        let shared = Arc::new(Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: true,
+        });
+        let blocked = _rm.0.join("blocked");
+        let other = _rm.0.join("other");
+        let blocked_base = crate::git::init_repo(&blocked);
+        let other_base = crate::git::init_repo(&other);
+        let leaf = _rm.0.join("leaf");
+        crate::git::add_branch(&other, &leaf, "keel/k_other/j_leaf", &other_base).unwrap();
+        crate::git::commit_file(&leaf, "leaf.txt", b"leaf\n");
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, repo, target_branch, base_sha, state,
+                    created_at, updated_at
+                 ) VALUES
+                    ('k_conflict', 'conflict', '', 'cli', ?1, 'main', ?2, 'merge_conflict',
+                     '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'),
+                    ('k_same', 'same repo', '', 'cli', ?1, 'main', ?2, 'awaiting_merge',
+                     '2026-11-25T00:00:01Z', '2026-11-25T00:00:01Z'),
+                    ('k_other', 'other repo', '', 'cli', ?3, 'main', ?4, 'awaiting_merge',
+                     '2026-11-25T00:00:02Z', '2026-11-25T00:00:02Z')",
+                params![
+                    blocked.to_str().unwrap(),
+                    blocked_base,
+                    other.to_str().unwrap(),
+                    other_base
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, title, acceptance, state, depth, ord, branch, base_sha, updated_at
+                 ) VALUES (
+                    'j_leaf', 'k_other', 'leaf', '', 'accepted', 1, 0,
+                    'keel/k_other/j_leaf', ?1, '2026-11-25T00:00:02Z'
+                 )",
+                params![other_base],
+            )
+            .unwrap();
+        }
+        merge_waiting(&shared);
+        let conn = open(&cfg.db_path).unwrap();
+        let state = |id: &str| -> String {
+            conn.query_row(
+                "SELECT state FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(state("k_conflict"), "merge_conflict");
+        assert_eq!(state("k_same"), "awaiting_merge");
+        assert_eq!(state("k_other"), "merged");
+        let same_sha: Option<String> = conn
+            .query_row(
+                "SELECT integrate_sha FROM items WHERE id = 'k_same'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(same_sha.is_none());
+    }
+
+    #[test]
+    fn auto_merge_uses_the_target_branch_when_the_checkout_is_elsewhere() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 11);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        open(&cfg.db_path).unwrap();
+        let shared = Arc::new(Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: true,
+        });
+        let repo = _rm.0.join("repo");
+        let base = crate::git::init_repo(&repo);
+        let target_tree = _rm.0.join("target");
+        crate::git::add_branch(&repo, &target_tree, "docs/topic", &base).unwrap();
+        crate::git::commit_file(&target_tree, "topic.txt", b"topic\n");
+        crate::git::remove_worktree(&repo, &target_tree).unwrap();
+        let leaf_tree = _rm.0.join("leaf");
+        crate::git::add_branch(&repo, &leaf_tree, "keel/k_side/j_leaf", &base).unwrap();
+        crate::git::commit_file(&leaf_tree, "leaf.txt", b"leaf\n");
+        std::fs::write(repo.join("notes.md"), "keep me\n").unwrap();
+        let main_head = crate::git::snapshot(&repo).unwrap().head;
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, repo, target_branch, base_sha, state,
+                    created_at, updated_at
+                 ) VALUES (
+                    'k_side', 'side', '', 'cli', ?1, 'docs/topic', ?2, 'awaiting_merge',
+                    '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'
+                 )",
+                params![repo.to_str().unwrap(), base],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, title, acceptance, state, depth, ord, branch, base_sha, updated_at
+                 ) VALUES (
+                    'j_leaf', 'k_side', 'leaf', '', 'accepted', 1, 0,
+                    'keel/k_side/j_leaf', ?1, '2026-11-25T00:00:00Z'
+                 )",
+                params![base],
+            )
+            .unwrap();
+        }
+        merge_waiting(&shared);
+        let primary = crate::git::snapshot(&repo).unwrap();
+        assert_eq!(primary.branch, "main");
+        assert_eq!(primary.head, main_head);
+        assert!(
+            primary.porcelain.contains("notes.md"),
+            "{}",
+            primary.porcelain
+        );
+        let topic = crate::git::rev_parse(&repo, "docs/topic").unwrap();
+        assert_ne!(topic, base);
+        let conn = open(&cfg.db_path).unwrap();
+        let (state_name, merged): (String, String) = conn
+            .query_row(
+                "SELECT state, merged_sha FROM items WHERE id = 'k_side'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state_name, "merged");
+        assert_eq!(merged, topic);
+    }
+
+    #[test]
+    fn resolve_accepts_a_moved_primary_and_local_noise() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 14);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let shared = Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: false,
+        };
+        let repo = _rm.0.join("repo");
+        let base = crate::git::init_repo(&repo);
+        let integrate = cfg
+            .data_dir
+            .join("worktrees")
+            .join("k_fix")
+            .join("integrate");
+        crate::git::add_branch(&repo, &integrate, "keel/k_fix/integrate", &base).unwrap();
+        std::fs::create_dir_all(integrate.join("android")).unwrap();
+        let head = crate::git::commit_file(
+            &integrate,
+            "android/local.properties",
+            b"flutter.versionCode=1\n",
+        );
+        std::fs::write(
+            integrate.join("android/local.properties"),
+            b"sdk.dir=/tmp\n",
+        )
+        .unwrap();
+        crate::git::commit_file(&repo, "human.txt", b"human\n");
+        assert!(!integrate_still_open(&shared, "k_fix"));
+        let launch = WorkerLaunch {
+            adapter: "grok",
+            target: Target::Item,
+            id: "k_fix".into(),
+            role: state::Role::Resolve,
+            token: "t".into(),
+            worktree: Some(integrate.clone()),
+        };
+        let got = resolve_committed(&shared, &launch, Some(&base)).unwrap();
+        assert_eq!(got, head);
+        assert!(crate::git::snapshot(&integrate)
+            .unwrap()
+            .porcelain
+            .trim()
+            .is_empty());
+    }
+
+    #[test]
+    fn comments_go_back_to_the_implementer_and_approve_stays_on_the_board() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let created = post_item(&cfg, "Fix the comments", "body");
+        let id = created["id"].as_str().unwrap().to_string();
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items SET state = 'implementing', repo = '/tmp/keel-repo',
+                 target_branch = 'main' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs
+                    (id, item_id, title, state, depth, ord, implementer_worker,
+                     review_rev, review_json, updated_at)
+                 VALUES
+                    ('j_fix', ?1, 'Fix it', 'feedback_pending', 1, 0, 'grok:impl',
+                     1, ?2, '2026-11-29T00:00:00Z'),
+                    ('j_ok', ?1, 'Ship it', 'feedback_pending', 1, 1, 'grok:impl',
+                     1, ?3, '2026-11-29T00:00:01Z'),
+                    ('j_risk', ?1, 'Close the latch', 'feedback_pending', 1, 2, 'grok:impl',
+                     1, ?4, '2026-11-29T00:00:02Z')",
+                params![
+                    id,
+                    r#"{"verdict":"comments","summary":"Close the <gate>","findings":["the latch sticks"]}"#,
+                    r#"{"verdict":"approve","summary":"The wire is sound","residual_risk":"none"}"#,
+                    r#"{"verdict":"approve","summary":"The wire is sound","residual_risk":"the latch is still open"}"#
+                ],
+            )
+            .unwrap();
+        }
+        let shared = Arc::new(Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: false,
+        });
+        settle_review(&shared, "j_fix");
+        settle_review(&shared, "j_ok");
+        settle_review(&shared, "j_risk");
+        drop(shared);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row("SELECT state FROM jobs WHERE id = 'j_fix'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(state_name, "queued");
+            let note: String = conn
+                .query_row(
+                    "SELECT text FROM job_notes WHERE job_id = 'j_fix'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(note.contains("Close the <gate>"));
+            assert!(note.contains("the latch sticks"));
+            assert!(wants_auto_implement(&conn, "j_fix").unwrap());
+            let kept: String = conn
+                .query_row("SELECT state FROM jobs WHERE id = 'j_ok'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(kept, "feedback_pending");
+            let risk_state: String = conn
+                .query_row("SELECT state FROM jobs WHERE id = 'j_risk'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(risk_state, "queued");
+            let risk_note: String = conn
+                .query_row(
+                    "SELECT text FROM job_notes WHERE job_id = 'j_risk'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(risk_note.contains("still names a risk"), "{risk_note}");
+            assert!(risk_note.contains("the latch is still open"), "{risk_note}");
+            let rel: String = conn
+                .query_row(
+                    "SELECT review_relpath FROM jobs WHERE id = 'j_ok'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(rel.ends_with("jobs/j_ok/review/r1.html"));
+        }
+        let page = tcp(&cfg, "GET", &format!("/i/{id}/jobs/j_ok/review"), None);
+        assert_eq!(page.status, 200, "{}", String::from_utf8_lossy(&page.body));
+        let html = String::from_utf8(page.body).unwrap();
+        assert!(html.contains("The wire is sound"));
+        assert!(html.contains("approve"));
+        let board = tcp(&cfg, "GET", "/board", None);
+        let board_html = String::from_utf8(board.body).unwrap();
+        assert!(board_html.contains(&format!("href=\"/i/{id}/jobs/j_ok/review\"")));
+        assert!(board_html.contains(&format!("action=\"/i/{id}/jobs/j_ok/accept\"")));
+        assert!(!board_html.contains(&format!("action=\"/i/{id}/jobs/j_risk/accept\"")));
+        assert!(board_html.contains(&format!("action=\"/i/{id}/jobs/j_ok/fix\"")));
+        assert!(board_html.contains(">fix</button>"));
+        assert!(!board_html.contains(&format!("action=\"/i/{id}/jobs/j_fix/accept\"")));
+        assert!(!board_html.contains(&format!("action=\"/i/{id}/jobs/j_fix/fix\"")));
+        let accepted = tcp(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/jobs/j_ok/accept"),
+            Some(b"".as_slice()),
+        );
+        assert_eq!(
+            accepted.status,
+            303,
+            "{}",
+            String::from_utf8_lossy(&accepted.body)
+        );
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row("SELECT state FROM jobs WHERE id = 'j_ok'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(state_name, "accepted");
+        }
+        drop(running);
+    }
+
+    #[test]
+    fn fix_sends_an_approved_review_back_to_the_implementer() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let created = post_item(&cfg, "Fix the residual", "body");
+        let id = created["id"].as_str().unwrap().to_string();
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items SET state = 'implementing' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs
+                    (id, item_id, title, state, depth, ord, implementer_worker,
+                     review_rev, review_json, updated_at)
+                 VALUES
+                    ('j_gap', ?1, 'Close the gap', 'feedback_pending', 1, 0, 'grok:impl',
+                     1, ?2, '2026-11-29T00:00:00Z')",
+                params![
+                    id,
+                    r#"{"verdict":"approve","summary":"The wire is sound","residual_risk":"the latch is still open"}"#
+                ],
+            )
+            .unwrap();
+        }
+        let path = format!("/i/{id}/jobs/j_gap/fix");
+        let blocked = tcp_with(
+            &cfg,
+            "POST",
+            &path,
+            Some(b"".as_slice()),
+            &[("sec-fetch-site", "cross-site")],
+        );
+        assert_eq!(blocked.status, 403);
+        let sent = tcp(&cfg, "POST", &path, Some(b"".as_slice()));
+        assert_eq!(sent.status, 303, "{}", String::from_utf8_lossy(&sent.body));
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row("SELECT state FROM jobs WHERE id = 'j_gap'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(state_name, "queued");
+            let note: String = conn
+                .query_row(
+                    "SELECT text FROM job_notes WHERE job_id = 'j_gap'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(note.contains("still leaves open"), "{note}");
+            assert!(note.contains("the latch is still open"), "{note}");
+            assert!(note.contains("The wire is sound"), "{note}");
+            assert!(wants_auto_implement(&conn, "j_gap").unwrap());
+        }
+        let board = String::from_utf8(tcp(&cfg, "GET", "/board", None).body).unwrap();
+        assert!(!board.contains(&format!("action=\"/i/{id}/jobs/j_gap/fix\"")));
+        assert!(!board.contains(&format!("action=\"/i/{id}/jobs/j_gap/accept\"")));
         drop(running);
     }
 
@@ -3440,23 +6581,6 @@ mod tests {
         let missing = api(&cfg, "GET", "/v1/resolve?id=nope", None);
         assert_eq!(missing.status, 404);
         drop(running);
-    }
-
-    fn tcp_with(
-        cfg: &Config,
-        method: &str,
-        path: &str,
-        body: Option<&[u8]>,
-        headers: &[(&str, &str)],
-    ) -> Response {
-        let mut stream = TcpStream::connect(("127.0.0.1", cfg.port)).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        http::exchange_with(&mut stream, method, path, body, headers).unwrap()
     }
 
     fn claim_role(cfg: &Config, id: &str, role: &str) -> String {

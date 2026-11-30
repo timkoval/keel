@@ -160,7 +160,7 @@ pub(crate) fn execute(
             .ok_or_else(|| Error::Invalid("worktree path is not utf-8".into()))?,
         branch: &bundle_branch(&scope.item_id, scope.job_id.as_deref(), launch.role),
         permission_mode: &mode,
-        allow_subagents: launch.role == Role::Implement,
+        allow_subagents: matches!(launch.role, Role::Implement | Role::Resolve),
         allowed_tools: tools_for(launch.role),
         owned_files: owned_for(launch.role),
         prohibited_actions: actions_for(launch.role),
@@ -226,8 +226,8 @@ pub(crate) fn execute(
 pub(crate) fn mode_from_plan(role: Role, plan_json: Option<&str>) -> Result<String> {
     let override_mode = item_permission_override(plan_json)?;
     match role {
-        Role::Plan | Role::Revise | Role::Review => Ok("plan".into()),
-        Role::Implement => match override_mode.as_deref() {
+        Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => Ok("plan".into()),
+        Role::Implement | Role::Resolve => match override_mode.as_deref() {
             None => Ok("auto".into()),
             Some(mode) if matches!(mode, "plan" | "auto" | "acceptEdits") => Ok(mode.into()),
             Some(mode) => Err(Error::Invalid(format!("refusing permission_mode {mode}"))),
@@ -237,22 +237,24 @@ pub(crate) fn mode_from_plan(role: Role, plan_json: Option<&str>) -> Result<Stri
 
 pub(crate) fn tools_for(role: Role) -> &'static [&'static str] {
     match role {
-        Role::Implement => IMPLEMENT_TOOLS,
-        Role::Plan | Role::Revise | Role::Review => READ_ONLY_TOOLS,
+        Role::Implement | Role::Resolve => IMPLEMENT_TOOLS,
+        Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => READ_ONLY_TOOLS,
     }
 }
 
 fn owned_for(role: Role) -> &'static [&'static str] {
     match role {
-        Role::Implement => &["."],
-        Role::Plan | Role::Revise | Role::Review => &[],
+        Role::Implement | Role::Resolve => &["."],
+        Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => &[],
     }
 }
 
 fn actions_for(role: Role) -> &'static [&'static str] {
     match role {
-        Role::Implement => &["push", "deploy"],
-        Role::Plan | Role::Revise | Role::Review => &["push", "deploy", "commit"],
+        Role::Implement | Role::Resolve => &["push", "deploy"],
+        Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => {
+            &["push", "deploy", "commit"]
+        }
     }
 }
 
@@ -270,6 +272,7 @@ fn bundle_branch(item_id: &str, job_id: Option<&str>, role: Role) -> String {
         Role::Implement | Role::Review => {
             format!("keel/{item_id}/{}", job_id.unwrap_or("none"))
         }
+        Role::Resolve | Role::ResolveReview => format!("keel/{item_id}/integrate"),
         // The template's default is `main`. Plan and revise are detached and
         // must not be told to check that out.
         Role::Plan | Role::Revise => "detached".into(),
@@ -1150,7 +1153,17 @@ mod tests {
             ],
         )
         .unwrap();
-        wait_job(&cfg, &walk.id, "feedback_pending");
+        // A comments verdict is sent back to the implementer. The review JSON stays.
+        wait_job(&cfg, &walk.id, "queued");
+        let note: String = open(&cfg.db_path)
+            .unwrap()
+            .query_row(
+                "SELECT text FROM job_notes WHERE job_id = ?1",
+                params![walk.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(note.contains("read the diff"), "{note}");
         let review_wt = cfg
             .data_dir
             .join("worktrees")

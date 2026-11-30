@@ -264,6 +264,10 @@ pub(crate) enum MergeMode {
     Plain,
     Continue,
     Abort,
+    /// Daemon merge. A dirty or wrong-branch checkout is left alone. The result
+    /// lands on `target_branch` in a daemon worktree.
+    Auto,
+    AutoContinue,
 }
 
 pub(crate) struct MergeReport {
@@ -315,6 +319,17 @@ pub(crate) fn merge_local(
             if !resume_leaves(db, item_id, &mut facts, &leaves, &branch, &worktree)? {
                 primary_phase(db, item_id, &facts, &branch, &worktree)?;
             }
+        }
+        MergeMode::Auto => {
+            finish_auto(
+                db, data_dir, item_id, &mut facts, &leaves, &branch, &worktree,
+            )?;
+        }
+        MergeMode::AutoContinue => {
+            continue_integrate(db, item_id, &mut facts, &branch, &worktree)?;
+            finish_auto(
+                db, data_dir, item_id, &mut facts, &leaves, &branch, &worktree,
+            )?;
         }
     }
     report(db, item_id, worktree)
@@ -382,6 +397,7 @@ fn continue_integrate(
         store_integrate(db, item_id, facts, &head, None)?;
         return Ok(());
     }
+    let _ = restore_local_noise(worktree);
     let porcelain = git_text(worktree, &["status", "--porcelain"])?;
     if !porcelain.trim().is_empty() {
         return Err(Error::Invalid("integrate worktree is dirty".into()));
@@ -447,6 +463,7 @@ fn resume_leaves(
         mark_conflict(db, item_id, ConflictKind::Integrate)?;
         return Ok(true);
     }
+    let _ = restore_local_noise(worktree);
     let porcelain = git_text(worktree, &["status", "--porcelain"])?;
     if !porcelain.trim().is_empty() {
         return Err(Error::Invalid("integrate worktree is dirty".into()));
@@ -468,6 +485,140 @@ fn resume_leaves(
     Ok(false)
 }
 
+#[derive(Debug)]
+enum AutoLand {
+    Here,
+    Aside,
+    Wait(String),
+}
+
+/// Leave the human checkout alone unless it is already the target branch and
+/// has no tracked edits. Otherwise land on that branch in a daemon worktree.
+fn auto_land(repo: &Path, data_dir: &Path, facts: &state::MergeFacts) -> Result<AutoLand> {
+    let snap = snapshot(repo)?;
+    if snap.branch == facts.target_branch {
+        let _ = restore_local_noise(repo);
+        let snap = snapshot(repo)?;
+        if tracked_dirty(&snap.porcelain) {
+            return Ok(AutoLand::Wait("primary checkout is dirty".into()));
+        }
+        if !is_ancestor(repo, &facts.base_sha, "HEAD")? {
+            return Ok(AutoLand::Wait(
+                "base_sha is not an ancestor of primary HEAD".into(),
+            ));
+        }
+        return Ok(AutoLand::Here);
+    }
+    if !branch_exists(repo, &facts.target_branch)? {
+        return Ok(AutoLand::Wait(format!(
+            "target branch {} does not exist",
+            facts.target_branch
+        )));
+    }
+    if let Some(holding) = worktree_holding(repo, &facts.target_branch)? {
+        if keel_land(&holding, data_dir) {
+            // A crash after ensure_land leaves the target checked out here.
+            // The next item cannot land until that checkout is gone.
+            remove_worktree(repo, &holding)?;
+        } else {
+            return Ok(AutoLand::Wait(format!(
+                "target branch {} is checked out at {}",
+                facts.target_branch,
+                holding.display()
+            )));
+        }
+    }
+    if !is_ancestor(repo, &facts.base_sha, &facts.target_branch)? {
+        return Ok(AutoLand::Wait(format!(
+            "base_sha is not an ancestor of {}",
+            facts.target_branch
+        )));
+    }
+    Ok(AutoLand::Aside)
+}
+
+fn tracked_dirty(porcelain: &str) -> bool {
+    porcelain
+        .lines()
+        .any(|line| !line.is_empty() && !line.starts_with("?? "))
+}
+
+fn worktree_holding(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let text = git_text(repo, &["worktree", "list", "--porcelain"])?;
+    let want = format!("branch refs/heads/{branch}");
+    let mut current: Option<PathBuf> = None;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current = Some(PathBuf::from(path));
+        } else if line == want {
+            return Ok(current);
+        }
+    }
+    Ok(None)
+}
+
+/// Keel's own `worktrees/<item>/land` checkout, not a checkout the human made.
+fn keel_land(path: &Path, data_dir: &Path) -> bool {
+    let Ok(path) = path.canonicalize() else {
+        return false;
+    };
+    let Ok(root) = data_dir.join("worktrees").canonicalize() else {
+        return false;
+    };
+    path.starts_with(&root) && path.file_name().and_then(|name| name.to_str()) == Some("land")
+}
+
+fn finish_auto(
+    db: &Mutex<Connection>,
+    data_dir: &Path,
+    item_id: &str,
+    facts: &mut state::MergeFacts,
+    leaves: &[state::MergeLeaf],
+    branch: &str,
+    worktree: &Path,
+) -> Result<()> {
+    // A refused landing must not build integrate. That would move updated_at
+    // and let a later item cut in front.
+    let land = auto_land(&facts.repo, data_dir, facts)?;
+    if let AutoLand::Wait(reason) = &land {
+        return Err(Error::Invalid(reason.clone()));
+    }
+    if resume_leaves(db, item_id, facts, leaves, branch, worktree)? {
+        return Ok(());
+    }
+    match land {
+        AutoLand::Here => merge_into(db, item_id, facts, branch, worktree, &facts.repo),
+        AutoLand::Aside => aside_phase(db, data_dir, item_id, facts, branch, worktree),
+        AutoLand::Wait(_) => unreachable!("wait returned above"),
+    }
+}
+
+fn aside_phase(
+    db: &Mutex<Connection>,
+    data_dir: &Path,
+    item_id: &str,
+    facts: &state::MergeFacts,
+    branch: &str,
+    worktree: &Path,
+) -> Result<()> {
+    let repo = &facts.repo;
+    let land = data_dir.join("worktrees").join(item_id).join("land");
+    ensure_land(repo, &land, &facts.target_branch)?;
+    let merged = merge_into(db, item_id, facts, branch, worktree, &land);
+    remove_worktree(repo, &land)?;
+    merged
+}
+
+fn ensure_land(repo: &Path, land: &Path, target_branch: &str) -> Result<()> {
+    if linked_checkout(repo, land)?.is_some() {
+        remove_worktree(repo, land)?;
+    }
+    if let Some(parent) = land.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    add_existing_branch(repo, land, target_branch)
+}
+
 fn primary_phase(
     db: &Mutex<Connection>,
     item_id: &str,
@@ -476,32 +627,46 @@ fn primary_phase(
     worktree: &Path,
 ) -> Result<()> {
     let repo = &facts.repo;
-    // One retry. A second primary conflict stops; this command does not loop.
+    if let Some(reason) = primary_block(repo, &facts.target_branch, &facts.base_sha)? {
+        return Err(Error::Invalid(reason));
+    }
+    merge_into(db, item_id, facts, branch, worktree, repo)
+}
+
+fn merge_into(
+    db: &Mutex<Connection>,
+    item_id: &str,
+    facts: &state::MergeFacts,
+    branch: &str,
+    worktree: &Path,
+    dest: &Path,
+) -> Result<()> {
+    // One retry. A second conflict stops; this command does not loop.
     for attempt in 0..2 {
-        if let Some(reason) = primary_block(repo, &facts.target_branch, &facts.base_sha)? {
-            return Err(Error::Invalid(reason));
-        }
         if !integrate_ready(worktree)? {
             return Err(Error::Invalid("integrate worktree is not clean".into()));
         }
-        match merge_ref(repo, branch, true)? {
+        if !primary_clean(dest)? {
+            return Err(Error::Invalid("merge checkout is dirty".into()));
+        }
+        match merge_ref(dest, branch, true)? {
             MergeResult::Clean => {
-                commit_merged(db, repo, item_id)?;
+                let sha = rev_parse(dest, "HEAD")?;
+                finish_merged(db, &facts.repo, item_id, &sha)?;
                 return Ok(());
             }
             MergeResult::Conflict => {
-                // The primary must be clean before we touch integrate.
-                git_ok(repo, &["merge", "--abort"])?;
-                if !primary_clean(repo)? {
+                git_ok(dest, &["merge", "--abort"])?;
+                if !primary_clean(dest)? {
                     return Err(Error::Invalid(
-                        "primary checkout was not clean after merge --abort".into(),
+                        "merge checkout was not clean after merge --abort".into(),
                     ));
                 }
                 if attempt == 1 {
                     mark_conflict(db, item_id, ConflictKind::Primary)?;
                     return Ok(());
                 }
-                let head = rev_parse(repo, "HEAD")?;
+                let head = rev_parse(dest, "HEAD")?;
                 match merge_ref(worktree, &head, false)? {
                     MergeResult::Clean => {
                         let sha = rev_parse(worktree, "HEAD")?;
@@ -518,8 +683,7 @@ fn primary_phase(
     Ok(())
 }
 
-fn commit_merged(db: &Mutex<Connection>, repo: &Path, item_id: &str) -> Result<()> {
-    let sha = rev_parse(repo, "HEAD")?;
+fn finish_merged(db: &Mutex<Connection>, repo: &Path, item_id: &str, sha: &str) -> Result<()> {
     let (recorded, jobs) = {
         let mut conn = lock_db(db)?;
         let (facts, _) = state::merge_facts(&mut conn, item_id)?;
@@ -606,7 +770,7 @@ fn primary_clean(repo: &Path) -> Result<bool> {
         return Ok(false);
     }
     let porcelain = git_text(repo, &["status", "--porcelain"])?;
-    Ok(porcelain.trim().is_empty())
+    Ok(!tracked_dirty(&porcelain))
 }
 
 fn integrate_ready(worktree: &Path) -> Result<bool> {
@@ -684,8 +848,10 @@ fn load_facts(
 
 fn gate(state: &str, mode: &MergeMode) -> Result<()> {
     let message = match mode {
-        MergeMode::Plain if state != "awaiting_merge" => "merge requires awaiting_merge",
-        MergeMode::Continue if state != "merge_conflict" => {
+        MergeMode::Plain | MergeMode::Auto if state != "awaiting_merge" => {
+            "merge requires awaiting_merge"
+        }
+        MergeMode::Continue | MergeMode::AutoContinue if state != "merge_conflict" => {
             "merge --continue requires merge_conflict"
         }
         MergeMode::Abort if state != "merge_conflict" => "merge --abort requires merge_conflict",
@@ -791,9 +957,69 @@ pub(crate) fn first_parent_commits(repo: &Path) -> Result<Vec<FirstParentCommit>
     Ok(out)
 }
 
+pub(crate) fn conflicts_open(repo: &Path) -> Result<bool> {
+    Ok(merge_head(repo)? || unmerged(repo)?)
+}
+
 fn unmerged(repo: &Path) -> Result<bool> {
     let text = git_text(repo, &["ls-files", "--unmerged"])?;
     Ok(!text.trim().is_empty())
+}
+
+/// Tooling rewrites these tracked paths with machine paths. They are not the job.
+const LOCAL_NOISE: &[&str] = &["android/local.properties"];
+
+/// Restore `LOCAL_NOISE` when those paths are the only uncommitted changes.
+/// A real edit is left untouched. `Ok(true)` means at least one path was restored.
+pub(crate) fn restore_local_noise(repo: &Path) -> Result<bool> {
+    let snap = snapshot(repo)?;
+    let Some(paths) = only_local_noise(&snap.porcelain) else {
+        return Ok(false);
+    };
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    for (path, untracked) in &paths {
+        if *untracked {
+            let full = repo.join(path);
+            if full.is_file() {
+                std::fs::remove_file(&full)
+                    .map_err(|err| Error::Invalid(format!("failed to remove {path}: {err}")))?;
+            }
+        } else {
+            git_ok(repo, &["checkout", "HEAD", "--", path])?;
+        }
+    }
+    Ok(true)
+}
+
+/// `Some` when every porcelain line is local noise. `None` when any other path is dirty.
+fn only_local_noise(porcelain: &str) -> Option<Vec<(String, bool)>> {
+    let mut paths = Vec::new();
+    for line in porcelain.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (path, untracked) = noise_line(line)?;
+        paths.push((path, untracked));
+    }
+    Some(paths)
+}
+
+fn noise_line(line: &str) -> Option<(String, bool)> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 4 || bytes[2] != b' ' {
+        return None;
+    }
+    let untracked = &line[..2] == "??";
+    let path = &line[3..];
+    if path.starts_with('"') || path.contains(" -> ") || path.contains('\n') {
+        return None;
+    }
+    if !LOCAL_NOISE.contains(&path) {
+        return None;
+    }
+    Some((path.to_string(), untracked))
 }
 
 fn merge_head(repo: &Path) -> Result<bool> {
@@ -821,6 +1047,161 @@ pub(crate) fn init_repo(path: &Path) -> String {
     git_ok(path, &["add", "README"]).unwrap();
     git_ok(path, &["commit", "-m", "init"]).unwrap();
     rev_parse(path, "HEAD").unwrap()
+}
+
+#[cfg(test)]
+mod noise_tests {
+    use super::{commit_file, init_repo, restore_local_noise, snapshot};
+
+    fn scratch() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keel-noise-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn local_properties_is_restored_and_a_real_edit_blocks_it() {
+        let dir = scratch();
+        init_repo(&dir);
+        std::fs::create_dir_all(dir.join("android")).unwrap();
+        commit_file(&dir, "android/local.properties", b"flutter.versionCode=1\n");
+        std::fs::write(
+            dir.join("android/local.properties"),
+            b"flutter.versionCode=1ndk.dir=/nix\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("README"), b"changed\n").unwrap();
+        assert!(!restore_local_noise(&dir).unwrap());
+        let kept = std::fs::read_to_string(dir.join("android/local.properties")).unwrap();
+        assert!(kept.contains("ndk.dir"), "{kept}");
+
+        let status = std::process::Command::new("git")
+            .args(["checkout", "HEAD", "--", "README"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(restore_local_noise(&dir).unwrap());
+        let restored = std::fs::read_to_string(dir.join("android/local.properties")).unwrap();
+        assert_eq!(restored, "flutter.versionCode=1\n");
+        assert!(snapshot(&dir).unwrap().porcelain.trim().is_empty());
+
+        std::fs::write(dir.join("android/local.properties"), b"sdk.dir=/tmp\n").unwrap();
+        assert!(restore_local_noise(&dir).unwrap());
+        assert!(snapshot(&dir).unwrap().porcelain.trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untracked_local_properties_is_removed() {
+        let dir = scratch();
+        init_repo(&dir);
+        std::fs::create_dir_all(dir.join("android")).unwrap();
+        commit_file(&dir, "android/.gitkeep", b"\n");
+        std::fs::write(dir.join("android/local.properties"), b"sdk.dir=/tmp\n").unwrap();
+        assert!(restore_local_noise(&dir).unwrap());
+        assert!(!dir.join("android/local.properties").exists());
+        assert!(snapshot(&dir).unwrap().porcelain.trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod land_tests {
+    use super::{add_existing_branch, auto_land, init_repo, rev_parse, AutoLand};
+    use crate::state::MergeFacts;
+    use std::process::Command;
+
+    fn scratch() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keel-land-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn facts(repo: std::path::PathBuf, target: &str, base: &str) -> MergeFacts {
+        MergeFacts {
+            state: "awaiting_merge".into(),
+            repo,
+            target_branch: target.into(),
+            base_sha: base.into(),
+            integrate_sha: None,
+            integrate_ord: None,
+            conflict_kind: None,
+            merged_sha: None,
+        }
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+
+    #[test]
+    fn leftover_land_is_cleared_and_a_human_checkout_still_waits() {
+        let dir = scratch();
+        let base = init_repo(&dir);
+        git(&dir, &["checkout", "-b", "topic"]);
+        git(&dir, &["checkout", "main"]);
+        let data = dir.join("data");
+        let land = data.join("worktrees").join("k_old").join("land");
+        std::fs::create_dir_all(land.parent().unwrap()).unwrap();
+        add_existing_branch(&dir, &land, "topic").unwrap();
+        let decided = auto_land(&dir, &data, &facts(dir.clone(), "topic", &base)).unwrap();
+        assert!(matches!(decided, AutoLand::Aside), "{decided:?}");
+        assert!(!land.exists());
+
+        let other = dir.join("other");
+        add_existing_branch(&dir, &other, "topic").unwrap();
+        let err = match auto_land(&dir, &data, &facts(dir.clone(), "topic", &base)).unwrap() {
+            AutoLand::Wait(reason) => reason,
+            other => panic!("expected wait, got {other:?}"),
+        };
+        assert!(err.contains(other.to_str().unwrap()), "{err}");
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moved_primary_history_is_not_reported_as_dirty() {
+        let dir = scratch();
+        let base = init_repo(&dir);
+        git(&dir, &["checkout", "-b", "side"]);
+        std::fs::write(dir.join("side.txt"), b"side\n").unwrap();
+        git(&dir, &["add", "side.txt"]);
+        git(&dir, &["commit", "-m", "side"]);
+        let side = rev_parse(&dir, "HEAD").unwrap();
+        git(&dir, &["checkout", "main"]);
+        std::fs::write(dir.join("main.txt"), b"main\n").unwrap();
+        git(&dir, &["add", "main.txt"]);
+        git(&dir, &["commit", "-m", "main"]);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let err = match auto_land(&dir, &data, &facts(dir.clone(), "main", &side)).unwrap() {
+            AutoLand::Wait(reason) => reason,
+            other => panic!("expected wait, got {other:?}"),
+        };
+        assert_eq!(err, "base_sha is not an ancestor of primary HEAD");
+        assert_ne!(base, side);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

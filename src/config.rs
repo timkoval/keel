@@ -32,6 +32,13 @@ impl Config {
         format!("http://127.0.0.1:{}/i/{id}/plan", self.port)
     }
 
+    pub fn review_url(&self, item_id: &str, job_id: &str) -> String {
+        format!(
+            "http://127.0.0.1:{}/i/{item_id}/jobs/{job_id}/review",
+            self.port
+        )
+    }
+
     pub fn plan_rev_url(&self, id: &str, rev: i64) -> String {
         format!("http://127.0.0.1:{}/i/{id}/plan/r/{rev}", self.port)
     }
