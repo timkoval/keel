@@ -1173,6 +1173,7 @@ mod tests {
             open_points: Vec::new(),
             turns: Vec::new(),
             fixer: None,
+            pr_url: None,
         });
         let path = cfg.docs_dir.join(id).join("card.html");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

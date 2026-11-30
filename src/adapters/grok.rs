@@ -1286,6 +1286,7 @@ mod tests {
             open_points: vec![],
             turns: vec![],
             fixer: None,
+            pr_url: None,
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));

@@ -36,6 +36,8 @@ pub struct CardView {
     pub turns: Vec<DiscussionTurn>,
     /// Set only while the item is `merge_conflict`.
     pub fixer: Option<FixerCount>,
+    /// Pull request for this item's feature branch, when one is open.
+    pub pr_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +120,8 @@ pub struct BoardItemView {
     pub state: String,
     pub card_url: String,
     pub plan_url: Option<String>,
+    /// Pull request into `main` for this item's feature branch.
+    pub pr_url: Option<String>,
     pub jobs: Vec<BoardJobView>,
     /// Newest remark, if the card has any. The thread itself is on the card.
     pub latest: Option<String>,
@@ -179,6 +183,7 @@ pub fn card_page(card: &CardView) -> String {
             ("created_at", &escape(&card.created_at)),
             ("repo_branch", &repo_branch),
             ("passes", &passes_row(&card.fixer)),
+            ("pr", &pr_row(&card.pr_url)),
             ("body", &escape(&card.body)),
             ("thread", &thread_html(card)),
             ("comment", &comment_form(card)),
@@ -194,6 +199,32 @@ fn passes_row(fixer: &Option<FixerCount>) -> String {
     format!(
         "<dt>fixer</dt><dd class=\"mono\">{}</dd>",
         escape(&fixer_label(fixer.passes, fixer.cap))
+    )
+}
+
+fn pr_row(url: &Option<String>) -> String {
+    let Some(url) = url else {
+        return String::new();
+    };
+    if !crate::state::https_url(url) {
+        return String::new();
+    }
+    format!(
+        "<dt>pr</dt><dd><a href=\"{url}\">{url}</a></dd>",
+        url = escape(url)
+    )
+}
+
+fn pr_link(url: &Option<String>) -> String {
+    let Some(url) = url else {
+        return String::new();
+    };
+    if !crate::state::https_url(url) {
+        return String::new();
+    }
+    format!(
+        "<a class=\"plan\" href=\"{url}\">pr</a>\n",
+        url = escape(url)
     )
 }
 
@@ -562,6 +593,7 @@ pub fn board_page(board: &BoardView) -> String {
                 "state": item.state,
                 "card_url": item.card_url,
                 "plan_url": item.plan_url,
+                "pr_url": item.pr_url,
                 "latest": item.latest,
                 "fixer_passes": item.fixer.map(|count| count.passes),
                 "fixer_cap": item.fixer.map(|count| count.cap),
@@ -620,21 +652,8 @@ fn board_item_html(item: &BoardItemView) -> String {
         out.push_str(&escape(link_path(plan)));
         out.push_str("\">plan</a>\n");
     }
-    if !item.jobs.is_empty() {
-        out.push_str("<ul class=\"jobs\">\n");
-        for job in &item.jobs {
-            out.push_str(&board_job_html(job));
-        }
-        out.push_str("</ul>\n");
-    }
-    if let Some(text) = &item.latest {
-        out.push_str("<a class=\"latest\" href=\"");
-        out.push_str(&escape(link_path(&item.card_url)));
-        out.push_str("\">");
-        out.push_str(&escape(text));
-        out.push_str("</a>\n");
-    }
-    // Approve stays on the board. The thread and the next remark are on the card.
+    out.push_str(&pr_link(&item.pr_url));
+    // Approve stays visible. The thread and the next remark are on the card.
     if item.state == "awaiting_plan_review" {
         out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
         out.push_str(&escape(&item.id));
@@ -647,10 +666,39 @@ fn board_item_html(item: &BoardItemView) -> String {
         out.push_str(&escape(&fixer_label(fixer.passes, fixer.cap)));
         out.push_str("</p>\n");
     }
+    let mut more = String::new();
+    if !item.jobs.is_empty() {
+        more.push_str("<ul class=\"jobs\">\n");
+        for job in &item.jobs {
+            more.push_str(&board_job_html(job));
+        }
+        more.push_str("</ul>\n");
+    }
+    if let Some(text) = &item.latest {
+        more.push_str("<a class=\"latest\" href=\"");
+        more.push_str(&escape(link_path(&item.card_url)));
+        more.push_str("\">");
+        more.push_str(&escape(text));
+        more.push_str("</a>\n");
+    }
     if let Some(path) = &item.integrate_worktree {
-        out.push_str("<p class=\"mono dim worktree\">");
-        out.push_str(&escape(path));
-        out.push_str("</p>\n");
+        more.push_str("<p class=\"mono dim worktree\">");
+        more.push_str(&escape(path));
+        more.push_str("</p>\n");
+    }
+    if !more.is_empty() {
+        let summary = if item.jobs.len() == 1 {
+            "1 job".to_string()
+        } else if item.jobs.len() > 1 {
+            format!("{} jobs", item.jobs.len())
+        } else {
+            "more".to_string()
+        };
+        out.push_str("<details class=\"more\">\n<summary>");
+        out.push_str(&escape(&summary));
+        out.push_str("</summary>\n");
+        out.push_str(&more);
+        out.push_str("</details>\n");
     }
     out.push_str("</article>\n");
     out
@@ -836,6 +884,7 @@ fn card_doc(card: &CardView) -> Value {
         "verdict": Value::Null,
         "fixer_passes": card.fixer.map(|count| count.passes),
         "fixer_cap": card.fixer.map(|count| count.cap),
+        "pr_url": card.pr_url,
     })
 }
 
@@ -1074,6 +1123,7 @@ mod tests {
                 },
             ],
             fixer: None,
+            pr_url: None,
         }
     }
 
@@ -1200,6 +1250,7 @@ mod tests {
                     state: "inbox".into(),
                     card_url: "http://127.0.0.1:7431/i/k_box/card".into(),
                     plan_url: Some("http://127.0.0.1:7431/i/k_box/plan".into()),
+                    pr_url: None,
                     latest: Some("keep the <wire>".into()),
                     integrate_worktree: None,
                     fixer: None,
@@ -1244,6 +1295,7 @@ mod tests {
                     state: "merge_conflict".into(),
                     card_url: "http://127.0.0.1:7431/i/k_merge/card".into(),
                     plan_url: None,
+                    pr_url: None,
                     latest: None,
                     integrate_worktree: Some("/tmp/keel/worktrees/k_merge/integrate".into()),
                     fixer: Some(FixerCount { passes: 2, cap: 3 }),
@@ -1255,6 +1307,7 @@ mod tests {
                     state: "awaiting_plan_review".into(),
                     card_url: "http://127.0.0.1:7431/i/k_plan/card".into(),
                     plan_url: Some("http://127.0.0.1:7431/i/k_plan/plan".into()),
+                    pr_url: None,
                     latest: None,
                     integrate_worktree: None,
                     fixer: None,
@@ -1266,6 +1319,7 @@ mod tests {
                     state: "merged".into(),
                     card_url: "http://127.0.0.1:7431/i/k_done/card".into(),
                     plan_url: None,
+                    pr_url: Some("https://github.com/example/repo/pull/9".into()),
                     latest: None,
                     integrate_worktree: None,
                     fixer: None,
@@ -1308,6 +1362,10 @@ mod tests {
         assert!(html.contains("class=\"sub cancelled\""));
         assert!(html.contains("padding-left: 1.25rem"));
         assert!(html.contains("/tmp/keel/worktrees/k_merge/integrate"));
+        assert!(html.contains("<summary>3 jobs</summary>"));
+        assert!(html.contains("<summary>more</summary>"));
+        assert!(html.contains("href=\"https://github.com/example/repo/pull/9\">pr</a>"));
+        assert!(!html.contains("href=\"/example/repo/pull/9\""));
         assert!(html.contains("<p class=\"mono dim passes\">fixer 2 of 3</p>"));
         assert!(!html.contains("fixer stopped"));
         let doc = doc_json(&html);
@@ -1330,6 +1388,10 @@ mod tests {
         assert_eq!(doc["items"][1]["fixer_passes"], 2);
         assert_eq!(doc["items"][1]["fixer_cap"], 3);
         assert!(doc["items"][0]["fixer_passes"].is_null());
+        assert_eq!(
+            doc["items"][3]["pr_url"],
+            "https://github.com/example/repo/pull/9"
+        );
     }
 
     #[test]

@@ -63,6 +63,9 @@ struct Shared {
     /// Test daemons leave this off so a note, an approval, or a finished
     /// implement job does not spawn Grok.
     auto_revise: bool,
+    /// Feature-branch publish talks to the network. The next tick skips it
+    /// while one sweep is still pushing.
+    pr_sweep: AtomicBool,
 }
 
 pub(crate) struct LockGuard {
@@ -136,6 +139,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
         db: Mutex::new(db),
         config: config.clone(),
         auto_revise,
+        pr_sweep: AtomicBool::new(false),
     });
     // Before accept, so a restart cannot hand the worktree to a new claim
     // while the previous group is still alive. Failures leave the row leased.
@@ -179,6 +183,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_auto_review(&shared);
                 sweep_feedback(&shared);
                 sweep_auto_merge(&shared);
+                sweep_feature_prs(&shared);
             });
         }
         if idle {
@@ -1527,7 +1532,7 @@ fn wants_auto_implement(conn: &Connection, id: &str) -> Result<bool> {
 }
 
 /// One item per repo, then each repo's oldest conflict. A conflict blocks only
-/// its own repo. Nothing is pushed.
+/// its own repo. The feature-branch pull request is a later sweep.
 fn sweep_auto_merge(shared: &Arc<Shared>) {
     if !shared.auto_revise {
         return;
@@ -1790,6 +1795,137 @@ fn hand_merge_to_fixer(shared: &Arc<Shared>, id: &str) {
         }
     }
     launch_resolve(shared, id, state::Role::Resolve);
+}
+
+fn sweep_feature_prs(shared: &Shared) {
+    if shared.pr_sweep.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    struct Clear<'a>(&'a AtomicBool);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _clear = Clear(&shared.pr_sweep);
+    let rows = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match feature_branches(&conn) {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("keel: feature pull requests: {err}");
+                return;
+            }
+        }
+    };
+    for row in rows {
+        if crate::git::base_branch(&row.branch) {
+            continue;
+        }
+        let needs_push =
+            crate::git::branch_needs_push(Path::new(&row.repo), &row.branch).unwrap_or(true);
+        if row.pr_url.is_some() && !needs_push {
+            continue;
+        }
+        let title = pr_title(&row.branch, &row.titles);
+        let body = pr_body(&row.titles);
+        match crate::git::publish_feature_pr(Path::new(&row.repo), &row.branch, &title, &body) {
+            Ok(url) => {
+                let Ok(mut conn) = lock_db(&shared.db) else {
+                    return;
+                };
+                if let Err(err) = state::record_pr_url(&mut conn, &row.repo, &row.branch, &url) {
+                    note_log(
+                        &shared.config.data_dir,
+                        &row.id,
+                        &format!("feature pull request: {err}"),
+                    );
+                }
+            }
+            Err(err) => {
+                let Ok(mut conn) = lock_db(&shared.db) else {
+                    return;
+                };
+                match state::note_pr_failure(&mut conn, &row.id, &err.to_string()) {
+                    Ok(true) => note_log(
+                        &shared.config.data_dir,
+                        &row.id,
+                        &format!("feature pull request: {err}"),
+                    ),
+                    Ok(false) => {}
+                    Err(note_err) => note_log(
+                        &shared.config.data_dir,
+                        &row.id,
+                        &format!("feature pull request: {note_err}"),
+                    ),
+                }
+            }
+        }
+    }
+}
+
+struct FeatureBranch {
+    id: String,
+    repo: String,
+    branch: String,
+    pr_url: Option<String>,
+    titles: String,
+}
+
+fn feature_branches(conn: &Connection) -> Result<Vec<FeatureBranch>> {
+    let mut stmt = conn.prepare(
+        "SELECT MIN(id), repo, target_branch,
+                CASE WHEN COUNT(*) = COUNT(pr_url) THEN MAX(pr_url) END,
+                GROUP_CONCAT(title, char(10))
+         FROM items
+         WHERE state = 'merged'
+           AND repo IS NOT NULL AND repo != ''
+           AND target_branch IS NOT NULL AND target_branch != ''
+         GROUP BY repo, target_branch
+         ORDER BY MIN(updated_at), MIN(id)",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(FeatureBranch {
+            id: row.get(0)?,
+            repo: row.get(1)?,
+            branch: row.get(2)?,
+            pr_url: row.get(3)?,
+            titles: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn pr_title(branch: &str, titles: &str) -> String {
+    let mut lines = titles.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return branch.to_string();
+    };
+    if lines.next().is_some() {
+        return branch.to_string();
+    }
+    let title = first.trim();
+    if title.chars().count() > 120 {
+        title.chars().take(120).collect()
+    } else {
+        title.to_string()
+    }
+}
+
+fn pr_body(titles: &str) -> String {
+    let mut body =
+        String::from("Keel merged this branch locally. This pull request is not merged.\n");
+    for title in titles.lines().filter(|line| !line.trim().is_empty()) {
+        body.push_str("\n- ");
+        body.push_str(title.trim());
+    }
+    body
 }
 
 fn merge_item(shared: &Shared, id: &str, mode: crate::git::MergeMode) {
@@ -2915,19 +3051,20 @@ fn board_response(shared: &Shared) -> Response {
 }
 
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
-    let mut stmt =
-        conn.prepare("SELECT id, title, state, plan_rev FROM items ORDER BY updated_at, id")?;
+    let mut stmt = conn
+        .prepare("SELECT id, title, state, plan_rev, pr_url FROM items ORDER BY updated_at, id")?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
         ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (id, title, state_name, plan_rev) = row?;
+        let (id, title, state_name, plan_rev, pr_url) = row?;
         if !render::safe_id(&id) {
             continue;
         }
@@ -2957,6 +3094,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             state: state_name,
             card_url: config.card_url(&id),
             plan_url,
+            pr_url: pr_url.filter(|url| state::https_url(url)),
             jobs: load_board_jobs(conn, config, &id)?,
             latest: load_latest_note(conn, &id)?,
             integrate_worktree,
@@ -3119,7 +3257,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     let row = conn
         .query_row(
             "SELECT id, title, body, source, repo, target_branch, state, summary,
-                    plan_rev, created_at, updated_at
+                    plan_rev, created_at, updated_at, pr_url
              FROM items WHERE id = ?1",
             params![id],
             |row| {
@@ -3138,6 +3276,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     open_points: Vec::new(),
                     turns: Vec::new(),
                     fixer: None,
+                    pr_url: row.get(11)?,
                 })
             },
         )
@@ -3148,6 +3287,9 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     card.open_points = load_points(conn, id)?;
     card.turns = load_discussion(conn, config, &card)?;
     card.fixer = fixer_count(conn, id, &card.state)?;
+    if !card.pr_url.as_deref().is_some_and(state::https_url) {
+        card.pr_url = None;
+    }
     Ok(card)
 }
 
@@ -5443,6 +5585,7 @@ mod tests {
             db: Mutex::new(open(&cfg.db_path).unwrap()),
             config: cfg.clone(),
             auto_revise: true,
+            pr_sweep: AtomicBool::new(false),
         });
         {
             let conn = open(&cfg.db_path).unwrap();
@@ -5762,6 +5905,7 @@ mod tests {
             db: Mutex::new(open(&cfg.db_path).unwrap()),
             config: cfg.clone(),
             auto_revise: true,
+            pr_sweep: AtomicBool::new(false),
         });
         let blocked = _rm.0.join("blocked");
         let other = _rm.0.join("other");
@@ -5835,6 +5979,7 @@ mod tests {
             db: Mutex::new(open(&cfg.db_path).unwrap()),
             config: cfg.clone(),
             auto_revise: true,
+            pr_sweep: AtomicBool::new(false),
         });
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -5903,6 +6048,7 @@ mod tests {
             db: Mutex::new(open(&cfg.db_path).unwrap()),
             config: cfg.clone(),
             auto_revise: false,
+            pr_sweep: AtomicBool::new(false),
         };
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -5980,6 +6126,7 @@ mod tests {
             db: Mutex::new(open(&cfg.db_path).unwrap()),
             config: cfg.clone(),
             auto_revise: false,
+            pr_sweep: AtomicBool::new(false),
         });
         settle_review(&shared, "j_fix");
         settle_review(&shared, "j_ok");
