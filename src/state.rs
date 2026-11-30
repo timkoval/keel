@@ -1635,6 +1635,82 @@ pub fn merge_item(conn: &mut Connection, item_id: &str, merged_sha: &str) -> Res
     })
 }
 
+/// Remember the pull request for every item on this repo and branch.
+/// A second item that lands on the same branch shares the one request.
+pub fn record_pr_url(conn: &mut Connection, repo: &str, branch: &str, url: &str) -> Result<()> {
+    if !https_url(url) {
+        return Err(Error::Invalid("pull request url is not https".into()));
+    }
+    with_tx(conn, |tx| {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM items
+             WHERE repo = ?1 AND target_branch = ?2 AND pr_url IS NOT ?3",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![repo, branch, url], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        tx.execute(
+            "UPDATE items SET pr_url = ?1 WHERE repo = ?2 AND target_branch = ?3",
+            params![url, repo, branch],
+        )?;
+        let now = sql_now(tx)?;
+        for id in &ids {
+            event(
+                tx,
+                &now,
+                DAEMON,
+                Some(id),
+                None,
+                "pr",
+                None,
+                None,
+                Some(url),
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// `Ok(true)` the first time this failure is seen. The same text is not logged again.
+pub fn note_pr_failure(conn: &mut Connection, item_id: &str, message: &str) -> Result<bool> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Ok(false);
+    }
+    let message: String = message.chars().take(500).collect();
+    with_tx(conn, |tx| {
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT detail FROM events
+                 WHERE item_id = ?1 AND kind = 'pr_fail'
+                 ORDER BY id DESC LIMIT 1",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if previous.as_deref() == Some(message.as_str()) {
+            return Ok(false);
+        }
+        let now = sql_now(tx)?;
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(item_id),
+            None,
+            "pr_fail",
+            None,
+            None,
+            Some(&message),
+        )?;
+        Ok(true)
+    })
+}
+
 /// One note per conflict episode. The daemon stops launching the fixer after
 /// this, until `merge_abort` or a finished merge starts a new episode.
 pub fn record_resolve_cap(conn: &mut Connection, item_id: &str, cap: i64) -> Result<()> {
@@ -2892,6 +2968,15 @@ fn fill_random(buf: &mut [u8]) -> Result<()> {
     let mut file = std::fs::File::open("/dev/urandom")?;
     std::io::Read::read_exact(&mut file, buf)?;
     Ok(())
+}
+
+pub(crate) fn https_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && url.len() <= 500
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c == '<' || c == '"' || c == '\'')
 }
 
 fn push_hex(out: &mut String, bytes: &[u8]) {

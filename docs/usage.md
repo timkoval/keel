@@ -1,6 +1,6 @@
 # Using Keel
 
-Keel is the local queue from an inbox item to a merge on this machine. You add an item, an agent writes a plan, you review it, agents implement and review the jobs, and you merge. The merge stays local. Keel does not push.
+Keel is the local queue from an inbox item to a merge on this machine. You add an item, an agent writes a plan, you review it, agents implement and review the jobs, and Keel merges those jobs into the feature branch from `keel add`. The board state `merged` means that feature branch, not `main`. The daemon then pushes the feature branch and opens a pull request into `main`. You merge that pull request. Keel does not.
 
 The daemon starts with `keel serve`, and a command such as `keel status` starts it when the socket is missing. On this machine it is already running as the user service `keel.service`.
 
@@ -31,7 +31,7 @@ keel open --board
 | `a`, then the base SHA, then Enter | Approve the plan |
 | `y` / `n` / `A` | Answer a waiting permit: once, deny, or always for this claim |
 | `1`–`9` | Pick a numbered question |
-| `m`, then `M` | Merge the selected item locally. Nothing is pushed |
+| `m`, then `M` | Merge the selected item locally. The daemon opens the pull request |
 | `q` | Quit |
 
 Esc cancels a note or an approval. Any key other than `M` cancels an armed merge.
@@ -119,7 +119,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 7. Merge when every job is accepted and the item is `awaiting_merge`.
 
-   The daemon merges that item. It does one item at a time in each repo, and a different repo is not held up. Accepted leaves land in order on `keel/<item>/integrate`, then that branch merges into the `--branch` from `keel add`. If your checkout is already clean and on that branch, the merge lands there. Untracked files do not block it, and `android/local.properties` is restored when it is the only tracked change. If your checkout is on another branch, or has other edits, the daemon leaves it alone and merges in its own worktree of the target branch. It does not switch your branch, does not delete your untracked files, and does not push. A tracked edit on the target branch itself still waits. `keel merge` by hand still requires that checkout to be clean and on the branch.
+   The daemon merges that item. It does one item at a time in each repo, and a different repo is not held up. Accepted leaves land in order on `keel/<item>/integrate`, then that branch merges into the `--branch` from `keel add`. If your checkout is already clean and on that branch, the merge lands there. Untracked files do not block it, and `android/local.properties` is restored when it is the only tracked change. If your checkout is on another branch, or has other edits, the daemon leaves it alone and merges in its own worktree of the target branch. It does not switch your branch and does not delete your untracked files. A tracked edit on the target branch itself still waits. `keel merge` by hand still requires that checkout to be clean and on the branch.
 
    The job branches from step 4 stay in their own worktrees until that merge deletes the ones it landed. `keel merge` is the same merge, run by hand.
 
@@ -129,7 +129,9 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
    git checkout -
    ```
 
-   Nothing is pushed. After a clean merge, Keel deletes the merged job branches. Push the target branch yourself if it should leave this machine. In the TUI the same action is `m`, then `M`.
+   After a clean merge, Keel deletes the merged job branches. The item is `merged`. That word is the local feature branch, as [Where the commits land](#where-the-commits-land) describes. The daemon then pushes the feature branch, opens a pull request into `main` if one is not already open, and puts that link on the card next to plan. One request per feature branch. A branch named `main` or `master` is not pushed, and the pull request itself is not merged. In the TUI the local merge is still `m`, then `M`.
+
+   Jobs, the latest remark, and a conflict path sit under a disclosure on the board card. The title, plan, pull request, approve button, and fixer count stay visible.
 
    Pass a feature branch at `keel add` when the `main` ref must stay where it is. The daemon moves the target branch even when your checkout is on another branch. `keel merge` by hand still has to be run from that branch.
 
@@ -140,6 +142,16 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 `keel drop ID` leaves the queue. `--force` is required while an agent is holding the item, and it stops a Keel-spawned process group. It does not signal an external claim.
 
 `keel release ID` drops a claim you no longer want. A plan or revise worktree is removed. An implement worktree stays, so the next implement run reuses it.
+
+## Where the commits land
+
+One card has one feature branch: the `--branch` passed to `keel add`. Every job on that card lands there. Another card lands on its own feature branch, unless you filed it onto this same branch.
+
+Each implementing job has its own local branch, `keel/<item>/<job>`, in its own worktree. Your checkout does not move. A container is a label and has no branch.
+
+When every leaf is accepted, Keel merges those job branches, in order, into the one feature branch, then deletes the job branches. The board state `merged` means that finished. `main` on this machine and `main` on GitHub are unchanged.
+
+The daemon then pushes that feature branch and opens one pull request into `main`. Cards that share a feature branch share that one request. The link is on the board card, next to plan, and on the item card. `main` and `master` are not pushed. Keel does not merge the pull request. You do that on GitHub.
 
 ## What the states mean
 
@@ -156,7 +168,7 @@ Item states, in the order the board shows them:
 | `implementing` | Wait for the leaves to be accepted |
 | `awaiting_merge` | Wait. The daemon merges when the checkout is clean and on the branch |
 | `merge_conflict` | Wait for the resolution review, or fix the integrate worktree yourself |
-| `merged` | Done |
+| `merged` | The job branches are on the feature branch. The pull request into `main` is still open until you merge it |
 | `dropped` | Left the queue |
 
 A job moves `queued` → `implementing` → `ready_for_review` → `in_review` → `feedback_pending`. From `feedback_pending`, accept finishes it and reject returns it to `queued`.

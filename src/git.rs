@@ -1022,6 +1022,258 @@ fn noise_line(line: &str) -> Option<(String, bool)> {
     Some((path.to_string(), untracked))
 }
 
+/// `true` when `origin/<branch>` is missing or is not this commit.
+/// A missing remote-tracking ref asks the remote once. The same commit is
+/// remembered locally so the next pass does not call the network.
+pub(crate) fn branch_needs_push(repo: &Path, branch: &str) -> Result<bool> {
+    check_rev(branch)?;
+    let local = rev_parse(repo, branch)?;
+    if let Ok(remote) = rev_parse(repo, &format!("origin/{branch}")) {
+        return Ok(remote != local);
+    }
+    match remote_tip(repo, branch)? {
+        Some(remote) if remote == local => {
+            remember_remote(repo, branch, &remote)?;
+            Ok(false)
+        }
+        Some(_) | None => Ok(true),
+    }
+}
+
+fn remote_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
+    check_rev(branch)?;
+    let text = git_text(repo, &["ls-remote", "--heads", "origin", branch])?;
+    let want = format!("refs/heads/{branch}");
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        if parts.next() == Some(want.as_str()) && is_sha(sha) {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn is_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn remember_remote(repo: &Path, branch: &str, sha: &str) -> Result<()> {
+    check_rev(branch)?;
+    if !is_sha(sha) {
+        return Err(Error::Invalid("remote tip is not a sha".into()));
+    }
+    git_ok(
+        repo,
+        &["update-ref", &format!("refs/remotes/origin/{branch}"), sha],
+    )?;
+    Ok(())
+}
+
+/// Push `branch` to `origin` when it is ahead, then open or reuse a pull
+/// request into `main`. `main` and `master` are refused. Nothing is merged.
+pub(crate) fn publish_feature_pr(
+    repo: &Path,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<String> {
+    if base_branch(branch) {
+        return Err(Error::Invalid(format!("{branch} is the pull request base")));
+    }
+    if branch_needs_push(repo, branch)? {
+        push_branch(repo, branch)?;
+    }
+    ensure_pr(repo, Path::new("gh"), branch, title, body)
+}
+
+fn push_branch(repo: &Path, branch: &str) -> Result<()> {
+    check_rev(branch)?;
+    // Fetch first so an existing remote branch is an update. Two creates at
+    // once are what GitHub rejects with "reference already exists".
+    let spec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let _ = git_ok(repo, &["fetch", "--no-tags", "origin", &spec]);
+    git_ok(repo, &["push", "--no-follow-tags", "-u", "origin", branch])?;
+    Ok(())
+}
+
+pub(crate) fn base_branch(branch: &str) -> bool {
+    branch == "main" || branch == "master"
+}
+
+fn ensure_pr(repo: &Path, gh: &Path, branch: &str, title: &str, body: &str) -> Result<String> {
+    check_rev(branch)?;
+    if let Some(url) = listed_open_pr(repo, gh, branch)? {
+        return Ok(url);
+    }
+    let args = pr_args(
+        repo,
+        &[
+            "pr", "create", "--base", "main", "--head", branch, "--title", title, "--body", body,
+        ],
+    )?;
+    match gh_text(repo, gh, &args) {
+        Ok(created) => accept_pr_url(created.trim()),
+        Err(err) if pr_already_open(&err) => listed_open_pr(repo, gh, branch)?.ok_or(err),
+        Err(err) => Err(err),
+    }
+}
+
+fn listed_open_pr(repo: &Path, gh: &Path, branch: &str) -> Result<Option<String>> {
+    let args = pr_args(
+        repo,
+        &[
+            "pr",
+            "list",
+            "--base",
+            "main",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "url,headRefName,isCrossRepository",
+        ],
+    )?;
+    let listed = gh_text(repo, gh, &args)?;
+    let value: serde_json::Value = serde_json::from_str(&listed)
+        .map_err(|err| Error::Invalid(format!("gh pr list is not JSON: {err}")))?;
+    let Some(url) = own_pr_url(&value, branch) else {
+        return Ok(None);
+    };
+    Ok(Some(accept_pr_url(url)?))
+}
+
+/// `gh pr list --head` matches the branch name only, including a fork. Keep a
+/// pull request that is on this repo.
+fn own_pr_url<'a>(value: &'a serde_json::Value, branch: &str) -> Option<&'a str> {
+    for row in value.as_array()? {
+        if row
+            .get("isCrossRepository")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            continue;
+        }
+        if let Some(name) = row.get("headRefName").and_then(serde_json::Value::as_str) {
+            if name != branch {
+                continue;
+            }
+        }
+        if let Some(url) = row.get("url").and_then(serde_json::Value::as_str) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn pr_args(repo: &Path, tail: &[&str]) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    if let Some(slug) = origin_slug(repo)? {
+        args.push("--repo".into());
+        args.push(slug);
+    }
+    args.extend(tail.iter().copied().map(str::to_string));
+    Ok(args)
+}
+
+fn origin_slug(repo: &Path) -> Result<Option<String>> {
+    match git_text(repo, &["remote", "get-url", "origin"]) {
+        Ok(url) => Ok(github_slug(url.trim())),
+        Err(_) => Ok(None),
+    }
+}
+
+fn github_slug(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let rest = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next()?;
+    let name = parts.next()?;
+    if parts.next().is_some() || !github_name(owner) || !github_name(name) {
+        return None;
+    }
+    Some(format!("{owner}/{name}"))
+}
+
+fn github_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn pr_already_open(err: &Error) -> bool {
+    err.to_string().contains("already exists")
+}
+
+fn accept_pr_url(url: &str) -> Result<String> {
+    if crate::state::https_url(url) {
+        Ok(url.to_string())
+    } else {
+        Err(Error::Invalid("pull request url is not https".into()))
+    }
+}
+
+fn gh_text(repo: &Path, gh: &Path, args: &[String]) -> Result<String> {
+    let mut cmd = Command::new(gh);
+    cmd.args(args).current_dir(repo);
+    // A parent GH_REPO or GIT_DIR would open the pull request somewhere other
+    // than the origin that was just pushed. A pager would hold the sweep.
+    cmd.env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PAGER", "cat")
+        .env("PAGER", "cat")
+        .env_remove("GH_REPO")
+        .env_remove("GH_FORCE_TTY");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = cmd
+        .output()
+        .map_err(|err| Error::Invalid(format!("gh {}: {err}", gh_label(args))))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Invalid(format!(
+            "gh {}: {}",
+            gh_label(args),
+            err.trim()
+        )));
+    }
+    String::from_utf8(output.stdout).map_err(|_| Error::Invalid("gh output is not utf-8".into()))
+}
+
+/// `pr list` or `pr create`, not the title and body. Those blow the failure note.
+fn gh_label(args: &[String]) -> String {
+    let mut parts = args.iter().map(String::as_str);
+    if parts.next() == Some("--repo") {
+        let _ = parts.next();
+    }
+    match (parts.next(), parts.next()) {
+        (Some(command), Some(sub)) => format!("{command} {sub}"),
+        (Some(command), None) => command.to_string(),
+        _ => "gh".into(),
+    }
+}
+
 fn merge_head(repo: &Path) -> Result<bool> {
     let path = git_text(repo, &["rev-parse", "--git-path", "MERGE_HEAD"])?;
     let path = path.trim();
@@ -1200,6 +1452,226 @@ mod land_tests {
         };
         assert_eq!(err, "base_sha is not an ancestor of primary HEAD");
         assert_ne!(base, side);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod pr_tests {
+    use super::{
+        base_branch, branch_needs_push, ensure_pr, git_ok, init_repo, publish_feature_pr,
+        push_branch, rev_parse,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn scratch() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keel-pr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+
+    #[test]
+    fn a_feature_branch_is_pushed_and_main_is_not() {
+        let dir = scratch();
+        let bare = dir.join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_ok(&bare, &["init", "--bare", "-b", "main"]).unwrap();
+        let repo = dir.join("repo");
+        init_repo(&repo);
+        git_ok(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        git(&repo, &["checkout", "-b", "feat/one"]);
+        std::fs::write(repo.join("one.txt"), b"one\n").unwrap();
+        git(&repo, &["add", "one.txt"]);
+        git(&repo, &["commit", "-m", "one"]);
+        let feat = rev_parse(&repo, "HEAD").unwrap();
+        assert!(branch_needs_push(&repo, "feat/one").unwrap());
+        push_branch(&repo, "feat/one").unwrap();
+        assert!(!branch_needs_push(&repo, "feat/one").unwrap());
+        assert_eq!(rev_parse(&repo, "origin/feat/one").unwrap(), feat);
+        let err = publish_feature_pr(&repo, "main", "nope", "nope").unwrap_err();
+        assert!(err.to_string().contains("pull request base"), "{err}");
+        assert!(base_branch("main"));
+        let remote = Command::new("git")
+            .args(["branch", "--list", "main"])
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        let names = String::from_utf8(remote.stdout).unwrap();
+        assert!(!names.contains("main"), "{names}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_pull_request_is_reused() {
+        let dir = scratch();
+        let repo = dir.join("repo");
+        init_repo(&repo);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log = dir.join("gh.log");
+        let script = bin.join("gh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$KEEL_GH_LOG\"\n\
+             case \"$1 $2\" in\n\
+             'pr list') printf '%s\\n' '[{\"url\":\"https://github.com/example/repo/pull/4\"}]' ;;\n\
+             'pr create') exit 3 ;;\n\
+             *) exit 2 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms.clone()).unwrap();
+        std::env::set_var("KEEL_GH_LOG", &log);
+        let url = ensure_pr(&repo, &script, "feat/one", "Title", "Body").unwrap();
+        assert_eq!(url, "https://github.com/example/repo/pull/4");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            text.contains("pr list --base main --head feat/one"),
+            "{text}"
+        );
+        assert!(!text.contains("pr create"));
+        let created = dir.join("create.log");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$KEEL_GH_LOG\"\n\
+             case \"$1 $2\" in\n\
+             'pr list') printf '%s\\n' '[]' ;;\n\
+             'pr create') printf '%s\\n' 'https://github.com/example/repo/pull/9' ;;\n\
+             *) exit 2 ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, perms).unwrap();
+        std::env::set_var("KEEL_GH_LOG", &created);
+        let url = ensure_pr(&repo, &script, "feat/two", "Title <x>", "Body").unwrap();
+        assert_eq!(url, "https://github.com/example/repo/pull/9");
+        let text = std::fs::read_to_string(&created).unwrap();
+        assert!(text.contains("--base main --head feat/two"), "{text}");
+        assert!(text.contains("Title <x>"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_matching_remote_tip_is_remembered_without_another_push() {
+        let dir = scratch();
+        let bare = dir.join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_ok(&bare, &["init", "--bare", "-b", "main"]).unwrap();
+        let repo = dir.join("repo");
+        init_repo(&repo);
+        git_ok(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        git(&repo, &["checkout", "-b", "feat/one"]);
+        std::fs::write(repo.join("one.txt"), b"one\n").unwrap();
+        git(&repo, &["add", "one.txt"]);
+        git(&repo, &["commit", "-m", "one"]);
+        let feat = rev_parse(&repo, "HEAD").unwrap();
+        push_branch(&repo, "feat/one").unwrap();
+        git_ok(&repo, &["update-ref", "-d", "refs/remotes/origin/feat/one"]).unwrap();
+        assert!(!branch_needs_push(&repo, "feat/one").unwrap());
+        assert_eq!(rev_parse(&repo, "origin/feat/one").unwrap(), feat);
+        std::fs::write(repo.join("two.txt"), b"two\n").unwrap();
+        git(&repo, &["add", "two.txt"]);
+        git(&repo, &["commit", "-m", "two"]);
+        let next = rev_parse(&repo, "HEAD").unwrap();
+        assert!(branch_needs_push(&repo, "feat/one").unwrap());
+        push_branch(&repo, "feat/one").unwrap();
+        assert_eq!(rev_parse(&repo, "origin/feat/one").unwrap(), next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_that_loses_the_race_reads_the_open_request() {
+        let dir = scratch();
+        let repo = dir.join("repo");
+        init_repo(&repo);
+        let script = dir.join("gh");
+        let count = dir.join("n");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n\
+                 'pr list')\n\
+                   if [ -f {count} ]; then\n\
+                     printf '%s\\n' '[{{\"url\":\"https://github.com/example/repo/pull/7\"}}]'\n\
+                   else\n\
+                     printf '%s\\n' '[]'\n\
+                   fi\n\
+                   ;;\n\
+                 'pr create')\n\
+                   touch {count}\n\
+                   echo 'pull request create failed: already exists' >&2\n\
+                   exit 1\n\
+                   ;;\n\
+                 *) exit 2 ;;\n\
+                 esac\n",
+                count = count.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let url = ensure_pr(&repo, &script, "feat/one", "Title", "Body").unwrap();
+        assert_eq!(url, "https://github.com/example/repo/pull/7");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fork_pull_request_is_not_this_branch() {
+        let dir = scratch();
+        let repo = dir.join("repo");
+        init_repo(&repo);
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:example/repo.git"],
+        )
+        .unwrap();
+        let script = dir.join("gh");
+        let log = dir.join("gh.log");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n\
+                 case \"$1 $2\" in\n\
+                 '--repo example/repo')\n\
+                   case \"$3 $4\" in\n\
+                   'pr list') printf '%s\\n' '[{{\"url\":\"https://github.com/other/repo/pull/1\",\"headRefName\":\"feat/one\",\"isCrossRepository\":true}},{{\"url\":\"https://github.com/example/repo/pull/8\",\"headRefName\":\"feat/one\",\"isCrossRepository\":false}}]' ;;\n\
+                   *) exit 2 ;;\n\
+                   esac\n\
+                   ;;\n\
+                 *) exit 2 ;;\n\
+                 esac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        let url = ensure_pr(&repo, &script, "feat/one", "Title", "Body").unwrap();
+        assert_eq!(url, "https://github.com/example/repo/pull/8");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("--repo example/repo pr list"), "{text}");
+        assert!(!text.contains("pr create"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
