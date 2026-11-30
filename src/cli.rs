@@ -107,6 +107,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("drop") => drop_cmd(config, &args[1..]),
         Some("accept") => accept_cmd(config, &args[1..]),
         Some("reject") => reject_cmd(config, &args[1..]),
+        Some("retry") => retry_cmd(config, &args[1..]),
         Some("merge") => merge_cmd(config, &args[1..]),
         Some("mcp") => {
             if args.len() != 1 {
@@ -148,6 +149,7 @@ usage:
   keel drop ID [--force]
   keel accept ID
   keel reject ID TEXT
+  keel retry ID
   keel merge ID [--continue|--abort]
   keel mcp"
 }
@@ -665,7 +667,10 @@ fn claim_path(role: crate::state::Role, kind: &str, full_id: &str) -> Result<Str
     let matches_kind = matches!(
         (role, kind),
         (
-            crate::state::Role::Plan | crate::state::Role::Revise,
+            crate::state::Role::Plan
+                | crate::state::Role::Revise
+                | crate::state::Role::Resolve
+                | crate::state::Role::ResolveReview,
             "item"
         ) | (
             crate::state::Role::Implement | crate::state::Role::Review,
@@ -938,6 +943,21 @@ fn reject_cmd(config: &Config, args: &[String]) -> Result<()> {
         rejected["id"].as_str().unwrap_or(""),
         rejected["state"].as_str().unwrap_or(""),
         rejected["item_state"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+fn retry_cmd(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel retry ID".into()));
+    }
+    let path = job_action_path(config, &args[0], "retry")?;
+    let retried = daemon_json(config, "POST", &path, Some(b"{}".to_vec()))?;
+    println!(
+        "{} {} {}",
+        retried["id"].as_str().unwrap_or(""),
+        retried["state"].as_str().unwrap_or(""),
+        retried["item_state"].as_str().unwrap_or("")
     );
     Ok(())
 }

@@ -8,9 +8,11 @@ use rusqlite::{Connection, TransactionBehavior};
 const MIGRATIONS: &[(i32, &str)] = &[
     (1, include_str!("../migrations/001_init.sql")),
     (2, include_str!("../migrations/002_claim_snapshot.sql")),
+    (3, include_str!("../migrations/003_grok_session.sql")),
+    (4, include_str!("../migrations/004_merge_resolve.sql")),
 ];
 
-pub(crate) const USER_VERSION: i32 = 2;
+pub(crate) const USER_VERSION: i32 = 4;
 
 const LATEST: i32 = USER_VERSION;
 
@@ -171,15 +173,16 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 4);
         let column: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'claim_snapshot'",
+                "SELECT COUNT(*) FROM pragma_table_info('items')
+                 WHERE name IN ('grok_session_id', 'merge_worker', 'merge_review_json')",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(column, 1);
+        assert_eq!(column, 3);
         let index: String = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_state'",
@@ -194,7 +197,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 4);
         drop(conn);
 
         let conn = Connection::open(&path).unwrap();

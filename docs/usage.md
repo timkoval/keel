@@ -18,7 +18,7 @@ keel url --board
 keel open --board
 ```
 
-`keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port, and it must stay GET-only.
+`keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port. Serve forwards the whole port, so the only writes on it are the board's comment and approve forms.
 
 `keel tui` is the action list over the socket. It is not a second queue.
 
@@ -86,25 +86,29 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
    keel approve ID --base $(git -C ~/git-local/some-repo rev-parse HEAD)
    ```
 
-   A note is an open point. The item goes to `revision_requested`. `keel run ID --role revise --adapter grok` addresses the open points. Waiving the last open point returns the item to plan review without another revise.
+   A note is an open point. On the card it stays in the thread, and a plan revision's summary is the reply under it. During plan review the item goes to `revision_requested`, and the daemon starts `revise` with the Grok adapter, in `auto` permission mode. One revise runs at a time. The card keeps one Grok session. The next revise, implement, or review loads that session, and each job is a subagent in it. A second Grok process is not started for the card while one claim is already held. A comment left while that revise is running waits, and the next comment after it finishes starts another. A revise that gets as far as a later claim and then exits is not started again until then. A claim recorded in the same second as the remark is started again. A claim released in that same second never started, so it does not block the next revise. If a tool still asks, there is no terminal: run `keel permit ID`. Waiving the last open point returns the item to plan review without another revise. `keel run ID --role revise --adapter grok` is the same revise, started by hand.
 
-   Approve needs the base SHA, the commit the jobs must start from. It is refused while any point is still open. Approve prints one job id per leaf. Jobs are only two levels deep: a container is a label, and the leaves are the claimable jobs.
+   Approve needs the base SHA, the commit the jobs must start from. It is refused while any point is still open. Approve prints one job id per leaf and starts each leaf. Jobs are only two levels deep: a container is a label, and the leaves are the claimable jobs.
 
-4. Implement each leaf. This takes a job id, not the item id.
+4. Implement each leaf. Approve starts them. The same run by hand takes a job id, not the item id.
 
    ```
    keel run JOB --role implement --adapter grok
    ```
 
-   The branch is `keel/<item>/<job>`. The same checkout is reused if you release and run it again.
+   The branch is `keel/<item>/<job>`. Several leaves start together, each in its own worktree, so the checkout you are in does not move. An implement run starts in Grok's `auto` permission mode. A call that mode will not allow still waits, and there is no terminal: `keel permit JOB`. A leaf that dies, exits without a commit, or is reaped stays `queued` and is not started again. `keel reject JOB TEXT` starts that leaf again. A dirty tree stays blocked until `keel retry JOB`, which also starts it. The exception is `android/local.properties`: when that file is the only uncommitted change, the daemon restores it. If the branch already has the commit, the run is submitted, or retried when the worker has already exited. If restoring it leaves no commit, the job is queued and not started again. Any other dirty path still waits. The same checkout is reused if you release and run it again.
 
-5. Review with a different run. The implementer cannot review its own job.
+5. Review each leaf. A submitted implement starts the review. The same run by hand takes the job id:
 
    ```
    keel run JOB --role review --adapter grok
    ```
 
+   The reviewer is a new worker, so it is not the implementer. It does not edit. A review starts in Grok's `auto` permission mode. A review that dies or is reaped stays `ready_for_review` and is not started again. `keel reject` starts the implementer again, and that next submit starts another review.
+
 6. Accept or send the job back.
+
+   A review whose verdict is `comments`, or whose residual risk or findings still name a change, is sent back on its own. The implementer starts again with that review as its note. A review whose verdict is `approve` and whose residual risk is none stays on the board: the job has a review link, a fix button, and an approve button. Fix sends the leaf back. The implementer reads that review and fixes the points it still leaves open, and the next submit is reviewed again. Approve accepts the leaf. It does not merge.
 
    ```
    keel accept JOB
@@ -115,7 +119,9 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 7. Merge when every job is accepted and the item is `awaiting_merge`.
 
-   The job branches from step 4 stay in their own worktrees, so that work does not move the primary checkout. `keel merge` combines the accepted leaves onto `keel/<item>/integrate`, then merges that branch into the primary checkout. The checkout must already be clean and on the `--branch` from `keel add`, and the approved base must still be an ancestor of that `HEAD`. If one of these checks fails, the command stops and the checkout is not moved.
+   The daemon merges that item. It does one item at a time in each repo, and a different repo is not held up. Accepted leaves land in order on `keel/<item>/integrate`, then that branch merges into the `--branch` from `keel add`. If your checkout is already clean and on that branch, the merge lands there. Untracked files do not block it, and `android/local.properties` is restored when it is the only tracked change. If your checkout is on another branch, or has other edits, the daemon leaves it alone and merges in its own worktree of the target branch. It does not switch your branch, does not delete your untracked files, and does not push. A tracked edit on the target branch itself still waits. `keel merge` by hand still requires that checkout to be clean and on the branch.
+
+   The job branches from step 4 stay in their own worktrees until that merge deletes the ones it landed. `keel merge` is the same merge, run by hand.
 
    ```
    git checkout feat/short-name
@@ -125,9 +131,11 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
    Nothing is pushed. After a clean merge, Keel deletes the merged job branches. Push the target branch yourself if it should leave this machine. In the TUI the same action is `m`, then `M`.
 
-   Pass a feature branch at `keel add` when the checkout's usual branch, such as `main`, must stay where it is. Create that feature branch at the approved base and check it out only for the merge. An item added with `--branch main` can be merged only while the checkout is on `main`, which moves local `main`.
+   Pass a feature branch at `keel add` when the `main` ref must stay where it is. The daemon moves the target branch even when your checkout is on another branch. `keel merge` by hand still has to be run from that branch.
 
-   If git stops, the item is `merge_conflict` and the command prints the integrate worktree. Fix that worktree, then `keel merge ID --continue`. `keel merge ID --abort` returns the item to `awaiting_merge` and drops the integrate worktree. It does not change the target branch or the job branches.
+   If git stops, the item is `merge_conflict` and the primary checkout is left as it was. Only then does the daemon send the card's Grok session into the integrate worktree. That fixer reads both sides, keeps both behaviors, and commits the merge itself. The daemon does not retry a merge that still has unmerged paths. A different worker then reviews that commit. A clean review of a clean tree continues with the next leaf, and then into the target branch. A finding, a residual risk, or a tree that is still conflicted sends the merge back to the fixer. The daemon starts that fixer at most three times for one conflict. The third commit can still be reviewed. After that it stops, so the loop cannot keep spending a session. `keel merge ID --abort` starts the count over. A fixer or a reviewer that dies is not started again, and that conflict holds other merges of the same repo until you `keel merge ID --continue` or `keel merge ID --abort`. Another repo keeps merging.
+
+   You can still fix the integrate worktree yourself and run `keel merge ID --continue`. `keel merge ID --abort` returns the item to `awaiting_merge` and drops the integrate worktree. The daemon then tries the merge again. Abort does not change the target branch or the job branches.
 
 `keel drop ID` leaves the queue. `--force` is required while an agent is holding the item, and it stops a Keel-spawned process group. It does not signal an external claim.
 
@@ -144,10 +152,10 @@ Item states, in the order the board shows them:
 | `awaiting_plan_review` | Note, waive, or approve |
 | `revision_requested` | Run `revise`, or waive the last point |
 | `revising` | Wait, or answer `keel permit` |
-| `awaiting_implementation` | Run `implement` on each queued leaf |
+| `awaiting_implementation` | The daemon starts each queued leaf |
 | `implementing` | Wait for the leaves to be accepted |
-| `awaiting_merge` | `keel merge` |
-| `merge_conflict` | Fix the printed worktree, then `--continue` or `--abort` |
+| `awaiting_merge` | Wait. The daemon merges when the checkout is clean and on the branch |
+| `merge_conflict` | Wait for the resolution review, or fix the integrate worktree yourself |
 | `merged` | Done |
 | `dropped` | Left the queue |
 
@@ -167,7 +175,7 @@ On the host:
 | Card | printed by `keel add` and `keel url ID` |
 | Health | `http://127.0.0.1:7431/health` |
 
-The board refreshes every 30 seconds. It has no forms. `POST` to that port is rejected. Counts, notes, approval, and merge stay on the Unix socket, which is what the CLI and the TUI use.
+While an item is `merge_conflict`, the card, the board, and any job review page show how many fixer passes this conflict has used (`fixer 2 of 3`, or `fixer stopped, 3 of 3` once the cap is reached). The board and the card each reload every 30 seconds and keep the scroll position. A comment that is focused or already typed waits. The comment box is on the card, not the board. That comment is an open point, the same as `keel note`. The card lists every remark and, under the ones a revision answered, that revision's summary. The board shows only the latest remark, linking to the card. A plan in review has an approve button on the board. Approve pins the current tip of the item's target branch and does not merge. A clean approved review has a review link, a fix button, and an approve button on that job. A residual risk is sent back without the approve button. Fix sends the leaf back to the implementer. Approve accepts the leaf and does not merge. A browser will only submit those forms from the page itself. `POST /board` and every other document path are still rejected. The daemon merges an accepted item when the checkout is ready. The merge command stays on the CLI as well.
 
 ## Check the daemon
 

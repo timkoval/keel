@@ -46,12 +46,10 @@ impl Response {
     }
 
     pub fn html(body: String) -> Self {
+        // The header is what the browser enforces. Compute it before `body` moves.
+        let policy = crate::render::csp_header(&body);
         let mut resp = Self::text(200, "text/html; charset=utf-8", body);
-        resp.extra.push((
-            "Content-Security-Policy".into(),
-            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none'"
-                .into(),
-        ));
+        resp.extra.push(("Content-Security-Policy".into(), policy));
         resp
     }
 }
@@ -419,5 +417,23 @@ mod tests {
         let got = read_response(&mut cur).unwrap();
         assert_eq!(got.status, 200);
         assert_eq!(got.body, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn html_sends_the_same_policy_the_document_declares() {
+        let page = crate::render::board_page(&crate::render::BoardView {
+            columns: vec![],
+            items: vec![],
+        });
+        let resp = Response::html(page.clone());
+        let mut buf = Vec::new();
+        write_response(&mut buf, &resp).unwrap();
+        let raw = String::from_utf8(buf).unwrap();
+        let policy = crate::render::csp_header(&page);
+        assert!(policy.contains("script-src 'sha256-"));
+        assert!(page.contains(&policy));
+        assert!(raw.contains(&format!("Content-Security-Policy: {policy}\r\n")));
+        let closed = Response::html("<html>plan</html>".into());
+        assert!(closed.extra[0].1.contains("script-src 'none'"));
     }
 }

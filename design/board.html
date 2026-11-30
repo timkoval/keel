@@ -3,8 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none'">
-<meta http-equiv="refresh" content="30">
+{{policy}}
 <title>board</title>
 <style>
 {{tokens}}
@@ -89,11 +88,43 @@ main { max-width: none; padding: 0.75rem; }
   font-family: var(--font-mono);
   font-size: 0.75rem;
 }
+.board .jobs a.review {
+  margin-left: 0.4rem;
+  color: var(--green);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+.board .jobs .acts {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 0.4rem;
+  margin: 0.25rem 0 0.1rem;
+}
+.board .jobs .acts form.act { margin: 0; }
 .worktree {
   margin: 0.35rem 0 0;
   font-size: 0.75rem;
   overflow-wrap: anywhere;
 }
+.latest {
+  display: block;
+  margin: 0.35rem 0 0.15rem;
+  color: var(--text-dim);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+.act { margin: 0.45rem 0 0.1rem; }
+.act button {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.act button.approve { border-color: var(--green); color: var(--green); }
 .board .jobs li {
   display: grid;
   grid-template-columns: 7.6rem minmax(0, 1fr);
@@ -130,13 +161,14 @@ main { max-width: none; padding: 0.75rem; }
 <header class="top">
   <span class="brand">keel</span>
   <span class="chip">board</span>
-  <span class="dim mono hint">read only</span>
+  <span class="dim mono hint">approve</span>
 </header>
 <main>
   <div class="board">
 {{columns}}
   </div>
 </main>
+{{keep}}
 <script type="application/json" id="keel-doc">{{doc}}</script>
 </body>
 </html>
