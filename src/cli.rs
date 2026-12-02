@@ -129,7 +129,7 @@ usage:
   keel status
   keel doctor
   keel tui
-  keel add [--repo PATH] [--branch NAME] [--body TEXT] TITLE
+  keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] TITLE
   keel inbox
   keel list [--state STATE]
   keel show ID
@@ -207,12 +207,13 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
     let mut repo = None;
     let mut branch = None;
     let mut body = None;
+    let mut adapter = None;
     let mut title = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
-            "--repo" | "--branch" | "--body" => {
+            "--repo" | "--branch" | "--body" | "--adapter" => {
                 let flag = arg.as_str();
                 i += 1;
                 let value = args
@@ -221,12 +222,14 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
                 match flag {
                     "--repo" => repo = Some(value.clone()),
                     "--branch" => branch = Some(value.clone()),
+                    "--adapter" => adapter = Some(value.clone()),
                     _ => body = Some(value.clone()),
                 }
             }
             s if s.starts_with("--repo=") => repo = Some(s["--repo=".len()..].to_string()),
             s if s.starts_with("--branch=") => branch = Some(s["--branch=".len()..].to_string()),
             s if s.starts_with("--body=") => body = Some(s["--body=".len()..].to_string()),
+            s if s.starts_with("--adapter=") => adapter = Some(s["--adapter=".len()..].to_string()),
             s if s.starts_with('-') => {
                 return Err(Error::Invalid(format!("unknown flag {s}")));
             }
@@ -251,6 +254,7 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
         "body": body,
         "repo": repo,
         "target_branch": branch,
+        "adapter": adapter,
     });
     let created = daemon_json(
         config,

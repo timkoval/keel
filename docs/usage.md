@@ -60,7 +60,7 @@ keel submit ID --token TOKEN --file plan.json
 
 `keel claim` stores no pid. `keel heartbeat ID --token TOKEN` only slides the lease timestamp. Keel does not expire this row, and it stays claimed until `keel release ID`.
 
-`keel run --adapter claude` is a different path, and it does not start a session. The adapter execs `claude --message`, which current Claude Code rejects, so the run exits before it plans. `-p` is not the stand-in: that is another process, and it exits. `keel run --adapter grok` still starts a Grok worker in this terminal.
+`keel add --adapter claude` makes that card's later plan, revise, implement, review, and conflict fixer start an interactive Claude session. The daemon calls `herdr`. It opens one workspace labeled `keel` without focusing it, so it stays out of the workspace you are typing in. A second card, or the same card in a different permission mode, gets another pane in that workspace. A free pane is reused only when it is already in that card's worktree. Plan, revise, and review use `--permission-mode plan`. Implement and resolve use `auto`. The same card and mode reuse that session. Claude does the work itself. `-p` and `--message` are not used. A card without `--adapter claude` stays on Grok.
 
 ## One item, end to end
 
@@ -74,7 +74,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
    `--adapter` is required for a real agent. The default is `fake`, which is a test child, not a model. `grok` keeps this terminal and asks here when it wants permission. If a tool asks and this terminal is not a tty, run `keel permit ID` in another terminal. `y` allows once, `n` denies, `A` allows the rest of this claim. `--once`, `--deny`, and `--always` are the same answers without a prompt.
 
-   `claude` is accepted as an adapter name. The launch passes `--message`, which current Claude Code rejects, so that run exits before it plans. A session that is already running uses claim and submit, above.
+   `claude` starts the interactive session in the Herdr workspace named `keel`. It does not focus that workspace. A session that is already running can still `keel claim` and `keel submit` itself.
 
 2. Read the plan. `keel open ID` opens the card. The plan link is on that page, and `keel url --board` opens the board.
 

@@ -1,0 +1,444 @@
+//! Herdr is the terminal for an interactive Claude session.
+//! The daemon talks to the Herdr server socket. It does not need to be inside
+//! a pane. The keel workspace is never focused.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+
+use crate::db::{Error, Result};
+
+const WORKSPACE: &str = "keel";
+
+pub(crate) fn ensure_herdr_on_path() -> Result<PathBuf> {
+    ensure_herdr(&std::env::var("PATH").unwrap_or_default())
+}
+
+pub(crate) fn ensure_herdr(path: &str) -> Result<PathBuf> {
+    for dir in path.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(dir).join("herdr");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Invalid("herdr is not on PATH".into()))
+}
+
+/// One Herdr agent per card and permission mode. A plan session is not an
+/// implement session: prompting cannot change the mode it was started with.
+pub(crate) fn agent_name(item_id: &str, mode: &str) -> String {
+    let mut name = String::new();
+    for ch in item_id.chars().filter(|ch| ch.is_ascii_alphanumeric()) {
+        if name.len() == 24 {
+            break;
+        }
+        name.push(ch.to_ascii_lowercase());
+    }
+    if !name.starts_with(|ch: char| ch.is_ascii_lowercase()) {
+        name.insert(0, 'k');
+    }
+    if name.is_empty() {
+        name.push_str("kcard");
+    }
+    name.push('-');
+    for ch in mode.chars().filter(|ch| ch.is_ascii_alphanumeric()) {
+        if name.len() == 32 {
+            break;
+        }
+        name.push(ch.to_ascii_lowercase());
+    }
+    name
+}
+
+/// Start Claude in the keel workspace, or prompt the card's existing session.
+/// `cwd` is the worktree. The user's current workspace is not focused.
+pub(crate) fn prompt_claude(
+    bin: &Path,
+    agent: &str,
+    cwd: &Path,
+    mode: &str,
+    prompt: &str,
+) -> Result<()> {
+    check_name(agent)?;
+    if mode.is_empty() || mode.chars().any(|ch| !(ch.is_ascii_alphanumeric())) {
+        return Err(Error::Invalid("permission mode is not a word".into()));
+    }
+    let cwd_text = cwd
+        .to_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| Error::Invalid("worktree path is not utf-8".into()))?;
+    if agent_listed(bin, agent)? {
+        prompt_agent(bin, cwd, agent, prompt)?;
+        return Ok(());
+    }
+    let workspace = ensure_workspace(bin, cwd_text)?;
+    let pane = free_pane(bin, &workspace, cwd)?;
+    let mut args = vec![
+        "agent".into(),
+        "start".into(),
+        agent.into(),
+        "--kind".into(),
+        "claude".into(),
+        "--pane".into(),
+        pane,
+        "--".into(),
+        "--permission-mode".into(),
+        mode.into(),
+    ];
+    herdr(bin, cwd, &args)?;
+    args.clear();
+    prompt_agent(bin, cwd, agent, prompt)?;
+    Ok(())
+}
+
+pub(crate) fn agent_alive(bin: &Path, agent: &str) -> Result<bool> {
+    check_name(agent)?;
+    let value = herdr_value(
+        bin,
+        Path::new("."),
+        &["agent".into(), "get".into(), agent.into()],
+    );
+    match value {
+        Ok(_) => Ok(true),
+        // The formatted error always contains the subcommand. Only a missing
+        // agent means the session is gone. A dead server is a real failure.
+        Err(err) if err.to_string().contains("agent_not_found") => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn check_name(agent: &str) -> Result<()> {
+    let mut chars = agent.chars();
+    let Some(first) = chars.next() else {
+        return Err(Error::Invalid("agent name is empty".into()));
+    };
+    if !first.is_ascii_lowercase()
+        || agent.len() > 32
+        || chars
+            .any(|ch| !(ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-'))
+    {
+        return Err(Error::Invalid("agent name is not a herdr name".into()));
+    }
+    Ok(())
+}
+
+fn ensure_workspace(bin: &Path, cwd: &str) -> Result<String> {
+    let listed = herdr(bin, Path::new(cwd), &["workspace".into(), "list".into()])?;
+    if let Some(id) = workspace_id(&listed) {
+        return Ok(id);
+    }
+    let created = herdr(
+        bin,
+        Path::new(cwd),
+        &[
+            "workspace".into(),
+            "create".into(),
+            "--label".into(),
+            WORKSPACE.into(),
+            "--cwd".into(),
+            cwd.into(),
+            "--no-focus".into(),
+        ],
+    )?;
+    created
+        .get("result")
+        .and_then(|result| result.get("workspace"))
+        .and_then(|workspace| workspace.get("workspace_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| Error::Invalid("herdr workspace create returned no id".into()))
+}
+
+fn workspace_id(value: &Value) -> Option<String> {
+    value
+        .get("result")?
+        .get("workspaces")?
+        .as_array()?
+        .iter()
+        .find(|row| row.get("label").and_then(Value::as_str) == Some(WORKSPACE))
+        .and_then(|row| row.get("workspace_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn free_pane(bin: &Path, workspace: &str, cwd: &Path) -> Result<String> {
+    let cwd_text = cwd
+        .to_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| Error::Invalid("worktree path is not utf-8".into()))?;
+    let listed = herdr(
+        bin,
+        cwd,
+        &[
+            "pane".into(),
+            "list".into(),
+            "--workspace".into(),
+            workspace.into(),
+        ],
+    )?;
+    let panes = listed
+        .get("result")
+        .and_then(|result| result.get("panes"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let agents = herdr(bin, cwd, &["agent".into(), "list".into()])?;
+    let busy: Vec<String> = agents
+        .get("result")
+        .and_then(|result| result.get("agents"))
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    row.get("pane_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // A free shell is reused only when it is already in this worktree.
+    // Otherwise Claude would edit whatever directory that pane was left in.
+    if let Some(pane) = panes.iter().find(|row| {
+        let Some(id) = row.get("pane_id").and_then(Value::as_str) else {
+            return false;
+        };
+        if busy.iter().any(|held| held == id) {
+            return false;
+        }
+        pane_cwd_matches(row, cwd)
+    }) {
+        if let Some(id) = pane.get("pane_id").and_then(Value::as_str) {
+            return Ok(id.to_string());
+        }
+    }
+    let split_from = panes
+        .first()
+        .and_then(|row| row.get("pane_id"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::Invalid("keel workspace has no pane".into()))?;
+    let split = herdr(
+        bin,
+        cwd,
+        &[
+            "pane".into(),
+            "split".into(),
+            split_from.into(),
+            "--direction".into(),
+            "down".into(),
+            "--cwd".into(),
+            cwd_text.into(),
+            "--no-focus".into(),
+        ],
+    )?;
+    split
+        .get("result")
+        .and_then(|result| result.get("pane"))
+        .and_then(|pane| pane.get("pane_id"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| Error::Invalid("herdr pane split returned no id".into()))
+}
+
+fn pane_cwd_matches(row: &Value, cwd: &Path) -> bool {
+    let Some(reported) = row
+        .get("foreground_cwd")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("cwd").and_then(Value::as_str))
+    else {
+        return false;
+    };
+    same_path(Path::new(reported), cwd)
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn agent_listed(bin: &Path, agent: &str) -> Result<bool> {
+    let listed = herdr(bin, Path::new("."), &["agent".into(), "list".into()])?;
+    let found = listed
+        .get("result")
+        .and_then(|result| result.get("agents"))
+        .and_then(Value::as_array)
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                // `name` is the name passed to `agent start`. `agent` is the
+                // kind (`claude`), and matching that would treat every Claude
+                // pane as this card.
+                row.get("name").and_then(Value::as_str) == Some(agent)
+            })
+        });
+    Ok(found)
+}
+
+fn prompt_agent(bin: &Path, cwd: &Path, agent: &str, prompt: &str) -> Result<()> {
+    herdr(
+        bin,
+        cwd,
+        &["agent".into(), "prompt".into(), agent.into(), prompt.into()],
+    )?;
+    Ok(())
+}
+
+fn herdr(bin: &Path, cwd: &Path, args: &[String]) -> Result<Value> {
+    herdr_value(bin, cwd, args)
+}
+
+fn herdr_value(bin: &Path, cwd: &Path, args: &[String]) -> Result<Value> {
+    if args.iter().any(|arg| arg == "--focus") {
+        return Err(Error::Invalid("refusing to focus a herdr workspace".into()));
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "-p" || arg == "--message" || arg == "bypassPermissions")
+    {
+        return Err(Error::Invalid("refusing a headless claude flag".into()));
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = cmd
+        .output()
+        .map_err(|err| Error::Invalid(format!("herdr {}: {err}", args.join(" "))))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Invalid(format!(
+            "herdr {}: {}",
+            label(args),
+            err.trim()
+        )));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Invalid("herdr output is not utf-8".into()))?;
+    serde_json::from_str(&text)
+        .map_err(|err| Error::Invalid(format!("herdr {} is not JSON: {err}", label(args))))
+}
+
+fn label(args: &[String]) -> String {
+    match (args.first(), args.get(1)) {
+        (Some(group), Some(sub)) => format!("{group} {sub}"),
+        (Some(group), None) => group.clone(),
+        _ => "herdr".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{agent_name, prompt_claude};
+
+    fn scratch() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keel-herdr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_keel_workspace_is_created_unfocused_and_then_reused() {
+        let dir = scratch();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let bin = dir.join("herdr");
+        let state = dir.join("state");
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+set -eu
+state={state}
+mkdir -p "$state"
+printf '%s\n' "$*" >> "$state/log"
+case "$1 $2" in
+  'workspace list')
+    if [ -f "$state/id" ]; then
+      printf '%s\n' '{{"result":{{"workspaces":[{{"workspace_id":"wKeel","label":"keel"}}]}}}}'
+    else
+      printf '%s\n' '{{"result":{{"workspaces":[]}}}}'
+    fi
+    ;;
+  'workspace create')
+    case " $* " in
+      *' --no-focus '*) ;;
+      *) echo 'missing --no-focus' >&2; exit 2 ;;
+    esac
+    case " $* " in
+      *' --focus '*) echo 'focused' >&2; exit 2 ;;
+    esac
+    printf '%s\n' wKeel > "$state/id"
+    printf '%s\n' "$6" > "$state/cwd"
+    printf '%s\n' '{{"result":{{"workspace":{{"workspace_id":"wKeel"}},"root_pane":{{"pane_id":"wKeel:p1"}}}}}}'
+    ;;
+  'pane list')
+    cwd=$(cat "$state/cwd" 2>/dev/null || true)
+    printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"wKeel:p1","cwd":"'"$cwd"'"}}]}}}}'
+    ;;
+  'pane split')
+    case " $* " in
+      *' --no-focus '*) ;;
+      *) echo 'missing --no-focus' >&2; exit 2 ;;
+    esac
+    printf '%s\n' '{{"result":{{"pane":{{"pane_id":"wKeel:p2"}}}}}}'
+    ;;
+  'agent list')
+    if [ -f "$state/agent" ]; then
+      name=$(cat "$state/agent")
+      printf '%s\n' '{{"result":{{"agents":[{{"name":"'"$name"'","agent":"claude","pane_id":"wKeel:p1"}}]}}}}'
+    else
+      printf '%s\n' '{{"result":{{"agents":[]}}}}'
+    fi
+    ;;
+  'agent start')
+    printf '%s\n' "$3" > "$state/agent"
+    printf '%s\n' '{{"result":{{"type":"agent_started"}}}}'
+    ;;
+  'agent prompt')
+    printf '%s\n' '{{"result":{{"type":"agent_prompted"}}}}'
+    ;;
+  *)
+    echo "unexpected $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+                state = state.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "first").unwrap();
+        prompt_claude(&bin, "kabc", &work, "plan", "second").unwrap();
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        prompt_claude(&bin, "kdef", &other, "auto", "third").unwrap();
+        let log = std::fs::read_to_string(state.join("log")).unwrap();
+        assert!(log.contains("workspace create --label keel"), "{log}");
+        assert!(log.contains("--no-focus"), "{log}");
+        assert!(!log.contains(" --focus"), "{log}");
+        assert_eq!(log.matches("agent start").count(), 2, "{log}");
+        assert_eq!(log.matches("agent prompt").count(), 3, "{log}");
+        assert!(log.contains("pane split"), "{log}");
+        assert_eq!(agent_name("k_ABC", "plan"), "kabc-plan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

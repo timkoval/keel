@@ -347,6 +347,36 @@ struct Job {
     blocked_reason: Option<String>,
 }
 
+pub fn set_item_adapter(conn: &mut Connection, id: &str, adapter: &str) -> Result<()> {
+    if !matches!(adapter, "grok" | "claude") {
+        return Err(Error::Invalid("adapter must be grok or claude".into()));
+    }
+    let updated = conn.execute(
+        "UPDATE items SET adapter = ?1 WHERE id = ?2",
+        params![adapter, id],
+    )?;
+    if updated == 0 {
+        return Err(Error::NotFound(id.to_string()));
+    }
+    Ok(())
+}
+
+/// The card's worker. A job uses its item. Anything else stays on Grok.
+pub fn worker_adapter(conn: &Connection, job: bool, id: &str) -> Result<String> {
+    let sql = if job {
+        "SELECT i.adapter FROM items i JOIN jobs j ON j.item_id = i.id WHERE j.id = ?1"
+    } else {
+        "SELECT adapter FROM items WHERE id = ?1"
+    };
+    let adapter: Option<String> = conn
+        .query_row(sql, params![id], |row| row.get(0))
+        .optional()?;
+    match adapter.as_deref() {
+        Some("claude") => Ok("claude".into()),
+        Some(_) | None => Ok("grok".into()),
+    }
+}
+
 pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
     let title = normalize_title(&raw.title)?;
     if raw.body.len() > BODY_MAX {

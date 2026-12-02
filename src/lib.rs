@@ -10,6 +10,7 @@ pub(crate) mod daemon;
 pub mod db;
 pub(crate) mod doctor;
 pub(crate) mod git;
+pub(crate) mod herdr;
 pub(crate) mod http;
 pub(crate) mod mcp;
 pub(crate) mod proc;
