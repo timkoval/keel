@@ -1,8 +1,7 @@
-//! Direct `claude` in the worktree. No `herdr` binary and no `HERDR_ENV`.
-//! `--allowedTools` is Claude's own tool gate, not an OS sandbox.
+//! Interactive Claude in the unfocused Herdr workspace `keel`.
+//! The daemon calls `herdr`. It does not exec `claude -p` or `--message`.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,6 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::claim::{self, Target};
-use crate::daemon::read_proc_starttime;
 use crate::db::{Error, Result};
 use crate::proc;
 use crate::psinfo::read_pgrp;
@@ -40,6 +38,7 @@ const READ_ONLY_TOOLS: &[&str] = &["Read"];
 pub(crate) struct Launch {
     pub target: Target,
     pub id: String,
+    pub item_id: String,
     pub role: Role,
     pub token: String,
     pub worktree: Option<PathBuf>,
@@ -131,7 +130,7 @@ pub(crate) fn execute(
             "refusing to run claude without a worktree".into(),
         ));
     };
-    let bin = ensure_claude_on_path()?;
+    let _bin = ensure_claude_on_path()?;
     let scope = load_scope(db, launch)?;
     if let Some(repo) = scope.repo.as_deref() {
         if same_path(Path::new(repo), &cwd) {
@@ -149,76 +148,61 @@ pub(crate) fn execute(
     }
     let _ = fs::create_dir_all(data_dir.join("results"));
     let output_path = data_dir.join("results").join(format!("{}.json", launch.id));
-    let bundle_path = data_dir.join("bundles").join(format!("{}.md", launch.id));
     let prompt = fs::read_to_string(&launch.prompt_path).unwrap_or_default();
     let commands = validation_commands(scope.validation_json.as_deref())?;
-    let text = render_bundle(&BundleSpec {
-        task: &task_name(&scope.item_id, scope.job_id.as_deref(), launch.role),
-        description: &scope.title,
-        target_repo: cwd
-            .to_str()
-            .ok_or_else(|| Error::Invalid("worktree path is not utf-8".into()))?,
-        branch: &bundle_branch(&scope.item_id, scope.job_id.as_deref(), launch.role),
-        permission_mode: &mode,
-        allow_subagents: matches!(launch.role, Role::Implement | Role::Resolve),
-        allowed_tools: tools_for(launch.role),
-        owned_files: owned_for(launch.role),
-        prohibited_actions: actions_for(launch.role),
-        commands: &commands,
-        prompt: &prompt,
-    });
-    write_private(&bundle_path, text.as_bytes())?;
-    let args = claude_argv(
-        &mode,
-        tools_for(launch.role),
-        &exec_message(&bundle_path, &output_path),
+    let mut text = String::new();
+    text.push_str(
+        "You are Claude in the keel workspace. Do this work yourself in the working directory.\n",
     );
-    let log_path = data_dir.join("logs").join(format!("{}.log", launch.id));
-    let spawned = spawn_grouped(&bin, &args, &cwd, &log_path)?;
-    let mut held = ChildGuard {
-        child: Some(spawned.child),
-        pid: spawned.pid,
-        pgid: spawned.pgid,
-        settled: false,
-    };
-    let recorded = {
-        let mut conn = lock_db(db)?;
-        state::attach_process(
-            &mut conn,
-            &launch.id,
-            &launch.token,
-            spawned.pid,
-            spawned.pgid,
-            &spawned.starttime,
-        )
-    };
-    if let Err(err) = recorded {
-        return stop_held(&mut held, err);
+    text.push_str(&format!("Working directory: {}\n", cwd.display()));
+    text.push_str("Do not git checkout and do not git push.\n");
+    text.push_str(&format!(
+        "Write the result JSON to {}.\n",
+        output_path.display()
+    ));
+    if !commands.is_empty() {
+        text.push_str("Validation commands:\n");
+        for command in &commands {
+            text.push_str(&format!("- {command}\n"));
+        }
     }
-    let mut child = held
-        .child
-        .take()
-        .ok_or_else(|| Error::Invalid("claude child is missing".into()))?;
+    text.push('\n');
+    text.push_str(&prompt);
+    let herdr_bin = crate::herdr::ensure_herdr_on_path()?;
+    let agent = crate::herdr::agent_name(
+        if launch.item_id.is_empty() {
+            &launch.id
+        } else {
+            &launch.item_id
+        },
+        &mode,
+    );
+    crate::herdr::prompt_claude(&herdr_bin, &agent, &cwd, &mode, &text)?;
     let stop = Arc::new(AtomicBool::new(false));
-    let status = thread::scope(|scope| {
+    let output = thread::scope(|scope| {
         let flag = Arc::clone(&stop);
         let id = launch.id.clone();
         let token = launch.token.clone();
         scope.spawn(move || heartbeat_loop(db, launch.target, id, token, flag));
-        let status = child.wait();
+        let found = wait_for_result(&herdr_bin, &agent, &output_path);
         stop.store(true, Ordering::SeqCst);
-        status
+        found
     })?;
-    match held.reap() {
-        Err(live) => return Err(live),
-        Ok(()) => {}
+    Ok(RunDone { output })
+}
+
+fn wait_for_result(bin: &Path, agent: &str, output_path: &Path) -> Result<Option<String>> {
+    loop {
+        if let Some(text) = read_output(output_path)? {
+            return Ok(Some(text));
+        }
+        if !crate::herdr::agent_alive(bin, agent)? {
+            return Err(Error::Invalid(
+                "claude session ended before the result".into(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
     }
-    if !status.success() {
-        return Err(Error::Invalid(format!("claude exited ({status})")));
-    }
-    Ok(RunDone {
-        output: read_output(&output_path)?,
-    })
 }
 
 /// `plan` for plan, revise, and review. Implement is `auto` unless the item's
@@ -242,40 +226,12 @@ pub(crate) fn tools_for(role: Role) -> &'static [&'static str] {
     }
 }
 
-fn owned_for(role: Role) -> &'static [&'static str] {
-    match role {
-        Role::Implement | Role::Resolve => &["."],
-        Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => &[],
-    }
-}
-
 fn actions_for(role: Role) -> &'static [&'static str] {
     match role {
         Role::Implement | Role::Resolve => &["push", "deploy"],
         Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => {
             &["push", "deploy", "commit"]
         }
-    }
-}
-
-fn task_name(item_id: &str, job_id: Option<&str>, role: Role) -> String {
-    format!(
-        "keel-{}-{}-{}",
-        item_id,
-        job_id.unwrap_or("none"),
-        role.as_str()
-    )
-}
-
-fn bundle_branch(item_id: &str, job_id: Option<&str>, role: Role) -> String {
-    match role {
-        Role::Implement | Role::Review => {
-            format!("keel/{item_id}/{}", job_id.unwrap_or("none"))
-        }
-        Role::Resolve | Role::ResolveReview => format!("keel/{item_id}/integrate"),
-        // The template's default is `main`. Plan and revise are detached and
-        // must not be told to check that out.
-        Role::Plan | Role::Revise => "detached".into(),
     }
 }
 
@@ -427,9 +383,6 @@ pub(crate) fn validation_commands(text: Option<&str>) -> Result<Vec<String>> {
 }
 
 struct Scope {
-    item_id: String,
-    job_id: Option<String>,
-    title: String,
     validation_json: Option<String>,
     plan_json: Option<String>,
     repo: Option<String>,
@@ -439,32 +392,26 @@ fn load_scope(db: &Mutex<rusqlite::Connection>, launch: &Launch) -> Result<Scope
     let conn = lock_db(db)?;
     match launch.target {
         Target::Job => conn.query_row(
-            "SELECT i.id, i.title, i.validation_json, i.plan_json, i.repo
+            "SELECT i.validation_json, i.plan_json, i.repo
              FROM jobs j JOIN items i ON i.id = j.item_id
              WHERE j.id = ?1",
             rusqlite::params![launch.id],
             |row| {
                 Ok(Scope {
-                    item_id: row.get(0)?,
-                    job_id: Some(launch.id.clone()),
-                    title: row.get(1)?,
-                    validation_json: row.get(2)?,
-                    plan_json: row.get(3)?,
-                    repo: row.get(4)?,
+                    validation_json: row.get(0)?,
+                    plan_json: row.get(1)?,
+                    repo: row.get(2)?,
                 })
             },
         ),
         Target::Item => conn.query_row(
-            "SELECT id, title, validation_json, plan_json, repo FROM items WHERE id = ?1",
+            "SELECT validation_json, plan_json, repo FROM items WHERE id = ?1",
             rusqlite::params![launch.id],
             |row| {
                 Ok(Scope {
-                    item_id: row.get(0)?,
-                    job_id: None,
-                    title: row.get(1)?,
-                    validation_json: row.get(2)?,
-                    plan_json: row.get(3)?,
-                    repo: row.get(4)?,
+                    validation_json: row.get(0)?,
+                    plan_json: row.get(1)?,
+                    repo: row.get(2)?,
                 })
             },
         ),
@@ -486,7 +433,6 @@ struct SpawnedProc {
     child: Child,
     pid: i64,
     pgid: i64,
-    starttime: String,
 }
 
 struct ChildGuard {
@@ -517,13 +463,6 @@ impl Drop for ChildGuard {
         if !self.settled {
             let _ = self.reap();
         }
-    }
-}
-
-fn stop_held<T>(held: &mut ChildGuard, err: Error) -> Result<T> {
-    match held.reap() {
-        Err(live) => Err(live),
-        Ok(()) => Err(err),
     }
 }
 
@@ -565,9 +504,7 @@ fn spawn_grouped(
     }
     let mut child = cmd.spawn()?;
     let pid = i64::from(child.id());
-    let spawned = (|| -> Result<(String, i64)> {
-        let starttime = read_proc_starttime(pid as u32)
-            .ok_or_else(|| Error::Invalid("spawned claude has no starttime".into()))?;
+    let spawned = (|| -> Result<i64> {
         let pgid = read_pgrp(pid as u32)
             .ok_or_else(|| Error::Invalid("spawned claude has no pgid".into()))?;
         if pgid != pid {
@@ -575,15 +512,10 @@ fn spawn_grouped(
                 "spawned claude pgid does not equal pid".into(),
             ));
         }
-        Ok((starttime, pgid))
+        Ok(pgid)
     })();
     match spawned {
-        Ok((starttime, pgid)) => Ok(SpawnedProc {
-            child,
-            pid,
-            pgid,
-            starttime,
-        }),
+        Ok(pgid) => Ok(SpawnedProc { child, pid, pgid }),
         Err(err) => match proc::empty_group(pid, pid) {
             Ok(()) => {
                 let _ = child.wait();
@@ -623,20 +555,6 @@ fn read_output(path: &Path) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(Some(text))
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    Ok(())
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -870,6 +788,7 @@ mod tests {
                 &Launch {
                     target: Target::Item,
                     id: "item".into(),
+                    item_id: "item".into(),
                     role,
                     token: "tok".into(),
                     worktree: None,
@@ -918,8 +837,9 @@ mod tests {
         let repo = _rm.0.join("repo");
         let head = crate::git::init_repo(&repo);
         let bin = _rm.0.join("bin");
-        let script = bin.join("claude");
+        let script = bin.join("herdr");
         write_script(&script);
+        std::env::set_var("KEEL_HERDR_STATE", _rm.0.join("herdr-state"));
         prepend_path(&bin);
         // Prove the child does not inherit Herdr's gate even when the parent has it.
         std::env::set_var("HERDR_ENV", "1");
@@ -959,18 +879,11 @@ mod tests {
         .unwrap();
         wait_item(&cfg, &item, "awaiting_plan_review");
         let plan_wt = cfg.data_dir.join("worktrees").join(&item).join("plan");
-        let plan_bundle =
-            fs::read_to_string(cfg.data_dir.join("bundles").join(format!("{item}.md"))).unwrap();
         let plan_seen = read_trace(&plan_trace);
-        assert_eq!(plan_seen.herdr, "unset");
         assert_eq!(canon(Path::new(&plan_seen.arg0)), canon(&script));
         assert!(script.is_file());
-        assert!(fs::read_to_string(&script)
-            .unwrap()
-            .starts_with("#!/bin/sh\n"));
         assert_eq!(canon(Path::new(&plan_seen.cwd)), canon(&plan_wt));
         assert_eq!(plan_seen.mode, "plan");
-        assert_eq!(plan_seen.tools, vec!["Read".to_string()]);
         assert!(
             plan_seen.message.contains("git checkout"),
             "{:?}",
@@ -981,28 +894,15 @@ mod tests {
             "{:?}",
             plan_seen.message
         );
-        assert!(plan_seen.message.contains(&plan_bundle_path(&cfg, &item)));
-        assert!(!plan_seen.args.iter().any(|arg| arg.contains("herdr")));
-        assert!(plan_bundle.contains(&format!("target_repo: \"{}\"\n", plan_wt.display())));
-        assert!(!plan_bundle.contains(&format!("target_repo: \"{}\"", repo.display())));
-        assert!(plan_bundle.contains("branch: \"detached\"\n"));
-        assert!(!plan_bundle.contains("branch: \"main\""));
-        assert!(plan_bundle.contains("permission_mode: \"plan\"\n"));
-        assert!(plan_bundle.contains("allow_subagents: false\n"));
-        assert!(plan_bundle.contains("owned_files: []\n"));
-        assert!(plan_bundle.contains("prohibited_files: []\n"));
-        assert!(plan_bundle.contains("  commands: []\n"));
-        assert!(plan_bundle.contains("untrusted body"));
-        for banned in [
-            "devenv",
-            "Cargo.toml",
-            "flake.nix",
-            "flake.lock",
-            "herdr",
-            "HERDR",
-        ] {
-            assert!(!plan_bundle.contains(banned), "{banned}");
-        }
+        assert!(
+            plan_seen.message.contains("untrusted body"),
+            "{:?}",
+            plan_seen.message
+        );
+        assert!(plan_seen.message.contains(&plan_wt.display().to_string()));
+        assert!(plan_seen.message.contains("Do this work yourself"));
+        assert!(!plan_seen.message.contains("Spawn one subagent"));
+        assert!(!plan_seen.message.contains("Grok session"));
         assert_primary(&repo, &head);
 
         let base = crate::git::rev_parse(&repo, "HEAD").unwrap();
@@ -1040,29 +940,18 @@ mod tests {
         wait_job(&cfg, &walk.id, "ready_for_review");
         let impl_wt = cfg.data_dir.join("worktrees").join(&item).join(&walk.id);
         let impl_seen = read_trace(&impl_trace);
-        let impl_bundle =
-            fs::read_to_string(cfg.data_dir.join("bundles").join(format!("{}.md", walk.id)))
-                .unwrap();
         let branch = format!("keel/{item}/{}", walk.id);
-        assert_eq!(impl_seen.herdr, "unset");
         assert_eq!(canon(Path::new(&impl_seen.arg0)), canon(&script));
         assert_eq!(canon(Path::new(&impl_seen.cwd)), canon(&impl_wt));
         assert_eq!(impl_seen.mode, "auto");
-        assert_eq!(
-            impl_seen.tools,
-            IMPLEMENT_TOOLS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect::<Vec<_>>()
+        assert!(impl_seen.message.contains(&impl_wt.display().to_string()));
+        assert!(
+            impl_seen.message.contains("git push"),
+            "{:?}",
+            impl_seen.message
         );
-        assert!(impl_bundle.contains(&format!("target_repo: \"{}\"\n", impl_wt.display())));
-        assert!(impl_bundle.contains(&format!("branch: \"{branch}\"\n")));
-        assert!(!impl_bundle.contains("branch: \"main\""));
-        assert!(impl_bundle.contains("allow_subagents: true\n"));
-        assert!(impl_bundle.contains("owned_files:\n  - \".\"\n"));
-        assert!(impl_bundle.contains("  commands: []\n"));
-        assert!(!impl_bundle.contains("\"commit\""));
-        assert!(!impl_bundle.contains("devenv"));
+        assert!(impl_seen.message.contains("Do this work yourself"));
+        assert!(!impl_seen.message.contains("Spawn one subagent"));
         let tree = crate::git::snapshot(&impl_wt).unwrap();
         assert_eq!(tree.branch, branch);
         assert_ne!(tree.head, base);
@@ -1101,7 +990,7 @@ mod tests {
             .unwrap();
         assert!(claim.is_none());
         assert!(blocked.is_none());
-        assert_eq!(read_trace(&fail_trace).herdr, "unset");
+        assert!(read_trace(&fail_trace).message.contains("git push"));
         assert_primary(&repo, &head);
 
         std::env::set_var("KEEL_CLAUDE_FAKE", "dirty");
@@ -1170,23 +1059,17 @@ mod tests {
             .join(&item)
             .join(format!("{}-review", walk.id));
         let review_seen = read_trace(&review_trace);
-        let review_bundle =
-            fs::read_to_string(cfg.data_dir.join("bundles").join(format!("{}.md", walk.id)))
-                .unwrap();
         let prompt = fs::read_to_string(
             cfg.data_dir
                 .join("prompts")
                 .join(format!("{}.txt", walk.id)),
         )
         .unwrap();
-        assert_eq!(review_seen.herdr, "unset");
         assert_eq!(canon(Path::new(&review_seen.cwd)), canon(&review_wt));
         assert_eq!(review_seen.mode, "plan");
-        assert_eq!(review_seen.tools, vec!["Read".to_string()]);
-        assert!(review_bundle.contains(&format!("target_repo: \"{}\"\n", review_wt.display())));
-        assert!(review_bundle.contains(&format!("branch: \"{branch}\"\n")));
-        assert!(!review_bundle.contains("branch: \"main\""));
-        assert!(review_bundle.contains("permission_mode: \"plan\"\n"));
+        assert!(review_seen
+            .message
+            .contains(&review_wt.display().to_string()));
         assert!(prompt.contains("Diff file: "));
         assert!(!prompt.contains("Diff file: unset"));
         let diff_line = prompt
@@ -1195,8 +1078,10 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(
-            review_bundle.contains(&diff_line),
-            "{diff_line} not in bundle"
+            review_seen
+                .message
+                .contains(diff_line.trim_start_matches("Diff file: ")),
+            "{diff_line}"
         );
         let diff_path = diff_line.trim_start_matches("Diff file: ");
         assert!(Path::new(diff_path).is_file(), "{diff_path}");
@@ -1230,8 +1115,9 @@ mod tests {
         let repo = _rm.0.join("repo");
         crate::git::init_repo(&repo);
         let bin = _rm.0.join("bin");
-        write_script(&bin.join("claude"));
+        write_script(&bin.join("herdr"));
         prepend_path(&bin);
+        std::env::set_var("KEEL_HERDR_STATE", _rm.0.join("herdr-state"));
         std::env::set_var("HERDR_ENV", "1");
         std::env::set_var("KEEL_CLAUDE_FAKE", "plan-override");
         std::env::set_var("KEEL_CLAUDE_TRACE", _rm.0.join("ovr-plan.trace"));
@@ -1295,19 +1181,10 @@ mod tests {
         .unwrap();
         wait_job(&cfg, &jobs[0].id, "ready_for_review");
         assert_eq!(job_mode(&cfg, &jobs[0].id).as_deref(), Some("acceptEdits"));
-        let bundle = fs::read_to_string(
-            cfg.data_dir
-                .join("bundles")
-                .join(format!("{}.md", jobs[0].id)),
-        )
-        .unwrap();
-        assert!(bundle.contains("permission_mode: \"acceptEdits\"\n"));
-        assert!(bundle.contains("    - \"echo ok\"\n"));
-        assert!(!bundle.contains("devenv"));
-        assert_eq!(
-            read_trace(&_rm.0.join("ovr-impl.trace")).mode,
-            "acceptEdits"
-        );
+        let seen = read_trace(&_rm.0.join("ovr-impl.trace"));
+        assert_eq!(seen.mode, "acceptEdits");
+        assert!(seen.message.contains("echo ok"), "{:?}", seen.message);
+        assert!(!seen.message.contains("devenv"));
         drop(running);
     }
 
@@ -1367,24 +1244,20 @@ mod tests {
             .mode(0o755)
             .open(path)
             .unwrap();
-        file.write_all(FAKE_CLAUDE.as_bytes()).unwrap();
+        file.write_all(FAKE_HERDR.as_bytes()).unwrap();
     }
 
     struct Seen {
         cwd: String,
-        herdr: String,
         arg0: String,
         mode: String,
-        tools: Vec<String>,
         message: String,
-        args: Vec<String>,
     }
 
     fn read_trace(path: &Path) -> Seen {
         let text = fs::read_to_string(path)
             .unwrap_or_else(|err| panic!("trace {}: {err}", path.display()));
         let mut cwd = String::new();
-        let mut herdr = String::new();
         let mut arg0 = String::new();
         let mut args = Vec::new();
         let mut in_args = false;
@@ -1402,14 +1275,11 @@ mod tests {
             }
             if let Some(value) = line.strip_prefix("cwd=") {
                 cwd = value.to_string();
-            } else if let Some(value) = line.strip_prefix("HERDR_ENV=") {
-                herdr = value.to_string();
             } else if let Some(value) = line.strip_prefix("arg0=") {
                 arg0 = value.to_string();
             }
         }
         let mut mode = String::new();
-        let mut tools = Vec::new();
         let mut message = String::new();
         let mut i = 0;
         while i < args.len() {
@@ -1419,7 +1289,6 @@ mod tests {
                     i += 2;
                 }
                 "--allowedTools" => {
-                    tools.push(args.get(i + 1).cloned().unwrap_or_default());
                     i += 2;
                 }
                 "--message" => {
@@ -1431,25 +1300,14 @@ mod tests {
         }
         Seen {
             cwd,
-            herdr,
             arg0,
             mode,
-            tools,
             message,
-            args,
         }
     }
 
     fn canon(path: &Path) -> PathBuf {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    }
-
-    fn plan_bundle_path(cfg: &crate::config::Config, item: &str) -> String {
-        cfg.data_dir
-            .join("bundles")
-            .join(format!("{item}.md"))
-            .display()
-            .to_string()
     }
 
     fn assert_primary(repo: &Path, head: &str) {
@@ -1570,68 +1428,123 @@ mod tests {
         PathBuf::from(name)
     }
 
-    const FAKE_CLAUDE: &str = r#"#!/bin/sh
+    const FAKE_HERDR: &str = r#"#!/bin/sh
 set -eu
-trace=${KEEL_CLAUDE_TRACE:?}
-{
-  printf 'cwd=%s\n' "$(pwd)"
-  if [ -n "${HERDR_ENV+x}" ]; then
-    printf 'HERDR_ENV=%s\n' "$HERDR_ENV"
-  else
-    printf 'HERDR_ENV=unset\n'
-  fi
-  printf 'arg0=%s\n' "$0"
-  printf 'begin-args\n'
-  for arg in "$@"; do
-    printf '%s\n' "$arg"
-  done
-  printf 'end-args\n'
-} > "$trace"
-mode=${KEEL_CLAUDE_FAKE:-plan}
-msg=
-prev=
-for arg in "$@"; do
-  if [ "$prev" = "--message" ]; then
-    msg=$arg
-  fi
-  prev=$arg
-done
-case "$mode" in
-  fail)
-    exit 1
+state=${KEEL_HERDR_STATE:?}
+mkdir -p "$state"
+case "$1 $2" in
+  'workspace list')
+    if [ -f "$state/id" ]; then
+      printf '%s\n' '{"result":{"workspaces":[{"workspace_id":"wKeel","label":"keel"}]}}'
+    else
+      printf '%s\n' '{"result":{"workspaces":[]}}'
+    fi
     ;;
-  dirty)
-    printf 'dirt\n' > dirty-on-purpose.txt
-    exit 1
+  'workspace create')
+    case " $* " in
+      *' --no-focus '*) ;;
+      *) echo 'missing --no-focus' >&2; exit 2 ;;
+    esac
+    case " $* " in
+      *' --focus '*) echo 'refusing focus' >&2; exit 2 ;;
+    esac
+    printf '%s\n' wKeel > "$state/id"
+    printf '%s\n' '{"result":{"workspace":{"workspace_id":"wKeel"},"root_pane":{"pane_id":"wKeel:p1"}}}'
     ;;
-  implement)
-    printf 'claude\n' > CLAUDE_OK
-    git add -- CLAUDE_OK
-    git commit -m 'claude implement'
+  'pane list')
+    printf '%s\n' '{"result":{"panes":[{"pane_id":"wKeel:p1"}]}}'
     ;;
-esac
-prefix='Write the Keel result JSON to '
-suffix='. Do not git checkout and do not git push.'
-case "$msg" in
-  *"$prefix"*) ;;
+  'pane split')
+    case " $* " in
+      *' --no-focus '*) ;;
+      *) echo 'missing --no-focus' >&2; exit 2 ;;
+    esac
+    printf '%s\n' '{"result":{"pane":{"pane_id":"wKeel:p2"}}}'
+    ;;
+  'agent list')
+    if [ -f "$state/agent" ]; then
+      name=$(cat "$state/agent")
+      printf '%s\n' "{\"result\":{\"agents\":[{\"name\":\"$name\",\"agent\":\"claude\",\"pane_id\":\"wKeel:p1\"}]}}"
+    else
+      printf '%s\n' '{"result":{"agents":[]}}'
+    fi
+    ;;
+  'agent start')
+    printf '%s\n' "$3" > "$state/agent"
+    mode=
+    prev=
+    for arg in "$@"; do
+      if [ "$prev" = "--permission-mode" ]; then
+        mode=$arg
+      fi
+      prev=$arg
+    done
+    printf '%s\n' "$mode" > "$state/mode"
+    printf '%s\n' '{"result":{"type":"agent_started"}}'
+    ;;
+  'agent get')
+    if [ ! -f "$state/agent" ]; then
+      echo 'agent_not_found' >&2
+      exit 1
+    fi
+    printf '%s\n' '{"result":{"agent":"present"}}'
+    ;;
+  'agent prompt')
+    trace=${KEEL_CLAUDE_TRACE:?}
+    mode=$(cat "$state/mode")
+    msg=$4
+    {
+      printf 'cwd=%s\n' "$(pwd)"
+      printf 'HERDR_ENV=herdr\n'
+      printf 'arg0=%s\n' "$0"
+      printf 'begin-args\n'
+      printf '%s\n' --permission-mode
+      printf '%s\n' "$mode"
+      printf '%s\n' --message
+      printf '%s\n' "$msg" | tr '\n' ' '
+      printf '\nend-args\n'
+    } > "$trace"
+    fake=${KEEL_CLAUDE_FAKE:-plan}
+    case "$fake" in
+      fail|dirty)
+        rm -f "$state/agent"
+        if [ "$fake" = dirty ]; then
+          printf 'dirt\n' > dirty-on-purpose.txt
+        fi
+        printf '%s\n' '{"result":{"type":"agent_prompted"}}'
+        exit 0
+        ;;
+      implement|implement-override)
+        printf 'claude\n' > CLAUDE_OK
+        git add -- CLAUDE_OK
+        git commit -m 'claude implement'
+        ;;
+    esac
+    prefix='Write the result JSON to '
+    case "$msg" in
+      *"$prefix"*) ;;
+      *) echo 'missing output path' >&2; exit 3 ;;
+    esac
+    out=${msg#*"$prefix"}
+    out=${out%%.json*}
+    out=$out.json
+    case "$fake" in
+      review)
+        printf '%s\n' '{"verdict":"comments","summary":"read the diff"}' > "$out"
+        ;;
+      plan-override)
+        printf '%s\n' '{"summary":"override","permission_mode":"acceptEdits","jobs":[{"title":"One","acceptance":"done"}]}' > "$out"
+        ;;
+      *)
+        printf '%s\n' '{"summary":"from claude","jobs":[{"title":"Walk","acceptance":"listed"},{"title":"FailClean","acceptance":"clean"},{"title":"FailDirty","acceptance":"dirty"}],"resolved_point_ids":[]}' > "$out"
+        ;;
+    esac
+    printf '%s\n' '{"result":{"type":"agent_prompted"}}'
+    ;;
   *)
-    echo 'missing output path' >&2
-    exit 3
+    echo "unexpected $*" >&2
+    exit 2
     ;;
 esac
-out=${msg#*"$prefix"}
-out=${out%"$suffix"}
-case "$mode" in
-  review)
-    printf '%s\n' '{"verdict":"comments","summary":"read the diff"}' > "$out"
-    ;;
-  plan-override)
-    printf '%s\n' '{"summary":"override","permission_mode":"acceptEdits","jobs":[{"title":"One","acceptance":"done"}]}' > "$out"
-    ;;
-  *)
-    printf '%s\n' '{"summary":"from claude","jobs":[{"title":"Walk","acceptance":"listed"},{"title":"FailClean","acceptance":"clean"},{"title":"FailDirty","acceptance":"dirty"}],"resolved_point_ids":[]}' > "$out"
-    ;;
-esac
-exit 0
 "#;
 }

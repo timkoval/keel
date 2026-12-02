@@ -111,7 +111,10 @@ pub fn claim_and_prepare(
         Target::Job => state::claim_job(&mut conn, id, spec)?,
     };
     let facts = match load_facts(&conn, target, id, claim) {
-        Ok(facts) => facts,
+        Ok(mut facts) => {
+            facts.claude = input.adapter.as_deref() == Some("claude");
+            facts
+        }
         Err(err) => {
             let _ = undo_claim(&mut conn, target, id);
             return Err(err);
@@ -737,6 +740,9 @@ struct Facts {
     latest_note: Option<String>,
     integrate_sha: Option<String>,
     merge_review_json: Option<String>,
+    /// Claude does the work in its own Herdr session. Grok keeps one session
+    /// and spawns a subagent per job.
+    claude: bool,
 }
 
 fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Result<Facts> {
@@ -781,6 +787,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 latest_note: None,
                 integrate_sha,
                 merge_review_json: merge_review,
+                claude: false,
             })
         }
         Target::Job => {
@@ -825,6 +832,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 latest_note,
                 integrate_sha: None,
                 merge_review_json: None,
+                claude: false,
             })
         }
     }
@@ -1361,18 +1369,30 @@ fn build_prompt(
     match facts.role {
         Role::Plan => {
             out.push_str("Role: plan\n");
-            out.push_str(
-                "You are the Grok session for this card. Later turns resume this same session until the card is merged.\n",
-            );
+            if facts.claude {
+                out.push_str(
+                    "You are Claude for this card. Do this work yourself. Do not spawn a subagent. The same permission mode resumes this session.\n",
+                );
+            } else {
+                out.push_str(
+                    "You are the Grok session for this card. Later turns resume this same session until the card is merged.\n",
+                );
+            }
             out.push_str("Do not edit the repo. Do not git checkout.\n\n");
             push_schema(&mut out, output_path);
             push_fence(&mut out, &facts.body);
         }
         Role::Revise => {
             out.push_str("Role: revise\n");
-            out.push_str(
-                "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
-            );
+            if facts.claude {
+                out.push_str(
+                    "You are Claude for this card. Continue this session. Do this work yourself. Do not spawn a subagent.\n",
+                );
+            } else {
+                out.push_str(
+                    "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
+                );
+            }
             out.push_str("Do not edit the repo. Do not git checkout.\n\n");
             out.push_str(&format!(
                 "Plan HTML: {}\n",
@@ -1395,9 +1415,15 @@ fn build_prompt(
             out.push_str(
                 "Commit on this branch. Do not push. Do not touch the primary checkout.\n",
             );
-            out.push_str(
-                "Spawn one subagent whose working directory is this job's worktree. The subagent does the edit and the commit. You keep the card's context, write the result JSON, and do not accept or merge.\n\n",
-            );
+            if facts.claude {
+                out.push_str(
+                    "Do this work yourself in this job's worktree. Do not spawn a subagent. Write the result JSON. Do not accept or merge.\n\n",
+                );
+            } else {
+                out.push_str(
+                    "Spawn one subagent whose working directory is this job's worktree. The subagent does the edit and the commit. You keep the card's context, write the result JSON, and do not accept or merge.\n\n",
+                );
+            }
             out.push_str(&format!(
                 "Plan HTML: {}\n",
                 display_path(plan_html.as_deref())
@@ -1418,9 +1444,15 @@ fn build_prompt(
             let branch = job_branch(&facts.item_id, &facts.id);
             out.push_str("Role: review\n");
             out.push_str("Do not edit. Do not git checkout. Read the diff file.\n");
-            out.push_str(
-                "Spawn one new subagent to review. It must not be the implementer. Its working directory is this job's worktree. You write the result JSON.\n",
-            );
+            if facts.claude {
+                out.push_str(
+                    "Review this yourself. Do not spawn a subagent. You are not the implementer. You write the result JSON.\n",
+                );
+            } else {
+                out.push_str(
+                    "Spawn one new subagent to review. It must not be the implementer. Its working directory is this job's worktree. You write the result JSON.\n",
+                );
+            }
             out.push_str(
                 "Put anything that still needs a change in findings or residual_risk. If nothing remains to fix, verdict is approve and residual_risk is \"none\". A residual risk or a finding sends the job back to the implementer.\n\n",
             );
@@ -1452,9 +1484,15 @@ fn build_prompt(
         }
         Role::Resolve => {
             out.push_str("Role: resolve\n");
-            out.push_str(
-                "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
-            );
+            if facts.claude {
+                out.push_str(
+                    "You are Claude for this card. Continue this session. Do not start a new one.\n",
+                );
+            } else {
+                out.push_str(
+                    "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
+                );
+            }
             out.push_str(
                 "The integrate worktree is the merge. Finish it yourself. Read both sides of every conflicted file and keep the behavior from both. Do not pick one side and drop the other.\n",
             );
@@ -1464,9 +1502,15 @@ fn build_prompt(
             out.push_str(
                 "Do not push. Do not touch the primary checkout. Do not merge into the target branch. The daemon lands that branch only after this merge commit is reviewed.\n",
             );
-            out.push_str(
-                "Spawn one subagent whose working directory is this integrate worktree. The subagent resolves and commits. You write the result JSON and do not merge.\n\n",
-            );
+            if facts.claude {
+                out.push_str(
+                    "Do this work yourself in this integrate worktree. Do not spawn a subagent. You write the result JSON and do not merge.\n\n",
+                );
+            } else {
+                out.push_str(
+                    "Spawn one subagent whose working directory is this integrate worktree. The subagent resolves and commits. You write the result JSON and do not merge.\n\n",
+                );
+            }
             out.push_str(&format!("Branch: keel/{}/integrate\n", facts.item_id));
             if let Some(json) = facts.merge_review_json.as_deref() {
                 out.push_str("Previous resolution review:\n");
@@ -1479,9 +1523,15 @@ fn build_prompt(
         Role::ResolveReview => {
             out.push_str("Role: resolve review\n");
             out.push_str("Do not edit. Do not git checkout. Read the diff file.\n");
-            out.push_str(
-                "Spawn one new subagent to review this conflict resolution. It must not be the worker that resolved it. You write the result JSON.\n",
-            );
+            if facts.claude {
+                out.push_str(
+                    "Review this resolution yourself. Do not spawn a subagent. You are not the worker that resolved it. You write the result JSON.\n",
+                );
+            } else {
+                out.push_str(
+                    "Spawn one new subagent to review this conflict resolution. It must not be the worker that resolved it. You write the result JSON.\n",
+                );
+            }
             out.push_str(
                 "Put anything that still needs a change in findings or residual_risk. If nothing remains to fix, verdict is approve and residual_risk is \"none\". A clean review continues the merge. A finding or a residual risk sends the resolution back. Do not merge.\n\n",
             );

@@ -406,6 +406,9 @@ fn mutate_response(
                 if let Err(err) = claude::ensure_claude_on_path() {
                     return fail(err);
                 }
+                if let Err(err) = crate::herdr::ensure_herdr_on_path() {
+                    return fail(err);
+                }
             }
             match claim::claim_and_prepare(&shared.db, target, id, &input, &shared.config.data_dir)
             {
@@ -413,30 +416,7 @@ fn mutate_response(
                     if grok_job {
                         launch_grok(Arc::clone(shared), &prepared);
                     } else if claude_job {
-                        let launch = claude::Launch {
-                            target: prepared.target,
-                            id: prepared.id.clone(),
-                            role: prepared.claim.role,
-                            token: prepared.claim.token.clone(),
-                            worktree: prepared.worktree.clone(),
-                            prompt_path: prepared.prompt_path.clone(),
-                        };
-                        let shared = Arc::clone(shared);
-                        thread::spawn(move || {
-                            let expected = launch
-                                .worktree
-                                .as_ref()
-                                .and_then(|path| crate::git::rev_parse(path, "HEAD").ok());
-                            let held = WorkerLaunch::from_claude(&launch);
-                            let result =
-                                claude::execute(&shared.db, &shared.config.data_dir, &launch);
-                            finish_worker(
-                                &shared,
-                                &held,
-                                expected.as_deref(),
-                                result.map(|done| done.output),
-                            );
-                        });
+                        launch_claude(Arc::clone(shared), &prepared);
                     } else if spawn {
                         if let Err(failure) = spawn_and_attach(
                             shared,
@@ -897,26 +877,7 @@ fn maybe_auto_revise(shared: &Arc<Shared>, id: &str) {
     if ticket_is_busy(shared, Target::Item, id) {
         return;
     }
-    if let Err(err) = grok::ensure_grok_on_path() {
-        note_log(&shared.config.data_dir, id, &format!("auto revise: {err}"));
-        return;
-    }
-    let input = claim::ClaimInput {
-        role: state::Role::Revise,
-        adapter: Some("grok".into()),
-        worker_id: None,
-        pid: None,
-    };
-    match claim::claim_and_prepare(
-        &shared.db,
-        Target::Item,
-        id,
-        &input,
-        &shared.config.data_dir,
-    ) {
-        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
-        Err(err) => note_log(&shared.config.data_dir, id, &format!("auto revise: {err}")),
-    }
+    start_auto(shared, Target::Item, id, state::Role::Revise);
 }
 
 fn sweep_auto_revise(shared: &Arc<Shared>) {
@@ -1091,28 +1052,7 @@ fn maybe_auto_implement(shared: &Arc<Shared>, id: &str) {
     if ticket_is_busy(shared, Target::Job, id) {
         return;
     }
-    if let Err(err) = grok::ensure_grok_on_path() {
-        note_log(
-            &shared.config.data_dir,
-            id,
-            &format!("auto implement: {err}"),
-        );
-        return;
-    }
-    let input = claim::ClaimInput {
-        role: state::Role::Implement,
-        adapter: Some("grok".into()),
-        worker_id: None,
-        pid: None,
-    };
-    match claim::claim_and_prepare(&shared.db, Target::Job, id, &input, &shared.config.data_dir) {
-        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
-        Err(err) => note_log(
-            &shared.config.data_dir,
-            id,
-            &format!("auto implement: {err}"),
-        ),
-    }
+    start_auto(shared, Target::Job, id, state::Role::Implement);
 }
 
 /// An implement that already exited dirty, when the only dirt is machine-local.
@@ -1225,20 +1165,7 @@ fn maybe_auto_review(shared: &Arc<Shared>, id: &str) {
     if ticket_is_busy(shared, Target::Job, id) {
         return;
     }
-    if let Err(err) = grok::ensure_grok_on_path() {
-        note_log(&shared.config.data_dir, id, &format!("auto review: {err}"));
-        return;
-    }
-    let input = claim::ClaimInput {
-        role: state::Role::Review,
-        adapter: Some("grok".into()),
-        worker_id: None,
-        pid: None,
-    };
-    match claim::claim_and_prepare(&shared.db, Target::Job, id, &input, &shared.config.data_dir) {
-        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
-        Err(err) => note_log(&shared.config.data_dir, id, &format!("auto review: {err}")),
-    }
+    start_auto(shared, Target::Job, id, state::Role::Review);
 }
 
 fn sweep_auto_review(shared: &Arc<Shared>) {
@@ -1966,34 +1893,7 @@ fn launch_resolve(shared: &Arc<Shared>, id: &str, role: state::Role) {
     if ticket_is_busy(shared, Target::Item, id) {
         return;
     }
-    if let Err(err) = grok::ensure_grok_on_path() {
-        note_log(
-            &shared.config.data_dir,
-            id,
-            &format!("auto {}: {err}", role.as_str()),
-        );
-        return;
-    }
-    let input = claim::ClaimInput {
-        role,
-        adapter: Some("grok".into()),
-        worker_id: None,
-        pid: None,
-    };
-    match claim::claim_and_prepare(
-        &shared.db,
-        Target::Item,
-        id,
-        &input,
-        &shared.config.data_dir,
-    ) {
-        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
-        Err(err) => note_log(
-            &shared.config.data_dir,
-            id,
-            &format!("auto {}: {err}", role.as_str()),
-        ),
-    }
+    start_auto(shared, Target::Item, id, role);
 }
 
 fn wants_auto_resolve(conn: &Connection, id: &str) -> Result<bool> {
@@ -2134,6 +2034,81 @@ fn later_at(left: Option<String>, right: Option<String>) -> Option<String> {
         (None, Some(right)) => Some(right),
         (None, None) => None,
     }
+}
+
+fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role) {
+    let adapter = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match state::worker_adapter(&conn, target == Target::Job, id) {
+            Ok(adapter) => adapter,
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    id,
+                    &format!("auto {}: {err}", role.as_str()),
+                );
+                return;
+            }
+        }
+    };
+    let ready = if adapter == "claude" {
+        crate::herdr::ensure_herdr_on_path()
+            .and_then(|_| claude::ensure_claude_on_path())
+            .map(|_| ())
+    } else {
+        grok::ensure_grok_on_path().map(|_| ())
+    };
+    if let Err(err) = ready {
+        note_log(
+            &shared.config.data_dir,
+            id,
+            &format!("auto {}: {err}", role.as_str()),
+        );
+        return;
+    }
+    let input = claim::ClaimInput {
+        role,
+        adapter: Some(adapter.clone()),
+        worker_id: None,
+        pid: None,
+    };
+    match claim::claim_and_prepare(&shared.db, target, id, &input, &shared.config.data_dir) {
+        Ok(prepared) if adapter == "claude" => launch_claude(Arc::clone(shared), &prepared),
+        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
+        Err(err) => note_log(
+            &shared.config.data_dir,
+            id,
+            &format!("auto {}: {err}", role.as_str()),
+        ),
+    }
+}
+
+fn launch_claude(shared: Arc<Shared>, prepared: &claim::Prepared) {
+    let launch = claude::Launch {
+        target: prepared.target,
+        id: prepared.id.clone(),
+        item_id: prepared.item_id.clone(),
+        role: prepared.claim.role,
+        token: prepared.claim.token.clone(),
+        worktree: prepared.worktree.clone(),
+        prompt_path: prepared.prompt_path.clone(),
+    };
+    thread::spawn(move || {
+        let expected = launch
+            .worktree
+            .as_ref()
+            .and_then(|path| crate::git::rev_parse(path, "HEAD").ok());
+        let held = WorkerLaunch::from_claude(&launch);
+        let result = claude::execute(&shared.db, &shared.config.data_dir, &launch);
+        finish_worker(
+            &shared,
+            &held,
+            expected.as_deref(),
+            result.map(|done| done.output),
+        );
+    });
 }
 
 fn launch_grok(shared: Arc<Shared>, prepared: &claim::Prepared) {
@@ -2917,8 +2892,8 @@ enum QueueKind {
 }
 
 fn create_response(shared: &Shared, body: &[u8]) -> Response {
-    let raw = match intake_from_json(body) {
-        Ok(raw) => raw,
+    let (raw, adapter) = match intake_from_json(body) {
+        Ok(parsed) => parsed,
         Err(err) => return fail(err),
     };
     let id = {
@@ -2927,7 +2902,14 @@ fn create_response(shared: &Shared, body: &[u8]) -> Response {
             Err(err) => return fail(err),
         };
         match state::create_item(&mut conn, raw) {
-            Ok(id) => id,
+            Ok(id) => {
+                if let Some(adapter) = adapter.as_deref() {
+                    if let Err(err) = state::set_item_adapter(&mut conn, &id, adapter) {
+                        return fail(err);
+                    }
+                }
+                id
+            }
             Err(err) => return fail(err),
         }
     };
@@ -2943,7 +2925,7 @@ fn create_response(shared: &Shared, body: &[u8]) -> Response {
     Response::json(200, body)
 }
 
-fn intake_from_json(body: &[u8]) -> Result<RawIntake> {
+fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
     let value: Value =
         serde_json::from_slice(body).map_err(|err| Error::Invalid(format!("json: {err}")))?;
     let obj = value
@@ -2955,14 +2937,18 @@ fn intake_from_json(body: &[u8]) -> Result<RawIntake> {
     let external_id = optional_string(obj, "external_id")?;
     let repo = optional_string(obj, "repo")?.filter(|value| !value.is_empty());
     let target_branch = optional_string(obj, "target_branch")?.filter(|value| !value.is_empty());
-    Ok(RawIntake {
-        source,
-        external_id,
-        title,
-        body,
-        repo: repo.map(PathBuf::from),
-        target_branch,
-    })
+    let adapter = optional_string(obj, "adapter")?.filter(|value| !value.is_empty());
+    Ok((
+        RawIntake {
+            source,
+            external_id,
+            title,
+            body,
+            repo: repo.map(PathBuf::from),
+            target_branch,
+        },
+        adapter,
+    ))
 }
 
 fn required_string(obj: &serde_json::Map<String, Value>, key: &str) -> Result<String> {
