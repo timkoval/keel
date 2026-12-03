@@ -208,7 +208,7 @@ skill   = "keel:teams-intake"
 
 `every` is at least 60 seconds and ends in `s`, `m`, or `h`. On each interval the daemon starts one Claude session in the Herdr workspace labeled `keel`, without focusing it. The skill files items with `keel add`. It writes `{"cursor":"..."}` when it is done. A missing cursor keeps the previous one. The next interval does not start while that session is still running.
 
-`keel:teams-intake` ships in `plugin/skills/teams-intake/SKILL.md`. It searches messages since the cursor, keeps those that mention your user id, and files `code`, `ops`, or a dropped skip. A name with no @-mention is not recorded. The connector is read-only, so the card links to the message instead of replying. Edit the repo map in that file. Another source is another skill name and another `[intake.<name>]` block.
+`skill` is `keel:<name>` or `<name>`. Keel reads `~/.config/keel/skills/<name>/SKILL.md` when that file exists. Otherwise it uses the copy that shipped in `plugin/skills/<name>/SKILL.md`. The config file wins, so the repo map can change without a rebuild. A name that did not ship still runs when its file is there. `teams-intake` searches messages since the cursor, keeps those that mention your user id, and files `code`, `ops`, or a dropped skip. A name with no @-mention is not recorded. The connector is read-only, so the card links to the message instead of replying. Another source is another file plus another `[intake.<name>]` block.
 
 ## Check the daemon
 
