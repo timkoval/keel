@@ -1762,6 +1762,7 @@ mod tests {
             kind: "code".into(),
             drop_reason: None,
             link: None,
+            adapter: None,
         }
     }
 

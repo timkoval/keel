@@ -264,6 +264,9 @@ pub struct RawIntake {
     pub drop_reason: Option<String>,
     /// https link back to the source message. Not HTML.
     pub link: Option<String>,
+    /// `grok` or `claude`. `None` stores Grok. A repeat of the same source and
+    /// external id returns the existing row and does not change this.
+    pub adapter: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +448,11 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
             return Err(Error::Invalid("link must be an https URL".into()));
         }
     }
+    let adapter = match raw.adapter.as_deref() {
+        None | Some("grok") => "grok",
+        Some("claude") => "claude",
+        Some(_) => return Err(Error::Invalid("adapter must be grok or claude".into())),
+    };
     let initial = if drop_reason.is_some() {
         ItemState::Dropped
     } else {
@@ -471,8 +479,8 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
         tx.execute(
             "INSERT INTO items (
                 id, title, body, source, external_id, repo, target_branch,
-                state, kind, drop_reason, link, plan_rev, summary, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, '', ?12, ?12)",
+                state, kind, drop_reason, link, adapter, plan_rev, summary, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, '', ?13, ?13)",
             params![
                 id,
                 title,
@@ -485,6 +493,7 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
                 raw.kind,
                 drop_reason,
                 raw.link,
+                adapter,
                 now
             ],
         )?;
@@ -3416,6 +3425,7 @@ mod tests {
             kind: "code".into(),
             drop_reason: None,
             link: None,
+            adapter: None,
         }
     }
 
@@ -3606,6 +3616,38 @@ mod tests {
                 .collect()
         };
         assert_eq!(kinds, vec!["create".to_string()]);
+    }
+
+    #[test]
+    fn create_stores_the_adapter_and_a_repeat_keeps_it() {
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.source = "teams".into();
+        raw.external_id = Some("m-9".into());
+        raw.adapter = Some("claude".into());
+        let id = create_item(&mut conn, raw.clone()).unwrap();
+        let stored = |conn: &Connection, id: &str| -> String {
+            conn.query_row(
+                "SELECT adapter FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(stored(&conn, &id), "claude");
+        raw.adapter = Some("grok".into());
+        raw.title = "A later title".into();
+        assert_eq!(create_item(&mut conn, raw).unwrap(), id);
+        assert_eq!(stored(&conn, &id), "claude");
+
+        let bare = create_item(&mut conn, intake(false)).unwrap();
+        assert_eq!(stored(&conn, &bare), "grok");
+        let mut bad = intake(false);
+        bad.adapter = Some("codex".into());
+        assert!(matches!(
+            create_item(&mut conn, bad),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[test]
