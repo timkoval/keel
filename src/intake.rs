@@ -115,8 +115,12 @@ pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSourc
     let herdr_bin = herdr::ensure_herdr_on_path()?;
     let _claude = crate::adapters::claude::ensure_claude_on_path()?;
     let agent = herdr::agent_name(&format!("intake-{}", source.name), "auto");
-    if herdr::agent_alive(&herdr_bin, &agent)? {
-        return Ok(());
+    // A finished session stays registered as `done` or `idle`. Leaving it
+    // would skip every later run and would also reuse that context.
+    match herdr::agent_presence(&herdr_bin, &agent)? {
+        herdr::AgentPresence::Busy => return Ok(()),
+        herdr::AgentPresence::Finished => herdr::close_agent(&herdr_bin, &agent)?,
+        herdr::AgentPresence::Absent => {}
     }
     mark_ran(db, &source.name)?;
     let cursor = stored_cursor(db, &source.name)?;
@@ -146,10 +150,13 @@ pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSourc
     );
     herdr::prompt_claude(&herdr_bin, &agent, &scratch, "auto", &prompt, &[])?;
     let text = wait_for_result(&herdr_bin, &agent, &output)?;
-    if let Some(next) = cursor_from_result(&text)? {
-        save_cursor(db, &source.name, &next)?;
+    let parsed = cursor_from_result(&text);
+    if let Ok(Some(next)) = &parsed {
+        save_cursor(db, &source.name, next)?;
     }
-    Ok(())
+    // Close even when the cursor is rejected, so the next interval can start.
+    herdr::close_agent(&herdr_bin, &agent)?;
+    parsed.map(|_| ())
 }
 
 fn due(db: &Mutex<Connection>, name: &str, every: Duration) -> Result<bool> {
