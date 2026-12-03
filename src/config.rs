@@ -16,7 +16,7 @@ pub struct IntakeSource {
     pub name: String,
     /// At least 60 seconds. The sweep checks more often than this.
     pub every: Duration,
-    /// Bundled skill name, such as `keel:teams-intake`.
+    /// `keel:<name>` or `<name>`. `<name>` is a directory under `plugin/skills` or `config_dir/skills`.
     pub skill: String,
 }
 
@@ -31,6 +31,8 @@ pub struct Config {
     pub db_path: PathBuf,
     pub docs_dir: PathBuf,
     pub publish_root: PathBuf,
+    /// `~/.config/keel`. A skill file here replaces the copy that ships with Keel.
+    pub config_dir: PathBuf,
     /// Enabled `[intake.<name>]` blocks. Empty means no triage runs.
     pub intakes: Vec<IntakeSource>,
 }
@@ -132,6 +134,11 @@ fn resolve(spec: Spec) -> Result<Config> {
         publish_root = path;
     }
     validate_profile(&profile)?;
+    let config_dir = spec
+        .xdg_config_home
+        .clone()
+        .unwrap_or_else(|| spec.home.join(".config"))
+        .join("keel");
     let data_root = spec
         .xdg_data_home
         .unwrap_or_else(|| spec.home.join(".local/share"));
@@ -151,6 +158,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         data_dir,
         runtime_dir,
         publish_root,
+        config_dir,
         intakes,
     })
 }
@@ -365,6 +373,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         db_path: data_dir.join("keel.db"),
         docs_dir: data_dir.join("docs"),
         publish_root: root.join("artifacts"),
+        config_dir: root.join("config"),
         intakes: Vec::new(),
     }
 }
@@ -415,6 +424,7 @@ mod tests {
         let mut spec = spec("/home/op");
         spec.xdg_data_home = Some(PathBuf::from("/data"));
         spec.xdg_runtime_dir = Some(PathBuf::from("/run/user/1"));
+        spec.xdg_config_home = Some(PathBuf::from("/cfg"));
         spec.profile = Some("work".into());
         spec.port = Some("8000".into());
         spec.publish_root = Some(PathBuf::from("/tmp/pub"));
@@ -427,6 +437,7 @@ mod tests {
         assert_eq!(cfg.lock_path, PathBuf::from("/data/keel/work/keel.lock"));
         assert_eq!(cfg.port, 8000);
         assert_eq!(cfg.publish_root, PathBuf::from("/tmp/pub"));
+        assert_eq!(cfg.config_dir, PathBuf::from("/cfg/keel"));
         assert_eq!(cfg.card_url("k_abc"), "http://127.0.0.1:8000/i/k_abc/card");
     }
 

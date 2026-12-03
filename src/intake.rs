@@ -14,13 +14,53 @@ use crate::config::{Config, IntakeSource};
 use crate::db::{Error, Result};
 use crate::herdr;
 
-const SKILL_TEAMS: &str = include_str!("../plugin/skills/teams-intake/SKILL.md");
+include!(concat!(env!("OUT_DIR"), "/bundled_skills.rs"));
 
-pub(crate) fn bundled_skill(name: &str) -> Option<&'static str> {
-    match name {
-        "keel:teams-intake" => Some(SKILL_TEAMS),
-        _ => None,
+const SKILL_MAX: usize = 256 * 1024;
+
+/// `keel:<name>` and `<name>` are the same directory. The name is one path segment.
+pub(crate) fn skill_id(skill: &str) -> Result<String> {
+    let name = skill.strip_prefix("keel:").unwrap_or(skill);
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if !ok {
+        return Err(Error::Invalid(format!(
+            "intake skill {skill:?} is not a name"
+        )));
     }
+    Ok(name.to_string())
+}
+
+/// A file at `config_dir/skills/<name>/SKILL.md` wins. Otherwise the copy shipped
+/// from `plugin/skills/<name>/SKILL.md` is used. An unknown name with no file is an error.
+pub(crate) fn load_skill(config_dir: &Path, skill: &str) -> Result<String> {
+    let name = skill_id(skill)?;
+    let path = config_dir.join("skills").join(&name).join("SKILL.md");
+    if path.is_file() {
+        return read_skill(&path);
+    }
+    BUNDLED
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, text)| (*text).to_string())
+        .ok_or_else(|| Error::Invalid(format!("unknown intake skill {skill}")))
+}
+
+fn read_skill(path: &Path) -> Result<String> {
+    let text = fs::read_to_string(path)?;
+    if text.len() > SKILL_MAX {
+        return Err(Error::Invalid("intake skill exceeds 256 KiB".into()));
+    }
+    if text.trim().is_empty() {
+        return Err(Error::Invalid(format!(
+            "intake skill {} is empty",
+            path.display()
+        )));
+    }
+    Ok(text)
 }
 
 pub(crate) fn build_prompt(
@@ -68,12 +108,7 @@ pub(crate) fn cursor_from_result(text: &str) -> Result<Option<String>> {
 }
 
 pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSource) -> Result<()> {
-    let Some(skill) = bundled_skill(&source.skill) else {
-        return Err(Error::Invalid(format!(
-            "unknown intake skill {}",
-            source.skill
-        )));
-    };
+    let skill = load_skill(&config.config_dir, &source.skill)?;
     if !due(db, &source.name, source.every)? {
         return Ok(());
     }
@@ -107,7 +142,7 @@ pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSourc
         &keel_bin,
         &config.profile,
         &source.skill,
-        skill,
+        &skill,
         &cursor,
         &output,
     );
@@ -215,10 +250,38 @@ mod tests {
             Some("2026-12-04T00:00:00Z")
         );
         assert!(cursor_from_result(r#"{"cursor":1}"#).is_err());
-        assert!(bundled_skill("keel:teams-intake")
-            .unwrap()
-            .contains("message id"));
-        assert!(bundled_skill("keel:nope").is_none());
+    }
+
+    #[test]
+    fn config_skill_replaces_the_shipped_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "keel-skill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shipped = load_skill(&root, "keel:teams-intake").unwrap();
+        assert!(shipped.contains("message id"));
+        assert_eq!(load_skill(&root, "teams-intake").unwrap(), shipped);
+        let dir = root.join("skills").join("teams-intake");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "custom repo map\n").unwrap();
+        assert_eq!(
+            load_skill(&root, "keel:teams-intake").unwrap(),
+            "custom repo map\n"
+        );
+        let extra = root.join("skills").join("slack-intake");
+        fs::create_dir_all(&extra).unwrap();
+        fs::write(extra.join("SKILL.md"), "slack rules\n").unwrap();
+        assert_eq!(load_skill(&root, "slack-intake").unwrap(), "slack rules\n");
+        assert!(load_skill(&root, "keel:missing").is_err());
+        assert!(load_skill(&root, "../teams-intake").is_err());
+        assert!(load_skill(&root, "keel:").is_err());
+        fs::write(dir.join("SKILL.md"), "   \n").unwrap();
+        assert!(load_skill(&root, "teams-intake").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

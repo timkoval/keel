@@ -901,6 +901,7 @@ mod tests {
             db_path: std::path::PathBuf::from("/tmp/keel-tui-unused/keel.db"),
             docs_dir: std::path::PathBuf::from("/tmp/keel-tui-unused/docs"),
             publish_root: std::path::PathBuf::from("/tmp/keel-tui-unused/artifacts"),
+            config_dir: std::path::PathBuf::from("/tmp/keel-tui-unused/config"),
             intakes: Vec::new(),
         };
         let err = run(&config).unwrap_err();

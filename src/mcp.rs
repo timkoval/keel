@@ -1179,6 +1179,7 @@ mod tests {
             db_path: PathBuf::from("/tmp/keel.db"),
             docs_dir: PathBuf::from("/tmp"),
             publish_root: PathBuf::from("/tmp"),
+            config_dir: PathBuf::from("/tmp"),
             intakes: Vec::new(),
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
