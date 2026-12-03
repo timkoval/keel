@@ -164,12 +164,11 @@ pub(crate) fn execute(
         state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, recorded)?;
         drop(conn);
     }
-    let _ = fs::create_dir_all(data_dir.join("results"));
     let cwd = launch
         .worktree
         .clone()
         .unwrap_or_else(|| data_dir.to_path_buf());
-    let output_path = data_dir.join("results").join(format!("{}.json", launch.id));
+    let output_path = claim::reset_result(data_dir, &launch.id, launch.role)?;
     let prompt = prompt_text(&launch.prompt_path, &output_path);
 
     let mut slot = Slot::default();
@@ -1287,6 +1286,7 @@ mod tests {
             turns: vec![],
             fixer: None,
             pr_url: None,
+            failures: vec![],
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));

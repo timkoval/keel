@@ -146,8 +146,7 @@ pub(crate) fn execute(
         let mut conn = lock_db(db)?;
         state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, &mode)?;
     }
-    let _ = fs::create_dir_all(data_dir.join("results"));
-    let output_path = data_dir.join("results").join(format!("{}.json", launch.id));
+    let output_path = claim::reset_result(data_dir, &launch.id, launch.role)?;
     let prompt = fs::read_to_string(&launch.prompt_path).unwrap_or_default();
     let commands = validation_commands(scope.validation_json.as_deref())?;
     let mut text = String::new();
@@ -1027,6 +1026,22 @@ mod tests {
         assert_eq!(read_trace(&dirty_trace).mode, "auto");
         assert_primary(&repo, &head);
 
+        let results = cfg.data_dir.join("results");
+        let implement_path = results.join(format!("{}.implement.json", walk.id));
+        let implement_body = fs::read_to_string(&implement_path).unwrap();
+        assert!(implement_body.contains("from claude"), "{implement_body}");
+        // The old shared path and a previous review of this job must not be
+        // submitted. The launcher deletes only this role's file, then waits.
+        fs::write(
+            results.join(format!("{}.json", walk.id)),
+            r#"{"role":"implement","summary":"shared-path"}"#,
+        )
+        .unwrap();
+        fs::write(
+            results.join(format!("{}.review.json", walk.id)),
+            r#"{"role":"implement","summary":"stale-review"}"#,
+        )
+        .unwrap();
         std::env::set_var("KEEL_CLAUDE_FAKE", "review");
         let review_trace = _rm.0.join("review.trace");
         std::env::set_var("KEEL_CLAUDE_TRACE", &review_trace);
@@ -1101,7 +1116,19 @@ mod tests {
             )
             .unwrap();
         let review_value: Value = serde_json::from_str(&review_json).unwrap();
-        assert!(review_value.as_object().is_some());
+        assert_eq!(
+            review_value.get("verdict").and_then(Value::as_str),
+            Some("comments")
+        );
+        assert!(!review_json.contains("shared-path"), "{review_json}");
+        assert!(!review_json.contains("stale-review"), "{review_json}");
+        assert!(review_seen
+            .message
+            .contains(&format!("{}.review.json", walk.id)));
+        assert!(!review_seen
+            .message
+            .contains(&format!("results/{}.json", walk.id)));
+        assert_eq!(fs::read_to_string(&implement_path).unwrap(), implement_body);
         assert_primary(&repo, &head);
         drop(running);
     }
@@ -1528,6 +1555,10 @@ case "$1 $2" in
     out=${msg#*"$prefix"}
     out=${out%%.json*}
     out=$out.json
+    if [ -e "$out" ]; then
+      echo 'result already exists' >&2
+      exit 4
+    fi
     case "$fake" in
       review)
         printf '%s\n' '{"verdict":"comments","summary":"read the diff"}' > "$out"

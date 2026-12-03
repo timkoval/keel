@@ -953,6 +953,28 @@ impl Drop for PartialTree {
     }
 }
 
+/// One file per id and role. Plan/revise, implement/review, and
+/// resolve/resolve-review used to share `<id>.json`, so the next role
+/// submitted the previous role's document as soon as that file was readable.
+pub(crate) fn result_path(data_dir: &Path, id: &str, role: Role) -> PathBuf {
+    data_dir
+        .join("results")
+        .join(format!("{}.{}.json", id, role.as_str()))
+}
+
+/// Drop this role's previous result before the worker is prompted.
+/// A file left from the last run of the same role would be read as done.
+pub(crate) fn reset_result(data_dir: &Path, id: &str, role: Role) -> Result<PathBuf> {
+    fs::create_dir_all(data_dir.join("results"))?;
+    let path = result_path(data_dir, id, role);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(path)
+}
+
 /// The integrate checkout already exists. Resolve works in it and must not
 /// delete it. The reviewer gets a detached copy that release removes.
 fn prepare_resolution(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> Result<Prepared> {
@@ -979,7 +1001,7 @@ fn prepare_resolution(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) ->
         )));
     }
     let prompt_path = data_dir.join("prompts").join(format!("{}.txt", facts.id));
-    let output_path = data_dir.join("results").join(format!("{}.json", facts.id));
+    let output_path = result_path(data_dir, &facts.id, facts.role);
     let mut partial = PartialTree {
         repo: repo.clone(),
         worktree: None,
@@ -1048,7 +1070,7 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
         return Err(Error::Invalid("id is not a path segment".into()));
     }
     let prompt_path = data_dir.join("prompts").join(format!("{}.txt", facts.id));
-    let output_path = data_dir.join("results").join(format!("{}.json", facts.id));
+    let output_path = result_path(data_dir, &facts.id, facts.role);
     let repo = match facts
         .repo
         .as_ref()
@@ -1800,6 +1822,26 @@ mod tests {
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn result_path_is_per_role_and_reset_drops_only_that_file() {
+        let dir = scratch_dir();
+        let implement = result_path(&dir, "k_job", Role::Implement);
+        let review = result_path(&dir, "k_job", Role::Review);
+        assert!(implement.ends_with("results/k_job.implement.json"));
+        assert!(review.ends_with("results/k_job.review.json"));
+        fs::create_dir_all(implement.parent().unwrap()).unwrap();
+        fs::write(&implement, "impl").unwrap();
+        fs::write(&review, "old review").unwrap();
+        let shared = dir.join("results").join("k_job.json");
+        fs::write(&shared, "shared").unwrap();
+        let got = reset_result(&dir, "k_job", Role::Review).unwrap();
+        assert_eq!(got, review);
+        assert!(!review.exists());
+        assert_eq!(fs::read_to_string(&implement).unwrap(), "impl");
+        assert_eq!(fs::read_to_string(&shared).unwrap(), "shared");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
