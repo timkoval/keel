@@ -901,6 +901,7 @@ mod tests {
             db_path: std::path::PathBuf::from("/tmp/keel-tui-unused/keel.db"),
             docs_dir: std::path::PathBuf::from("/tmp/keel-tui-unused/docs"),
             publish_root: std::path::PathBuf::from("/tmp/keel-tui-unused/artifacts"),
+            intakes: Vec::new(),
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");

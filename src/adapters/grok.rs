@@ -153,9 +153,13 @@ pub(crate) fn execute(
         secret.as_bytes(),
     )?;
     let mode = match launch.role {
-        Role::Implement | Role::Review | Role::Revise | Role::Resolve | Role::ResolveReview => {
-            "auto"
-        }
+        Role::Implement
+        | Role::Review
+        | Role::Revise
+        | Role::Resolve
+        | Role::ResolveReview
+        | Role::Prepare
+        | Role::Apply => "auto",
         Role::Plan => "default",
     };
     if launch.target == Target::Job {
@@ -1287,6 +1291,10 @@ mod tests {
             fixer: None,
             pr_url: None,
             failures: vec![],
+            kind: "code".into(),
+            diff: None,
+            link: None,
+            drop_reason: None,
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));

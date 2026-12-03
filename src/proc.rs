@@ -419,6 +419,9 @@ mod tests {
                     body: "body".into(),
                     repo: Some(repo),
                     target_branch: Some("main".into()),
+                    kind: "code".into(),
+                    drop_reason: None,
+                    link: None,
                 },
             )
             .unwrap()
@@ -647,6 +650,9 @@ mod tests {
                     body: "body".into(),
                     repo: None,
                     target_branch: None,
+                    kind: "code".into(),
+                    drop_reason: None,
+                    link: None,
                 },
             )
             .unwrap()

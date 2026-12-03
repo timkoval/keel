@@ -147,6 +147,16 @@ pub(crate) fn execute(
         state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, &mode)?;
     }
     let output_path = claim::reset_result(data_dir, &launch.id, launch.role)?;
+    let allowed = match launch.role {
+        Role::Prepare | Role::Apply => {
+            let tools = state::plan_tools(scope.plan_json.as_deref().unwrap_or("{}"))?;
+            if tools.is_empty() {
+                return Err(Error::Invalid("ops plan must name tools".into()));
+            }
+            tools
+        }
+        _ => Vec::new(),
+    };
     let prompt = fs::read_to_string(&launch.prompt_path).unwrap_or_default();
     let commands = validation_commands(scope.validation_json.as_deref())?;
     let mut text = String::new();
@@ -176,7 +186,7 @@ pub(crate) fn execute(
         },
         &mode,
     );
-    crate::herdr::prompt_claude(&herdr_bin, &agent, &cwd, &mode, &text)?;
+    crate::herdr::prompt_claude(&herdr_bin, &agent, &cwd, &mode, &text, &allowed)?;
     let stop = Arc::new(AtomicBool::new(false));
     let output = thread::scope(|scope| {
         let flag = Arc::clone(&stop);
@@ -210,6 +220,8 @@ pub(crate) fn mode_from_plan(role: Role, plan_json: Option<&str>) -> Result<Stri
     let override_mode = item_permission_override(plan_json)?;
     match role {
         Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => Ok("plan".into()),
+        // Named tools are the gate. A plan-mode session could not run them.
+        Role::Prepare | Role::Apply => Ok("auto".into()),
         Role::Implement | Role::Resolve => match override_mode.as_deref() {
             None => Ok("auto".into()),
             Some(mode) if matches!(mode, "plan" | "auto" | "acceptEdits") => Ok(mode.into()),
@@ -221,13 +233,14 @@ pub(crate) fn mode_from_plan(role: Role, plan_json: Option<&str>) -> Result<Stri
 pub(crate) fn tools_for(role: Role) -> &'static [&'static str] {
     match role {
         Role::Implement | Role::Resolve => IMPLEMENT_TOOLS,
+        Role::Prepare | Role::Apply => &[],
         Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => READ_ONLY_TOOLS,
     }
 }
 
 fn actions_for(role: Role) -> &'static [&'static str] {
     match role {
-        Role::Implement | Role::Resolve => &["push", "deploy"],
+        Role::Implement | Role::Resolve | Role::Prepare | Role::Apply => &["push", "deploy"],
         Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => {
             &["push", "deploy", "commit"]
         }

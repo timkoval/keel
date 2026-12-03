@@ -12,9 +12,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (4, include_str!("../migrations/004_merge_resolve.sql")),
     (5, include_str!("../migrations/005_pr_url.sql")),
     (6, include_str!("../migrations/006_adapter.sql")),
+    (7, include_str!("../migrations/007_ops_intake.sql")),
 ];
 
-pub(crate) const USER_VERSION: i32 = 6;
+pub(crate) const USER_VERSION: i32 = 7;
 
 const LATEST: i32 = USER_VERSION;
 

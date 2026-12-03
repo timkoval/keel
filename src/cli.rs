@@ -129,7 +129,7 @@ usage:
   keel status
   keel doctor
   keel tui
-  keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] TITLE
+  keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] TITLE
   keel inbox
   keel list [--state STATE]
   keel show ID
@@ -137,8 +137,8 @@ usage:
   keel url --board
   keel open ID
   keel open --board
-  keel claim ID --role plan|revise|implement|review
-  keel run ID --role plan|revise|implement|review [--adapter fake|grok|claude]
+  keel claim ID --role plan|revise|implement|review|prepare|apply
+  keel run ID --role plan|revise|implement|review|prepare|apply [--adapter fake|grok|claude]
   keel permit ID [--once|--deny|--always]
   keel heartbeat ID --token TOKEN
   keel release ID [--force]
@@ -208,12 +208,18 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
     let mut branch = None;
     let mut body = None;
     let mut adapter = None;
+    let mut source = None;
+    let mut external_id = None;
+    let mut kind = None;
+    let mut drop_reason = None;
+    let mut link = None;
     let mut title = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
-            "--repo" | "--branch" | "--body" | "--adapter" => {
+            "--repo" | "--branch" | "--body" | "--adapter" | "--source" | "--external-id"
+            | "--kind" | "--drop" | "--link" => {
                 let flag = arg.as_str();
                 i += 1;
                 let value = args
@@ -223,6 +229,11 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
                     "--repo" => repo = Some(value.clone()),
                     "--branch" => branch = Some(value.clone()),
                     "--adapter" => adapter = Some(value.clone()),
+                    "--source" => source = Some(value.clone()),
+                    "--external-id" => external_id = Some(value.clone()),
+                    "--kind" => kind = Some(value.clone()),
+                    "--drop" => drop_reason = Some(value.clone()),
+                    "--link" => link = Some(value.clone()),
                     _ => body = Some(value.clone()),
                 }
             }
@@ -230,6 +241,13 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
             s if s.starts_with("--branch=") => branch = Some(s["--branch=".len()..].to_string()),
             s if s.starts_with("--body=") => body = Some(s["--body=".len()..].to_string()),
             s if s.starts_with("--adapter=") => adapter = Some(s["--adapter=".len()..].to_string()),
+            s if s.starts_with("--source=") => source = Some(s["--source=".len()..].to_string()),
+            s if s.starts_with("--external-id=") => {
+                external_id = Some(s["--external-id=".len()..].to_string())
+            }
+            s if s.starts_with("--kind=") => kind = Some(s["--kind=".len()..].to_string()),
+            s if s.starts_with("--drop=") => drop_reason = Some(s["--drop=".len()..].to_string()),
+            s if s.starts_with("--link=") => link = Some(s["--link=".len()..].to_string()),
             s if s.starts_with('-') => {
                 return Err(Error::Invalid(format!("unknown flag {s}")));
             }
@@ -249,12 +267,16 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
         None => read_stdin_body()?,
     };
     let payload = json!({
-        "source": "cli",
+        "source": source.unwrap_or_else(|| "cli".into()),
+        "external_id": external_id,
         "title": title,
         "body": body,
         "repo": repo,
         "target_branch": branch,
         "adapter": adapter,
+        "kind": kind.unwrap_or_else(|| "code".into()),
+        "drop_reason": drop_reason,
+        "link": link,
     });
     let created = daemon_json(
         config,
@@ -674,7 +696,9 @@ fn claim_path(role: crate::state::Role, kind: &str, full_id: &str) -> Result<Str
             crate::state::Role::Plan
                 | crate::state::Role::Revise
                 | crate::state::Role::Resolve
-                | crate::state::Role::ResolveReview,
+                | crate::state::Role::ResolveReview
+                | crate::state::Role::Prepare
+                | crate::state::Role::Apply,
             "item"
         ) | (
             crate::state::Role::Implement | crate::state::Role::Review,
@@ -1303,6 +1327,15 @@ pub(crate) fn render_show(item: &Value) -> String {
     push_line(&mut out, "id", text(item, "id"));
     push_line(&mut out, "state", text(item, "state"));
     push_line(&mut out, "source", text(item, "source"));
+    if !text(item, "kind").is_empty() && text(item, "kind") != "code" {
+        push_line(&mut out, "kind", text(item, "kind"));
+    }
+    if !text(item, "link").is_empty() {
+        push_line(&mut out, "link", text(item, "link"));
+    }
+    if !text(item, "drop_reason").is_empty() {
+        push_line(&mut out, "skipped", text(item, "drop_reason"));
+    }
     push_line(&mut out, "title", text(item, "title"));
     let repo = dash(item.get("repo"));
     let branch = dash(item.get("target_branch"));
