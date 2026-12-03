@@ -120,10 +120,8 @@ pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSourc
     }
     mark_ran(db, &source.name)?;
     let cursor = stored_cursor(db, &source.name)?;
-    let scratch = config
-        .data_dir
-        .join("scratch")
-        .join(format!("intake-{}", source.name));
+    let scratch =
+        crate::config::scratch_dir(&config.work_root).join(format!("intake-{}", source.name));
     fs::create_dir_all(&scratch)?;
     let output = config
         .data_dir

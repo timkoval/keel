@@ -895,6 +895,7 @@ mod tests {
             profile: "default".into(),
             port: 7431,
             data_dir: std::path::PathBuf::from("/tmp/keel-tui-unused"),
+            work_root: std::path::PathBuf::from("/tmp/keel-tui-unused"),
             runtime_dir: std::path::PathBuf::from("/tmp/keel-tui-unused"),
             socket_path: std::path::PathBuf::from("/tmp/keel-tui-unused/keel.sock"),
             lock_path: std::path::PathBuf::from("/tmp/keel-tui-unused/keel.lock"),

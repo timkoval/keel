@@ -1033,6 +1033,7 @@ mod tests {
             Target::Job,
             "j_child",
             &setup.root,
+            &setup.root,
             SpawnFailure {
                 error: Error::Invalid("attach failed".into()),
                 group_live: true,
@@ -1055,6 +1056,7 @@ mod tests {
             &setup.db,
             Target::Job,
             "j_child",
+            &setup.root,
             &setup.root,
             SpawnFailure {
                 error: Error::Invalid("never started".into()),

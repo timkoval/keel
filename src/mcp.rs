@@ -1173,6 +1173,7 @@ mod tests {
             profile: "default".into(),
             port: 1,
             data_dir: PathBuf::from("/tmp"),
+            work_root: PathBuf::from("/tmp"),
             runtime_dir: PathBuf::from("/tmp"),
             socket_path: PathBuf::from("/tmp/keel.sock"),
             lock_path: PathBuf::from("/tmp/keel.lock"),
