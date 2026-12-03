@@ -36,6 +36,29 @@ pub(crate) fn snapshot(repo: &Path) -> Result<PrimarySnapshot> {
     })
 }
 
+/// The main checkout Claude asks to trust. `show-toplevel` on a linked worktree
+/// is that worktree, not the repository the dialog names.
+pub(crate) fn repository_root(repo: &Path) -> Result<PathBuf> {
+    let common = git_text(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = PathBuf::from(common.trim());
+    if common.file_name().and_then(|name| name.to_str()) == Some(".git") {
+        if let Some(parent) = common.parent() {
+            if parent != Path::new("") {
+                return Ok(parent.to_path_buf());
+            }
+        }
+    }
+    let top = git_text(repo, &["rev-parse", "--show-toplevel"])?;
+    let top = PathBuf::from(top.trim());
+    if top.as_os_str().is_empty() {
+        return Err(Error::Invalid("git toplevel is empty".into()));
+    }
+    Ok(top)
+}
+
 pub(crate) fn rev_parse(repo: &Path, rev: &str) -> Result<String> {
     check_rev(rev)?;
     let text = git_text(repo, &["rev-parse", "--verify", rev])?;

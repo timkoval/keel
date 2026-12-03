@@ -1,7 +1,7 @@
 //! Profile paths and the document port. The CLI and the daemon share one resolution
 //! so a command and the `keel serve` it starts cannot point at different files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ pub struct IntakeSource {
     pub skill: String,
     /// Worker for items filed with `--source <name>`. `None` uses `default_adapter`.
     pub adapter: Option<String>,
+    /// When true, an inbox item from this source is claimed for `plan`.
+    pub auto_plan: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +46,9 @@ pub struct Config {
     /// Set on every `[intake.<name>]` that names an adapter, including disabled ones.
     /// Keyed by the block name, which is the item source.
     pub source_adapters: BTreeMap<String, String>,
+    /// Sources whose inbox items start `plan` on their own. Includes a disabled
+    /// block, so turning scheduling off does not leave those cards in the inbox.
+    pub auto_plan: BTreeSet<String>,
     /// Used by `keel add` when the flag and the source block are both unset.
     /// `None` leaves the column on Grok.
     pub default_adapter: Option<String>,
@@ -127,6 +132,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut publish_root = spec.home.join("agent-artifacts/local/artifacts");
     let mut intakes = Vec::new();
     let mut source_adapters = BTreeMap::new();
+    let mut auto_plan = BTreeSet::new();
     let mut default_adapter = None;
     let mut work_root_raw = None;
     if let Some(path) = file_path {
@@ -152,6 +158,7 @@ fn resolve(spec: Spec) -> Result<Config> {
                 }
                 intakes = parsed.intakes;
                 source_adapters = parsed.source_adapters;
+                auto_plan = parsed.auto_plan;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
             Err(err) => return Err(err.into()),
@@ -199,6 +206,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         config_dir,
         intakes,
         source_adapters,
+        auto_plan,
         default_adapter,
     })
 }
@@ -301,6 +309,7 @@ struct ParsedConfig {
     keys: BTreeMap<String, String>,
     intakes: Vec<IntakeSource>,
     source_adapters: BTreeMap<String, String>,
+    auto_plan: BTreeSet<String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -345,6 +354,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     }
     let mut parsed = Vec::new();
     let mut source_adapters = BTreeMap::new();
+    let mut auto_plan = BTreeSet::new();
     for (name, table) in intakes {
         let enabled = table.get("enabled").map(String::as_str).unwrap_or("false");
         if enabled != "true" && enabled != "false" {
@@ -362,6 +372,18 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         if let Some(adapter) = adapter.clone() {
             source_adapters.insert(name.clone(), adapter);
         }
+        let plans = match table.get("auto_plan") {
+            None => false,
+            Some(value) if value == "true" || value == "false" => value == "true",
+            Some(_) => {
+                return Err(Error::Invalid(format!(
+                    "intake.{name}.auto_plan must be true or false"
+                )));
+            }
+        };
+        if plans {
+            auto_plan.insert(name.clone());
+        }
         if enabled != "true" {
             continue;
         }
@@ -377,12 +399,14 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             every: parse_every(every)?,
             skill: skill.clone(),
             adapter,
+            auto_plan: plans,
         });
     }
     Ok(ParsedConfig {
         keys,
         intakes: parsed,
         source_adapters,
+        auto_plan,
     })
 }
 
@@ -499,6 +523,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         config_dir: root.join("config"),
         intakes: Vec::new(),
         source_adapters: BTreeMap::new(),
+        auto_plan: BTreeSet::new(),
         default_adapter: None,
     }
 }
@@ -638,6 +663,8 @@ skill = \"keel:teams-intake\"
         assert_eq!(parsed.intakes[0].name, "teams");
         assert_eq!(parsed.intakes[0].every, Duration::from_secs(15 * 60));
         assert_eq!(parsed.intakes[0].skill, "keel:teams-intake");
+        assert!(!parsed.intakes[0].auto_plan);
+        assert!(parsed.auto_plan.is_empty());
         assert!(
             parse_config("[intake.teams]\nenabled = true\nevery = \"30s\"\nskill = \"x\"\n")
                 .is_err()
@@ -670,9 +697,11 @@ enabled = true
 every = \"15m\"
 skill = \"keel:teams-intake\"
 adapter = \"claude\"
+auto_plan = true
 [intake.paused]
 enabled = false
 adapter = \"claude\"
+auto_plan = true
 [intake.plain]
 enabled = false
 ",
@@ -685,6 +714,10 @@ enabled = false
         assert_eq!(cfg.intakes.len(), 1);
         assert_eq!(cfg.intakes[0].name, "teams");
         assert_eq!(cfg.intakes[0].adapter.as_deref(), Some("claude"));
+        assert!(cfg.intakes[0].auto_plan);
+        assert!(cfg.auto_plan.contains("teams"));
+        assert!(cfg.auto_plan.contains("paused"));
+        assert!(!cfg.auto_plan.contains("plain"));
         assert!(!cfg.intakes.iter().any(|source| source.name == "paused"));
         assert_eq!(
             cfg.item_adapter("teams", Some("grok")).unwrap().as_deref(),
@@ -708,6 +741,7 @@ enabled = false
         );
         assert!(cfg.item_adapter("teams", Some("codex")).is_err());
         assert!(parse_config("[intake.paused]\nenabled = false\nadapter = \"codex\"\n").is_err());
+        assert!(parse_config("[intake.paused]\nenabled = false\nauto_plan = \"yes\"\n").is_err());
 
         fs::write(
             dir.join("cfg/keel/config.toml"),

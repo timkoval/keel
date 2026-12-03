@@ -1183,6 +1183,7 @@ mod tests {
             config_dir: PathBuf::from("/tmp"),
             intakes: Vec::new(),
             source_adapters: std::collections::BTreeMap::new(),
+            auto_plan: std::collections::BTreeSet::new(),
             default_adapter: None,
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);

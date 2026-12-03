@@ -912,6 +912,28 @@ fn reject_note(conn: &Connection, item_id: &str) -> Result<Option<String>> {
     Ok(note.flatten().filter(|text| !text.is_empty()))
 }
 
+fn prepare_plan_scratch(
+    data_dir: &Path,
+    work_root: &Path,
+    facts: &Facts,
+    prompt_path: &Path,
+    output_path: &Path,
+) -> Result<Prepared> {
+    let scratch = crate::config::scratch_dir(work_root)
+        .join(&facts.item_id)
+        .join(facts.role.as_str());
+    fs::create_dir_all(&scratch)?;
+    let text = build_prompt(facts, data_dir, output_path, None, false, None);
+    write_prompt(prompt_path, &text)?;
+    Ok(prepared(
+        facts,
+        Some(scratch),
+        prompt_path.to_path_buf(),
+        None,
+        None,
+    ))
+}
+
 fn prepare_scratch(
     data_dir: &Path,
     work_root: &Path,
@@ -1196,9 +1218,10 @@ fn prepare_workspace(
             ) {
                 return Err(Error::Invalid("repo is unset".into()));
             }
-            let text = build_prompt(facts, data_dir, &output_path, None, false, None);
-            write_prompt(&prompt_path, &text)?;
-            return Ok(prepared(facts, None, prompt_path, None, None));
+            // Plan and revise have no checkout to detach. The scratch directory
+            // is the cwd, the same place prepare and apply already use. It is
+            // not a git worktree, so release does not remove it.
+            return prepare_plan_scratch(data_dir, work_root, facts, &prompt_path, &output_path);
         }
     };
 
@@ -2014,6 +2037,56 @@ mod tests {
         assert_eq!(fs::read_to_string(&implement).unwrap(), "impl");
         assert_eq!(fs::read_to_string(&shared).unwrap(), "shared");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ops_plan_and_revise_run_in_scratch_instead_of_refusing() {
+        let root = scratch_dir();
+        let db = Mutex::new(open_in_memory().unwrap());
+        let mut raw = intake();
+        raw.kind = "ops".into();
+        let id = {
+            let mut conn = db.lock().unwrap();
+            state::create_item(&mut conn, raw).unwrap()
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &plan_input(), &root).unwrap();
+        let plan_dir = root.join("scratch").join(&id).join("plan");
+        assert_eq!(prepared.worktree.as_deref(), Some(plan_dir.as_path()));
+        assert!(plan_dir.is_dir());
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains("This item is ops"), "{prompt}");
+        let state_name: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_name, "planning");
+        let released = release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+        assert_eq!(released, "inbox");
+        assert!(plan_dir.is_dir());
+
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE items SET state = 'revision_requested' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        let revise = ClaimInput {
+            role: Role::Revise,
+            adapter: Some("cli".into()),
+            worker_id: None,
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &revise, &root).unwrap();
+        let revise_dir = root.join("scratch").join(&id).join("revise");
+        assert_eq!(prepared.worktree.as_deref(), Some(revise_dir.as_path()));
+        assert!(revise_dir.is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
