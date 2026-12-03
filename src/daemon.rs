@@ -1428,34 +1428,42 @@ fn wants_auto_implement(conn: &Connection, id: &str) -> Result<bool> {
     if item_state != "awaiting_implementation" && item_state != "implementing" {
         return Ok(false);
     }
-    let trigger = conn
-        .query_row(
-            "SELECT MAX(at) FROM (
-                SELECT e.at AS at FROM events e
-                JOIN jobs j ON j.item_id = e.item_id
-                WHERE j.id = ?1 AND e.kind = 'approve'
-                UNION ALL
-                SELECT at FROM events
-                WHERE job_id = ?1 AND kind IN ('reject', 'retry')
-             )",
-            params![id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    let Some(trigger_at) = trigger else {
+    let trigger = latest_event(
+        conn,
+        "SELECT at, id FROM (
+            SELECT e.at AS at, e.id AS id FROM events e
+            JOIN jobs j ON j.item_id = e.item_id
+            WHERE j.id = ?1 AND e.kind = 'approve'
+            UNION ALL
+            SELECT at, id FROM events
+            WHERE job_id = ?1 AND kind IN ('reject', 'retry')
+         ) ORDER BY at DESC, id DESC LIMIT 1",
+        id,
+    )?;
+    let Some((trigger_at, trigger_id)) = trigger else {
         return Ok(false);
     };
-    let claimed_at = conn
-        .query_row(
-            "SELECT MAX(at) FROM events
-             WHERE job_id = ?1 AND kind = 'claim' AND detail = 'implement'",
-            params![id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    Ok(claimed_at.is_none_or(|at| trigger_at > at))
+    // A claim, or a handoff that died before the agent did any work, is newer
+    // than approve until a person retries. Same-second rows compare by id.
+    let blocker = latest_event(
+        conn,
+        "SELECT at, id FROM events
+         WHERE job_id = ?1 AND (
+            (kind = 'claim' AND detail = 'implement')
+            OR kind IN ('fail_clean', 'fail_dirty')
+         )
+         ORDER BY at DESC, id DESC LIMIT 1",
+        id,
+    )?;
+    Ok(blocker.is_none_or(|(at, event_id)| {
+        trigger_at > at || (trigger_at == at && trigger_id > event_id)
+    }))
+}
+
+fn latest_event(conn: &Connection, sql: &str, id: &str) -> Result<Option<(String, i64)>> {
+    conn.query_row(sql, params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(Error::from)
 }
 
 /// One item per repo, then each repo's oldest conflict. A conflict blocks only
@@ -2041,16 +2049,13 @@ fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role)
         let Ok(conn) = lock_db(&shared.db) else {
             return;
         };
-        match state::worker_adapter(&conn, target == Target::Job, id) {
-            Ok(adapter) => adapter,
-            Err(err) => {
-                note_log(
-                    &shared.config.data_dir,
-                    id,
-                    &format!("auto {}: {err}", role.as_str()),
-                );
-                return;
-            }
+        state::worker_adapter(&conn, target == Target::Job, id)
+    };
+    let adapter = match adapter {
+        Ok(adapter) => adapter,
+        Err(err) => {
+            record_handoff_failure(shared, target, id, role, &err);
+            return;
         }
     };
     let ready = if adapter == "claude" {
@@ -2061,11 +2066,7 @@ fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role)
         grok::ensure_grok_on_path().map(|_| ())
     };
     if let Err(err) = ready {
-        note_log(
-            &shared.config.data_dir,
-            id,
-            &format!("auto {}: {err}", role.as_str()),
-        );
+        record_handoff_failure(shared, target, id, role, &err);
         return;
     }
     let input = claim::ClaimInput {
@@ -2077,11 +2078,39 @@ fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role)
     match claim::claim_and_prepare(&shared.db, target, id, &input, &shared.config.data_dir) {
         Ok(prepared) if adapter == "claude" => launch_claude(Arc::clone(shared), &prepared),
         Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
-        Err(err) => note_log(
+        Err(err) => record_handoff_failure(shared, target, id, role, &err),
+    }
+}
+
+/// A handoff that never claimed the job still has to stay stopped. The lease
+/// cap is the exception: the sweep tries again when a slot frees.
+fn record_handoff_failure(
+    shared: &Shared,
+    target: Target,
+    id: &str,
+    role: state::Role,
+    err: &Error,
+) {
+    note_log(
+        &shared.config.data_dir,
+        id,
+        &format!("auto {}: {err}", role.as_str()),
+    );
+    if target != Target::Job || role != state::Role::Implement {
+        return;
+    }
+    if err.to_string().contains("lease cap") {
+        return;
+    }
+    let Ok(mut conn) = lock_db(&shared.db) else {
+        return;
+    };
+    if let Err(record) = state::note_implement_failure(&mut conn, id, &err.to_string()) {
+        note_log(
             &shared.config.data_dir,
             id,
-            &format!("auto {}: {err}", role.as_str()),
-        ),
+            &format!("auto {}: {record}", role.as_str()),
+        );
     }
 }
 
@@ -2580,8 +2609,9 @@ fn finish_worker(
             return;
         }
         // A crash after the commit still counts. Local noise is restored first.
+        let reason = err.to_string();
         if launch.role == state::Role::Implement {
-            match settle_implement(shared, launch) {
+            match settle_implement(shared, launch, Some(&reason)) {
                 Ok(true) => {
                     maybe_auto_review(shared, &launch.id);
                     return;
@@ -2594,7 +2624,7 @@ fn finish_worker(
                 ),
             }
         }
-        let _ = abandon_worker(shared, launch, &err.to_string());
+        let _ = abandon_worker(shared, launch, &reason);
     }
 }
 
@@ -2659,7 +2689,7 @@ fn apply_outcome(
             }
             Ok(())
         }
-        state::Role::Implement => settle_implement(shared, launch).map(|_| ()),
+        state::Role::Implement => settle_implement(shared, launch, None).map(|_| ()),
         state::Role::Review => {
             let document = output.ok_or_else(|| {
                 Error::Invalid(format!("{} did not write a review", launch.adapter))
@@ -2761,7 +2791,7 @@ struct ImplementFacts {
 }
 
 /// `Ok(true)` when the commit was submitted. Local-only dirt is restored first.
-fn settle_implement(shared: &Shared, launch: &WorkerLaunch) -> Result<bool> {
+fn settle_implement(shared: &Shared, launch: &WorkerLaunch, reason: Option<&str>) -> Result<bool> {
     if let Some(path) = launch.worktree.as_ref() {
         if let Err(err) = crate::git::restore_local_noise(path) {
             note_log(
@@ -2783,7 +2813,13 @@ fn settle_implement(shared: &Shared, launch: &WorkerLaunch) -> Result<bool> {
             facts.tree,
         )?;
     } else {
-        state::fail_implement(&mut conn, &launch.id, &launch.token, !facts.tree.clean)?;
+        state::fail_implement(
+            &mut conn,
+            &launch.id,
+            &launch.token,
+            !facts.tree.clean,
+            reason,
+        )?;
     }
     Ok(submitted)
 }
@@ -2840,7 +2876,8 @@ fn abandon_worker(shared: &Shared, launch: &WorkerLaunch, reason: &str) -> Resul
             .map(|snap| !snap.porcelain.is_empty())
             .unwrap_or(false);
         let mut conn = lock_db(&shared.db)?;
-        if state::fail_implement(&mut conn, &launch.id, &launch.token, dirty).is_ok() {
+        if state::fail_implement(&mut conn, &launch.id, &launch.token, dirty, Some(reason)).is_ok()
+        {
             return Ok(());
         }
     }
@@ -2855,18 +2892,24 @@ fn abandon_worker(shared: &Shared, launch: &WorkerLaunch, reason: &str) -> Resul
 }
 
 fn note_log(data_dir: &Path, id: &str, line: &str) {
-    if !render::safe_id(id) {
-        return;
+    let logs = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    if render::safe_id(id) {
+        append_log(&logs.join(format!("{id}.log")), line);
     }
-    let path = data_dir.join("logs").join(format!("{id}.log"));
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    append_log(&logs.join("daemon.log"), &format!("{id} {line}"));
+}
+
+fn append_log(path: &Path, line: &str) {
+    let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-    {
-        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
-        let _ = std::io::Write::write_all(&mut file, b"\n");
-    }
+    else {
+        return;
+    };
+    let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+    let _ = std::io::Write::write_all(&mut file, b"\n");
 }
 
 fn snapshot_json(snapshot: Option<&crate::git::PrimarySnapshot>) -> Value {
@@ -3124,6 +3167,7 @@ fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<
             review_url: reviewed.then(|| config.review_url(item_id, &id)),
             accept_path: (approved && !risk).then(|| format!("/i/{item_id}/jobs/{id}/accept")),
             fix_path: fixable.then(|| format!("/i/{item_id}/jobs/{id}/fix")),
+            failure: None,
         })
     })?;
     let mut jobs = Vec::new();
@@ -3138,8 +3182,47 @@ fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<
         if parents.iter().any(|parent| parent == &job.id) {
             job.container = true;
         }
+        job.failure = job_failure(conn, &job.id)?;
     }
     Ok(jobs)
+}
+
+fn load_card_failures(conn: &Connection, item_id: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt =
+        conn.prepare("SELECT id, title FROM jobs WHERE item_id = ?1 ORDER BY ord, id")?;
+    let rows = stmt.query_map(params![item_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut failures = Vec::new();
+    for row in rows {
+        let (id, title) = row?;
+        if let Some(reason) = job_failure(conn, &id)? {
+            failures.push((title, reason));
+        }
+    }
+    Ok(failures)
+}
+
+/// The handoff error, when that failure is still the latest thing that happened.
+fn job_failure(conn: &Connection, job_id: &str) -> Result<Option<String>> {
+    let row = conn
+        .query_row(
+            "SELECT kind, detail FROM events
+             WHERE job_id = ?1 AND kind IN (
+                'fail_clean', 'fail_dirty', 'retry', 'submit_implement', 'claim'
+             )
+             ORDER BY at DESC, id DESC LIMIT 1",
+            params![job_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((kind, detail)) = row else {
+        return Ok(None);
+    };
+    if kind != "fail_clean" && kind != "fail_dirty" {
+        return Ok(None);
+    }
+    Ok(detail.filter(|text| !text.is_empty() && text != "dirty" && text != "local noise"))
 }
 
 fn load_latest_note(conn: &Connection, item_id: &str) -> Result<Option<String>> {
@@ -3263,6 +3346,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     turns: Vec::new(),
                     fixer: None,
                     pr_url: row.get(11)?,
+                    failures: Vec::new(),
                 })
             },
         )
@@ -3273,6 +3357,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     card.open_points = load_points(conn, id)?;
     card.turns = load_discussion(conn, config, &card)?;
     card.fixer = fixer_count(conn, id, &card.state)?;
+    card.failures = load_card_failures(conn, id)?;
     if !card.pr_url.as_deref().is_some_and(state::https_url) {
         card.pr_url = None;
     }
@@ -5491,6 +5576,20 @@ mod tests {
                 "UPDATE events SET at = '2100-01-01T00:00:00Z'
                  WHERE job_id = ?1 AND kind = 'retry'",
                 params![leaf],
+            )
+            .unwrap();
+            assert!(wants_auto_implement(&conn, &leaf).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, job_id, kind, detail)
+                 VALUES ('2100-01-01T00:00:01Z', 'worker', ?1, ?2, 'fail_clean', 'herdr agent start failed')",
+                params![id, leaf],
+            )
+            .unwrap();
+            assert!(!wants_auto_implement(&conn, &leaf).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, job_id, kind)
+                 VALUES ('2100-01-01T00:00:01Z', 'human', ?1, ?2, 'retry')",
+                params![id, leaf],
             )
             .unwrap();
             assert!(wants_auto_implement(&conn, &leaf).unwrap());

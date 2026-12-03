@@ -1355,6 +1355,7 @@ pub fn fail_implement(
     job_id: &str,
     claim_token: &str,
     dirty: bool,
+    reason: Option<&str>,
 ) -> Result<()> {
     with_tx(conn, |tx| {
         let job = load_job(tx, job_id)?;
@@ -1363,6 +1364,7 @@ pub fn fail_implement(
         }
         match_token(job.claim_token.as_deref(), claim_token, job.state)?;
         let now = sql_now(tx)?;
+        let detail = failure_detail(reason, dirty);
         if dirty {
             let sql = format!(
                 "UPDATE jobs SET
@@ -1385,7 +1387,7 @@ pub fn fail_implement(
                 "fail_dirty",
                 Some(job.state.as_str()),
                 Some(job.state.as_str()),
-                Some("dirty"),
+                detail.as_deref(),
             )?;
         } else {
             clear_job_claim(tx, job_id, JobState::Queued, &now, Some(claim_token), None)?;
@@ -1398,11 +1400,58 @@ pub fn fail_implement(
                 "fail_clean",
                 Some(job.state.as_str()),
                 Some(JobState::Queued.as_str()),
-                None,
+                detail.as_deref(),
             )?;
         }
         Ok(())
     })
+}
+
+/// The implementer never got a claim. The job stays queued and is not started
+/// again until `keel retry`. A lease-cap miss is not this event.
+pub fn note_implement_failure(conn: &mut Connection, job_id: &str, reason: &str) -> Result<()> {
+    let Some(detail) = failure_detail(Some(reason), false) else {
+        return Ok(());
+    };
+    with_tx(conn, |tx| {
+        let job = load_job(tx, job_id)?;
+        if job.state != JobState::Queued
+            || job.claim_token.is_some()
+            || job.blocked_reason.is_some()
+            || is_container(tx, job_id)?
+        {
+            return Ok(());
+        }
+        let now = sql_now(tx)?;
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(&job.item_id),
+            Some(job_id),
+            "fail_clean",
+            Some(job.state.as_str()),
+            Some(job.state.as_str()),
+            Some(&detail),
+        )?;
+        Ok(())
+    })
+}
+
+fn failure_detail(reason: Option<&str>, dirty: bool) -> Option<String> {
+    let text = reason
+        .map(|reason| reason.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|text| !text.is_empty());
+    let Some(text) = text else {
+        return if dirty { Some("dirty".into()) } else { None };
+    };
+    const MAX: usize = 500;
+    if text.chars().count() <= MAX {
+        return Some(text);
+    }
+    let mut out: String = text.chars().take(MAX - 1).collect();
+    out.push('…');
+    Some(out)
 }
 
 /// The only dirt was machine-local, and it is gone, but the branch did not move.
@@ -1439,17 +1488,24 @@ pub fn queue_local_noise(conn: &mut Connection, job_id: &str) -> Result<()> {
 pub fn retry_job(conn: &mut Connection, job_id: &str) -> Result<()> {
     with_tx(conn, |tx| {
         let job = load_job(tx, job_id)?;
-        if job.state != JobState::Implementing
-            || job.claim_token.is_some()
-            || job.blocked_reason.as_deref() != Some("dirty")
-        {
+        let dirty = job.state == JobState::Implementing
+            && job.claim_token.is_none()
+            && job.blocked_reason.as_deref() == Some("dirty");
+        let clean = job.state == JobState::Queued
+            && job.claim_token.is_none()
+            && job.blocked_reason.is_none()
+            && !is_container(tx, job_id)?
+            && has_clean_failure(tx, job_id)?;
+        if !dirty && !clean {
             return Err(conflict(
                 job.state,
-                "retry requires implementing, unclaimed, blocked_reason=dirty",
+                "retry requires a dirty tree or a clean failure",
             ));
         }
         let now = sql_now(tx)?;
-        clear_job_claim(tx, job_id, JobState::Queued, &now, None, None)?;
+        if dirty {
+            clear_job_claim(tx, job_id, JobState::Queued, &now, None, None)?;
+        }
         event(
             tx,
             &now,
@@ -1463,6 +1519,16 @@ pub fn retry_job(conn: &mut Connection, job_id: &str) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+fn has_clean_failure(tx: &Transaction, job_id: &str) -> Result<bool> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM events
+         WHERE job_id = ?1 AND kind = 'fail_clean'",
+        params![job_id],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
 }
 
 pub fn submit_review(
@@ -1481,6 +1547,14 @@ pub fn submit_review(
         return Err(Error::Invalid(
             "review document must be a JSON object".into(),
         ));
+    }
+    let verdict = review_value
+        .get("verdict")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if verdict.is_none() {
+        return Err(Error::Invalid("review has no verdict".into()));
     }
     with_tx(conn, |tx| {
         let job = load_job(tx, job_id)?;
@@ -3887,7 +3961,7 @@ mod tests {
             ClaimSpec::daemon("grok:impl", Role::Implement),
         )
         .unwrap();
-        fail_implement(&mut conn, &job, &claim.token, false).unwrap();
+        fail_implement(&mut conn, &job, &claim.token, false, None).unwrap();
         assert_eq!(job_state(&mut conn, &job), "queued");
         assert!(blocked(&mut conn, &job).is_none());
 
@@ -3921,7 +3995,7 @@ mod tests {
     fn dirty_failure_blocks_claim_until_retry() {
         let mut conn = mem();
         let (_id, job, claim) = to_implementing(&mut conn);
-        fail_implement(&mut conn, &job, &claim.token, true).unwrap();
+        fail_implement(&mut conn, &job, &claim.token, true, None).unwrap();
         assert_eq!(job_state(&mut conn, &job), "implementing");
         assert!(claim_token_job(&mut conn, &job).is_none());
         assert_eq!(blocked(&mut conn, &job).as_deref(), Some("dirty"));
@@ -3959,7 +4033,7 @@ mod tests {
             ClaimSpec::daemon("grok:impl", Role::Implement),
         )
         .unwrap();
-        fail_implement(&mut conn, &job, &claim.token, true).unwrap();
+        fail_implement(&mut conn, &job, &claim.token, true, None).unwrap();
         retry_job(&mut conn, &job).unwrap();
         assert_eq!(job_state(&mut conn, &job), "queued");
         assert!(blocked(&mut conn, &job).is_none());
@@ -3979,9 +4053,37 @@ mod tests {
         let (_id, job, claim) = to_implementing(&mut conn);
         let (state, _) = conflict_of(retry_job(&mut conn, &job));
         assert_eq!(state, "implementing");
-        fail_implement(&mut conn, &job, &claim.token, false).unwrap();
-        let (state, _) = conflict_of(retry_job(&mut conn, &job));
+        fail_implement(
+            &mut conn,
+            &job,
+            &claim.token,
+            false,
+            Some("herdr agent start failed"),
+        )
+        .unwrap();
+        assert_eq!(job_state(&mut conn, &job), "queued");
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM events WHERE job_id = ?1 AND kind = 'fail_clean'",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(detail, "herdr agent start failed");
+        retry_job(&mut conn, &job).unwrap();
+        assert_eq!(job_state(&mut conn, &job), "queued");
+        let retries: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE job_id = ?1 AND kind = 'retry'",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retries, 1);
+        let (_id, fresh) = to_approved(&mut conn);
+        let (state, message) = conflict_of(retry_job(&mut conn, &fresh));
         assert_eq!(state, "queued");
+        assert!(message.contains("clean failure"), "{message}");
     }
 
     #[test]
@@ -4036,6 +4138,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reviewer, "grok:other");
+    }
+
+    #[test]
+    fn submit_review_rejects_a_document_with_no_verdict() {
+        let mut conn = mem();
+        let (_id, job) = to_ready(&mut conn);
+        let claim = claim_job(
+            &mut conn,
+            &job,
+            ClaimSpec::daemon("grok:other", Role::Review),
+        )
+        .unwrap();
+        for document in [
+            r#"{"role":"implement","summary":"done"}"#,
+            r#"{}"#,
+            r#"{"verdict":""}"#,
+            r#"{"verdict":"   "}"#,
+            r#"{"verdict":null}"#,
+        ] {
+            let err = submit_review(
+                &mut conn,
+                &job,
+                &claim.token,
+                document,
+                DetachedWorktree::unchanged(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("review has no verdict"),
+                "{document}: {err}"
+            );
+            assert_eq!(job_state(&mut conn, &job), "in_review");
+        }
+        submit_review(
+            &mut conn,
+            &job,
+            &claim.token,
+            REVIEW,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        assert_eq!(job_state(&mut conn, &job), "feedback_pending");
     }
 
     #[test]
@@ -4375,7 +4519,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(item_lease, item_lease_after);
-        fail_implement(&mut conn, &job, &job_claim.token, true).unwrap();
+        fail_implement(&mut conn, &job, &job_claim.token, true, None).unwrap();
         let permit: Option<String> = conn
             .query_row(
                 "SELECT pending_permit FROM jobs WHERE id = ?1",

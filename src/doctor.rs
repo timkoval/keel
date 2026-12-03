@@ -1174,6 +1174,7 @@ mod tests {
             turns: Vec::new(),
             fixer: None,
             pr_url: None,
+            failures: Vec::new(),
         });
         let path = cfg.docs_dir.join(id).join("card.html");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

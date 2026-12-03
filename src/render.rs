@@ -38,6 +38,8 @@ pub struct CardView {
     pub fixer: Option<FixerCount>,
     /// Pull request for this item's feature branch, when one is open.
     pub pr_url: Option<String>,
+    /// Job title and the handoff error, while that failure is still the latest event.
+    pub failures: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +113,8 @@ pub struct BoardJobView {
     pub accept_path: Option<String>,
     /// Board path that sends this review back to the implementer.
     pub fix_path: Option<String>,
+    /// Why the last handoff failed, while that failure is still the latest event.
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +188,7 @@ pub fn card_page(card: &CardView) -> String {
             ("repo_branch", &repo_branch),
             ("passes", &passes_row(&card.fixer)),
             ("pr", &pr_row(&card.pr_url)),
+            ("failures", &failures_row(&card.failures)),
             ("body", &escape(&card.body)),
             ("thread", &thread_html(card)),
             ("comment", &comment_form(card)),
@@ -213,6 +218,21 @@ fn pr_row(url: &Option<String>) -> String {
         "<dt>pr</dt><dd><a href=\"{url}\">{url}</a></dd>",
         url = escape(url)
     )
+}
+
+fn failures_row(failures: &[(String, String)]) -> String {
+    if failures.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<dt>failed</dt>");
+    for (title, reason) in failures {
+        out.push_str("<dd class=\"mono\">");
+        out.push_str(&escape(title));
+        out.push_str(": ");
+        out.push_str(&escape(reason));
+        out.push_str("</dd>");
+    }
+    out
 }
 
 fn pr_link(url: &Option<String>) -> String {
@@ -584,6 +604,7 @@ pub fn board_page(board: &BoardView) -> String {
                         "state": job.state,
                         "parent_id": job.parent_id,
                         "container": job.container,
+                        "failure": job.failure,
                     })
                 })
                 .collect();
@@ -739,6 +760,11 @@ fn board_job_html(job: &BoardJobView) -> String {
     }
     out.push_str("<span class=\"grow\">");
     out.push_str(&escape(&job.title));
+    if let Some(reason) = &job.failure {
+        out.push_str("<span class=\"mono dim failure\">");
+        out.push_str(&escape(reason));
+        out.push_str("</span>");
+    }
     if let Some(url) = &job.review_url {
         out.push_str(" <a class=\"review\" href=\"");
         out.push_str(&escape(link_path(url)));
@@ -885,6 +911,10 @@ fn card_doc(card: &CardView) -> Value {
         "fixer_passes": card.fixer.map(|count| count.passes),
         "fixer_cap": card.fixer.map(|count| count.cap),
         "pr_url": card.pr_url,
+        "failures": card.failures.iter().map(|(title, reason)| json!({
+            "title": title,
+            "reason": reason,
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -1124,6 +1154,7 @@ mod tests {
             ],
             fixer: None,
             pr_url: None,
+            failures: vec![("Leaf".into(), "herdr <agent> failed".into())],
         }
     }
 
@@ -1137,6 +1168,8 @@ mod tests {
         assert!(html.contains("action=\"/i/k_abc/note\""));
         assert!(html.contains(">comment</button>"));
         assert!(html.contains("keep the &lt;wire&gt;"));
+        assert!(html.contains("Leaf: herdr &lt;agent&gt; failed"));
+        assert!(!html.contains("herdr <agent>"));
         assert!(html.contains("<span class=\"who\">revise</span>"));
         assert!(html.contains("Ship it"));
         assert!(html.contains("class=\"dim\""));
@@ -1153,6 +1186,7 @@ mod tests {
         assert!(doc["diff"].is_null());
         assert!(doc["verdict"].is_null());
         assert_eq!(doc["title"], "Pin <walk>");
+        assert_eq!(doc["failures"][0]["reason"], "herdr <agent> failed");
         assert!(doc["body"].is_null());
     }
 
@@ -1264,6 +1298,7 @@ mod tests {
                             review_url: None,
                             accept_path: None,
                             fix_path: None,
+                            failure: None,
                         },
                         BoardJobView {
                             id: "j_leaf".into(),
@@ -1276,6 +1311,7 @@ mod tests {
                             ),
                             accept_path: Some("/i/k_box/jobs/j_leaf/accept".into()),
                             fix_path: Some("/i/k_box/jobs/j_leaf/fix".into()),
+                            failure: Some("herdr <down>".into()),
                         },
                         BoardJobView {
                             id: "j_stop".into(),
@@ -1286,6 +1322,7 @@ mod tests {
                             review_url: None,
                             accept_path: None,
                             fix_path: None,
+                            failure: None,
                         },
                     ],
                 },
@@ -1331,6 +1368,8 @@ mod tests {
         assert!(html.contains("data-state=\"implementing\""));
         assert!(html.contains("<section class=\"col dropped\" data-state=\"dropped\">"));
         assert!(!html.contains("action=\"/i/k_box/note\""));
+        assert!(html.contains("herdr &lt;down&gt;"));
+        assert!(!html.contains("herdr <down>"));
         assert!(!html.contains(">comment</button>"));
         assert!(html.contains("keep the &lt;wire&gt;"));
         assert!(html.contains("href=\"/i/k_box/card\""));
