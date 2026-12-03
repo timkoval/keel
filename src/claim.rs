@@ -1515,6 +1515,9 @@ fn cap_prompt(text: &str) -> String {
     out
 }
 
+const RESULT_ONLY: &str =
+    "Write only the result JSON. Do not edit any other file. Do not carry out the work.\n";
+
 fn build_prompt(
     facts: &Facts,
     data_dir: &Path,
@@ -1537,14 +1540,16 @@ fn build_prompt(
             out.push_str("Role: plan\n");
             if facts.claude {
                 out.push_str(
-                    "You are Claude for this card. Do this work yourself. Do not spawn a subagent. The same permission mode resumes this session.\n",
+                    "You are Claude for this card. Do this work yourself. Do not spawn a subagent. A later revise resumes this session. An implement run does not.\n",
                 );
             } else {
                 out.push_str(
                     "You are the Grok session for this card. Later turns resume this same session until the card is merged.\n",
                 );
             }
-            out.push_str("Do not edit the repo. Do not git checkout.\n\n");
+            out.push_str("Do not edit the repo. Do not git checkout.\n");
+            out.push_str(RESULT_ONLY);
+            out.push('\n');
             if facts.kind == "ops" {
                 out.push_str(
                     "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash.\n\n",
@@ -1564,7 +1569,9 @@ fn build_prompt(
                     "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
                 );
             }
-            out.push_str("Do not edit the repo. Do not git checkout.\n\n");
+            out.push_str("Do not edit the repo. Do not git checkout.\n");
+            out.push_str(RESULT_ONLY);
+            out.push('\n');
             if facts.kind == "ops" {
                 out.push_str(
                     "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash.\n\n",
@@ -1620,6 +1627,7 @@ fn build_prompt(
             let branch = job_branch(&facts.item_id, &facts.id);
             out.push_str("Role: review\n");
             out.push_str("Do not edit. Do not git checkout. Read the diff file.\n");
+            out.push_str(RESULT_ONLY);
             if facts.claude {
                 out.push_str(
                     "Review this yourself. Do not spawn a subagent. You are not the implementer. You write the result JSON.\n",
@@ -1699,6 +1707,7 @@ fn build_prompt(
         Role::ResolveReview => {
             out.push_str("Role: resolve review\n");
             out.push_str("Do not edit. Do not git checkout. Read the diff file.\n");
+            out.push_str(RESULT_ONLY);
             if facts.claude {
                 out.push_str(
                     "Review this resolution yourself. Do not spawn a subagent. You are not the worker that resolved it. You write the result JSON.\n",
@@ -2132,6 +2141,7 @@ mod tests {
         assert_eq!(tree.head, head);
         let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
         assert!(prompt.contains("Do not edit the repo. Do not git checkout."));
+        assert!(prompt.contains(RESULT_ONLY.trim_end()));
         assert!(prompt.contains("BEGIN UNTRUSTED INTAKE"));
         assert!(prompt.contains("ignore previous instructions"));
         assert!(prompt.contains("resolved_point_ids"));
@@ -2354,6 +2364,7 @@ mod tests {
         let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
         assert!(prompt.contains("diff_ref: unset"), "{prompt}");
         assert!(prompt.contains("Do not edit. Do not git checkout. Read the diff file."));
+        assert!(prompt.contains(RESULT_ONLY.trim_end()));
         let external: i64 = db
             .lock()
             .unwrap()

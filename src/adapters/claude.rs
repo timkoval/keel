@@ -140,8 +140,8 @@ pub(crate) fn execute(
         }
     }
     let mode = mode_from_plan(launch.role, scope.plan_json.as_deref())?;
-    // The column is the implementer's gate. A review run uses `plan` on the
-    // command line and must not replace `auto` before review HTML can show it.
+    // The column is the implementer's gate. Review runs in `auto` too, and
+    // must not replace that recorded mode before review HTML can show it.
     if launch.role == Role::Implement && launch.target == Target::Job {
         let mut conn = lock_db(db)?;
         state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, &mode)?;
@@ -184,7 +184,7 @@ pub(crate) fn execute(
         } else {
             &launch.item_id
         },
-        &mode,
+        &session_suffix(launch.role, &mode),
     );
     if let Some(repo) = scope.repo.as_deref().filter(|path| !path.is_empty()) {
         // Read at startup. A session already stopped on the dialog does not
@@ -351,19 +351,37 @@ fn wait_for_result(bin: &Path, agent: &str, output_path: &Path) -> Result<Option
     }
 }
 
-/// `plan` for plan, revise, and review. Implement is `auto` unless the item's
-/// plan JSON names `plan`, `auto`, or `acceptEdits`. `always-approve` is refused.
+/// Plan, revise, and review write a result file. Claude plan mode cannot
+/// write one, and leaving that mode would carry out the plan, so they run in
+/// `auto`. The prompt tells them to write only that file. Implement is `auto`
+/// unless the item's plan JSON names `plan`, `auto`, or `acceptEdits`.
+/// `always-approve` is refused.
 pub(crate) fn mode_from_plan(role: Role, plan_json: Option<&str>) -> Result<String> {
     let override_mode = item_permission_override(plan_json)?;
     match role {
-        Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => Ok("plan".into()),
-        // Named tools are the gate. A plan-mode session could not run them.
+        // A plan JSON override does not apply here. Review must not take the
+        // implementer's mode, and plan mode cannot write the result file.
+        Role::Plan | Role::Revise | Role::Review | Role::ResolveReview => Ok("auto".into()),
         Role::Prepare | Role::Apply => Ok("auto".into()),
         Role::Implement | Role::Resolve => match override_mode.as_deref() {
             None => Ok("auto".into()),
             Some(mode) if matches!(mode, "plan" | "auto" | "acceptEdits") => Ok(mode.into()),
             Some(mode) => Err(Error::Invalid(format!("refusing permission_mode {mode}"))),
         },
+    }
+}
+
+/// Herdr names the session, and prompting cannot change the mode it was
+/// started with. Plan and revise share `draft`, so a revise continues the
+/// planner and does not resume a session that was started in Claude plan
+/// mode. Review and resolve review do not share the implement session, which
+/// is named for its permission mode.
+pub(crate) fn session_suffix(role: Role, mode: &str) -> String {
+    match role {
+        Role::Plan | Role::Revise => "draft".into(),
+        Role::Review => "review".into(),
+        Role::ResolveReview => "resolvereview".into(),
+        Role::Implement | Role::Resolve | Role::Prepare | Role::Apply => mode.to_string(),
     }
 }
 
@@ -858,10 +876,29 @@ mod tests {
         );
         assert_eq!(
             mode_from_plan(Role::Review, Some(r#"{"permission_mode":"auto"}"#)).unwrap(),
-            "plan"
+            "auto"
         );
-        assert_eq!(mode_from_plan(Role::Plan, None).unwrap(), "plan");
-        assert_eq!(mode_from_plan(Role::Revise, None).unwrap(), "plan");
+        assert_eq!(mode_from_plan(Role::Plan, None).unwrap(), "auto");
+        assert_eq!(mode_from_plan(Role::Revise, None).unwrap(), "auto");
+        assert_eq!(mode_from_plan(Role::ResolveReview, None).unwrap(), "auto");
+        assert_eq!(session_suffix(Role::Plan, "auto"), "draft");
+        assert_eq!(session_suffix(Role::Revise, "auto"), "draft");
+        assert_eq!(session_suffix(Role::Review, "auto"), "review");
+        assert_eq!(session_suffix(Role::ResolveReview, "auto"), "resolvereview");
+        assert_eq!(
+            session_suffix(Role::Implement, "acceptEdits"),
+            "acceptEdits"
+        );
+        assert_eq!(session_suffix(Role::Prepare, "auto"), "auto");
+        let card = "k_card";
+        assert_ne!(
+            crate::herdr::agent_name(card, &session_suffix(Role::Plan, "auto")),
+            crate::herdr::agent_name(card, &session_suffix(Role::Implement, "auto"))
+        );
+        assert_ne!(
+            crate::herdr::agent_name(card, &session_suffix(Role::Plan, "auto")),
+            crate::herdr::agent_name(card, "plan")
+        );
         let refused = mode_from_plan(
             Role::Implement,
             Some(r#"{"permission_mode":"always-approve"}"#),
@@ -1089,7 +1126,15 @@ mod tests {
         assert_eq!(canon(Path::new(&plan_seen.arg0)), canon(&script));
         assert!(script.is_file());
         assert_eq!(canon(Path::new(&plan_seen.cwd)), canon(&plan_wt));
-        assert_eq!(plan_seen.mode, "plan");
+        assert_eq!(plan_seen.mode, "auto");
+        assert!(plan_seen.agent.ends_with("-draft"), "{}", plan_seen.agent);
+        assert!(
+            plan_seen
+                .message
+                .contains("Write only the result JSON. Do not edit any other file."),
+            "{:?}",
+            plan_seen.message
+        );
         assert!(
             plan_seen.message.contains("git checkout"),
             "{:?}",
@@ -1150,6 +1195,8 @@ mod tests {
         assert_eq!(canon(Path::new(&impl_seen.arg0)), canon(&script));
         assert_eq!(canon(Path::new(&impl_seen.cwd)), canon(&impl_wt));
         assert_eq!(impl_seen.mode, "auto");
+        assert!(impl_seen.agent.ends_with("-auto"), "{}", impl_seen.agent);
+        assert_ne!(impl_seen.agent, plan_seen.agent);
         assert!(impl_seen.message.contains(&impl_wt.display().to_string()));
         assert!(
             impl_seen.message.contains("git push"),
@@ -1288,7 +1335,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(canon(Path::new(&review_seen.cwd)), canon(&review_wt));
-        assert_eq!(review_seen.mode, "plan");
+        assert_eq!(review_seen.mode, "auto");
+        assert!(
+            review_seen.agent.ends_with("-review"),
+            "{}",
+            review_seen.agent
+        );
+        assert_ne!(review_seen.agent, plan_seen.agent);
+        assert_ne!(review_seen.agent, impl_seen.agent);
         assert!(review_seen
             .message
             .contains(&review_wt.display().to_string()));
@@ -1312,7 +1366,8 @@ mod tests {
         assert_eq!(review_tree.branch, "HEAD");
         assert_eq!(review_tree.head, base);
         assert!(review_tree.porcelain.is_empty());
-        // Review's argv mode is plan. The stored mode stays the implementer's.
+        // Review runs in auto so it can write the result. The stored mode
+        // stays the implementer's.
         assert_eq!(job_mode(&cfg, &walk.id).as_deref(), Some("auto"));
         let review_json: String = open(&cfg.db_path)
             .unwrap()
@@ -1484,6 +1539,7 @@ mod tests {
     struct Seen {
         cwd: String,
         arg0: String,
+        agent: String,
         mode: String,
         message: String,
     }
@@ -1493,6 +1549,7 @@ mod tests {
             .unwrap_or_else(|err| panic!("trace {}: {err}", path.display()));
         let mut cwd = String::new();
         let mut arg0 = String::new();
+        let mut agent = String::new();
         let mut args = Vec::new();
         let mut in_args = false;
         for line in text.lines() {
@@ -1511,6 +1568,8 @@ mod tests {
                 cwd = value.to_string();
             } else if let Some(value) = line.strip_prefix("arg0=") {
                 arg0 = value.to_string();
+            } else if let Some(value) = line.strip_prefix("agent=") {
+                agent = value.to_string();
             }
         }
         let mut mode = String::new();
@@ -1535,6 +1594,7 @@ mod tests {
         Seen {
             cwd,
             arg0,
+            agent,
             mode,
             message,
         }
@@ -1731,6 +1791,7 @@ case "$1 $2" in
       printf 'cwd=%s\n' "$(pwd)"
       printf 'HERDR_ENV=herdr\n'
       printf 'arg0=%s\n' "$0"
+      printf 'agent=%s\n' "$3"
       printf 'begin-args\n'
       printf '%s\n' --permission-mode
       printf '%s\n' "$mode"

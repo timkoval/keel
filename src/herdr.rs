@@ -28,8 +28,9 @@ pub(crate) fn ensure_herdr(path: &str) -> Result<PathBuf> {
     Err(Error::Invalid("herdr is not on PATH".into()))
 }
 
-/// One Herdr agent per card and permission mode. A plan session is not an
-/// implement session: prompting cannot change the mode it was started with.
+/// One Herdr agent per card and session suffix. Prompting cannot change the
+/// mode a session was started with, so a role that must not resume it uses
+/// another suffix.
 pub(crate) fn agent_name(item_id: &str, mode: &str) -> String {
     let mut name = String::new();
     for ch in item_id.chars().filter(|ch| ch.is_ascii_alphanumeric()) {
