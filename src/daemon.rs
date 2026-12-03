@@ -3058,8 +3058,15 @@ enum QueueKind {
 }
 
 fn create_response(shared: &Shared, body: &[u8]) -> Response {
-    let (raw, adapter) = match intake_from_json(body) {
+    let (mut raw, explicit) = match intake_from_json(body) {
         Ok(parsed) => parsed,
+        Err(err) => return fail(err),
+    };
+    // Flag, then the intake block of this source (even if scheduling is off),
+    // then default_adapter. None stores Grok. A duplicate source id returns
+    // inside create_item and does not overwrite the stored worker.
+    raw.adapter = match shared.config.item_adapter(&raw.source, explicit.as_deref()) {
+        Ok(adapter) => adapter,
         Err(err) => return fail(err),
     };
     let id = {
@@ -3068,14 +3075,7 @@ fn create_response(shared: &Shared, body: &[u8]) -> Response {
             Err(err) => return fail(err),
         };
         match state::create_item(&mut conn, raw) {
-            Ok(id) => {
-                if let Some(adapter) = adapter.as_deref() {
-                    if let Err(err) = state::set_item_adapter(&mut conn, &id, adapter) {
-                        return fail(err);
-                    }
-                }
-                id
-            }
+            Ok(id) => id,
             Err(err) => return fail(err),
         }
     };
@@ -3120,6 +3120,7 @@ fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
             kind,
             drop_reason,
             link,
+            adapter: None,
         },
         adapter,
     ))
@@ -6560,6 +6561,7 @@ mod tests {
                     kind: "code".into(),
                     drop_reason: None,
                     link: None,
+                    adapter: None,
                 },
             )
             .unwrap();

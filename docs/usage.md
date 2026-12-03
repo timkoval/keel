@@ -62,7 +62,9 @@ keel submit ID --token TOKEN --file plan.json
 
 `keel claim` stores no pid. `keel heartbeat ID --token TOKEN` only slides the lease timestamp. Keel does not expire this row, and it stays claimed until `keel release ID`.
 
-`keel add --adapter claude` makes that card's later plan, revise, implement, review, prepare, apply, and conflict fixer start an interactive Claude session. The daemon calls `herdr`. It opens one workspace labeled `keel` without focusing it, so it stays out of the workspace you are typing in. A second card, or the same card in a different permission mode, gets another pane in that workspace. A free pane is reused only when it is already in that card's worktree. Plan, revise, and review use `--permission-mode plan`. Implement and resolve use `auto`. The same card and mode reuse that session. Claude does the work itself. `-p` and `--message` are not used. A card without `--adapter claude` stays on Grok.
+`keel add --adapter claude` makes that card's later plan, revise, implement, review, prepare, apply, and conflict fixer start an interactive Claude session. The daemon calls `herdr`. It opens one workspace labeled `keel` without focusing it, so it stays out of the workspace you are typing in. A second card, or the same card in a different permission mode, gets another pane in that workspace. A free pane is reused only when it is already in that card's worktree. Plan, revise, and review use `--permission-mode plan`. Implement and resolve use `auto`. The same card and mode reuse that session. Claude does the work itself. `-p` and `--message` are not used.
+
+When `--adapter` is omitted, Keel uses the `[intake.<name>]` block whose name is `--source`, then `default_adapter` in `~/.config/keel/config.toml`, then Grok. The source block still applies when `enabled` is false. A second `keel add` with the same source and external id returns the existing item and does not change its adapter.
 
 ## One item, end to end
 
@@ -200,15 +202,18 @@ While an item is `merge_conflict`, the card, the board, and any job review page 
 Keel does not know Teams, Slack, or mail. A block in `~/.config/keel/config.toml` names a skill and an interval. `enabled = false`, or no `enabled` key, schedules nothing.
 
 ```
+default_adapter = "claude"
+
 [intake.teams]
 enabled = true
 every   = "15m"
 skill   = "keel:teams-intake"
+adapter = "claude"
 ```
 
-`every` is at least 60 seconds and ends in `s`, `m`, or `h`. On each interval the daemon starts one Claude session in the Herdr workspace labeled `keel`, without focusing it. The skill files items with `keel add`. It writes `{"cursor":"..."}` when it is done. A missing cursor keeps the previous one. The next interval does not start while that session is still running.
+`every` is at least 60 seconds and ends in `s`, `m`, or `h`. On each interval the daemon starts one Claude session in the Herdr workspace labeled `keel`, without focusing it. The skill files items with `keel add` and does not pass `--adapter`. `adapter` on the block is the worker for every item that source files. `default_adapter` is the worker for every other `keel add` that omits `--adapter`. Both are `grok` or `claude`. The skill writes `{"cursor":"..."}` when it is done. A missing cursor keeps the previous one. The next interval does not start while that session is still running.
 
-`skill` is `keel:<name>` or `<name>`. Keel reads `~/.config/keel/skills/<name>/SKILL.md` when that file exists. Otherwise it uses the copy that shipped in `plugin/skills/<name>/SKILL.md`. The config file wins, so the repo map can change without a rebuild. A name that did not ship still runs when its file is there. `teams-intake` searches messages since the cursor, keeps those that mention your user id, and files `code`, `ops`, or a dropped skip. A name with no @-mention is not recorded. The connector is read-only, so the card links to the message instead of replying. Another source is another file plus another `[intake.<name>]` block.
+`skill` is `keel:<name>` or `<name>`. Keel reads `~/.config/keel/skills/<name>/SKILL.md` when that file exists. Otherwise it uses the copy that shipped in `plugin/skills/<name>/SKILL.md`. The config file wins, so a repo map can change without a rebuild. Paths and service names that exist only on this machine belong in that config copy, not in the skill file in the repository. A name that did not ship still runs when its file is there. `teams-intake` searches messages since the cursor, keeps those that mention your user id, and files `code`, `ops`, or a dropped skip. A name with no @-mention is not recorded. The connector is read-only, so the card links to the message instead of replying. Another source is another file plus another `[intake.<name>]` block.
 
 ## Check the daemon
 

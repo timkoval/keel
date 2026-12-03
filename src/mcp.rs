@@ -1181,6 +1181,8 @@ mod tests {
             publish_root: PathBuf::from("/tmp"),
             config_dir: PathBuf::from("/tmp"),
             intakes: Vec::new(),
+            source_adapters: std::collections::BTreeMap::new(),
+            default_adapter: None,
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

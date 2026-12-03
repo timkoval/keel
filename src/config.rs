@@ -1,6 +1,7 @@
 //! Profile paths and the document port. The CLI and the daemon share one resolution
 //! so a command and the `keel serve` it starts cannot point at different files.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -18,6 +19,8 @@ pub struct IntakeSource {
     pub every: Duration,
     /// `keel:<name>` or `<name>`. `<name>` is a directory under `plugin/skills` or `config_dir/skills`.
     pub skill: String,
+    /// Worker for items filed with `--source <name>`. `None` uses `default_adapter`.
+    pub adapter: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +38,12 @@ pub struct Config {
     pub config_dir: PathBuf,
     /// Enabled `[intake.<name>]` blocks. Empty means no triage runs.
     pub intakes: Vec<IntakeSource>,
+    /// Set on every `[intake.<name>]` that names an adapter, including disabled ones.
+    /// Keyed by the block name, which is the item source.
+    pub source_adapters: BTreeMap<String, String>,
+    /// Used by `keel add` when the flag and the source block are both unset.
+    /// `None` leaves the column on Grok.
+    pub default_adapter: Option<String>,
 }
 
 impl Config {
@@ -63,6 +72,17 @@ impl Config {
 
     pub fn board_url(&self) -> String {
         format!("{}/board", self.origin())
+    }
+
+    /// `--adapter` wins, then the intake block of the same name, then `default_adapter`.
+    pub fn item_adapter(&self, source: &str, explicit: Option<&str>) -> Result<Option<String>> {
+        if let Some(adapter) = explicit {
+            return Ok(Some(parse_worker_adapter(adapter)?));
+        }
+        if let Some(adapter) = self.source_adapters.get(source) {
+            return Ok(Some(adapter.clone()));
+        }
+        Ok(self.default_adapter.clone())
     }
 }
 
@@ -103,6 +123,8 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut port = DEFAULT_PORT;
     let mut publish_root = spec.home.join("agent-artifacts/local/artifacts");
     let mut intakes = Vec::new();
+    let mut source_adapters = BTreeMap::new();
+    let mut default_adapter = None;
     if let Some(path) = file_path {
         let explicit = spec.config_path.is_some();
         match fs::read_to_string(&path) {
@@ -118,7 +140,11 @@ fn resolve(spec: Spec) -> Result<Config> {
                 if let Some(value) = parsed.keys.get("publish_root") {
                     publish_root = PathBuf::from(value);
                 }
+                if let Some(value) = parsed.keys.get("default_adapter") {
+                    default_adapter = Some(parse_worker_adapter(value)?);
+                }
                 intakes = parsed.intakes;
+                source_adapters = parsed.source_adapters;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
             Err(err) => return Err(err.into()),
@@ -160,6 +186,8 @@ fn resolve(spec: Spec) -> Result<Config> {
         publish_root,
         config_dir,
         intakes,
+        source_adapters,
+        default_adapter,
     })
 }
 
@@ -197,17 +225,15 @@ fn parse_port(value: &str) -> Result<u16> {
 }
 
 struct ParsedConfig {
-    keys: std::collections::BTreeMap<String, String>,
+    keys: BTreeMap<String, String>,
     intakes: Vec<IntakeSource>,
+    source_adapters: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
 fn parse_config(text: &str) -> Result<ParsedConfig> {
-    let mut keys = std::collections::BTreeMap::new();
-    let mut intakes: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<String, String>,
-    > = std::collections::BTreeMap::new();
+    let mut keys = BTreeMap::new();
+    let mut intakes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -245,14 +271,25 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         }
     }
     let mut parsed = Vec::new();
+    let mut source_adapters = BTreeMap::new();
     for (name, table) in intakes {
         let enabled = table.get("enabled").map(String::as_str).unwrap_or("false");
+        if enabled != "true" && enabled != "false" {
+            return Err(Error::Invalid(format!(
+                "intake.{name}.enabled must be true or false"
+            )));
+        }
+        let adapter = match table.get("adapter") {
+            None => None,
+            Some(value) => Some(
+                parse_worker_adapter(value)
+                    .map_err(|err| Error::Invalid(format!("intake.{name}.adapter: {err}")))?,
+            ),
+        };
+        if let Some(adapter) = adapter.clone() {
+            source_adapters.insert(name.clone(), adapter);
+        }
         if enabled != "true" {
-            if enabled != "false" {
-                return Err(Error::Invalid(format!(
-                    "intake.{name}.enabled must be true or false"
-                )));
-            }
             continue;
         }
         let every = table
@@ -266,12 +303,24 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             name,
             every: parse_every(every)?,
             skill: skill.clone(),
+            adapter,
         });
     }
     Ok(ParsedConfig {
         keys,
         intakes: parsed,
+        source_adapters,
     })
+}
+
+fn parse_worker_adapter(value: &str) -> Result<String> {
+    if matches!(value, "grok" | "claude") {
+        Ok(value.to_string())
+    } else {
+        Err(Error::Invalid(format!(
+            "adapter must be grok or claude, not {value}"
+        )))
+    }
 }
 
 enum Section {
@@ -375,6 +424,8 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         publish_root: root.join("artifacts"),
         config_dir: root.join("config"),
         intakes: Vec::new(),
+        source_adapters: BTreeMap::new(),
+        default_adapter: None,
     }
 }
 
@@ -523,5 +574,75 @@ skill = \"keel:teams-intake\"
         )
         .is_err());
         assert!(parse_config("[intake.]\nenabled = true\n").is_err());
+    }
+
+    #[test]
+    fn adapter_flag_beats_the_source_block_which_beats_the_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-adapter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "\
+default_adapter = \"grok\"
+[intake.teams]
+enabled = true
+every = \"15m\"
+skill = \"keel:teams-intake\"
+adapter = \"claude\"
+[intake.paused]
+enabled = false
+adapter = \"claude\"
+[intake.plain]
+enabled = false
+",
+        )
+        .unwrap();
+        let mut from_file = spec("/home/op");
+        from_file.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(from_file).unwrap();
+        assert_eq!(cfg.default_adapter.as_deref(), Some("grok"));
+        assert_eq!(cfg.intakes.len(), 1);
+        assert_eq!(cfg.intakes[0].name, "teams");
+        assert_eq!(cfg.intakes[0].adapter.as_deref(), Some("claude"));
+        assert!(!cfg.intakes.iter().any(|source| source.name == "paused"));
+        assert_eq!(
+            cfg.item_adapter("teams", Some("grok")).unwrap().as_deref(),
+            Some("grok")
+        );
+        assert_eq!(
+            cfg.item_adapter("teams", None).unwrap().as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            cfg.item_adapter("paused", None).unwrap().as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            cfg.item_adapter("plain", None).unwrap().as_deref(),
+            Some("grok")
+        );
+        assert_eq!(
+            cfg.item_adapter("other", None).unwrap().as_deref(),
+            Some("grok")
+        );
+        assert!(cfg.item_adapter("teams", Some("codex")).is_err());
+        assert!(parse_config("[intake.paused]\nenabled = false\nadapter = \"codex\"\n").is_err());
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "default_adapter = \"codex\"\n",
+        )
+        .unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(bad).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

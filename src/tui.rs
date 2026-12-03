@@ -903,6 +903,8 @@ mod tests {
             publish_root: std::path::PathBuf::from("/tmp/keel-tui-unused/artifacts"),
             config_dir: std::path::PathBuf::from("/tmp/keel-tui-unused/config"),
             intakes: Vec::new(),
+            source_adapters: std::collections::BTreeMap::new(),
+            default_adapter: None,
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
