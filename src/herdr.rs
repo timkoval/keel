@@ -101,6 +101,22 @@ pub(crate) fn prompt_claude(
 }
 
 pub(crate) fn agent_alive(bin: &Path, agent: &str) -> Result<bool> {
+    Ok(!matches!(
+        agent_presence(bin, agent)?,
+        AgentPresence::Absent
+    ))
+}
+
+/// `done` and `idle` are a finished turn. `working` and `blocked` are not.
+/// An unknown status stays `Busy` so a session is not closed by mistake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentPresence {
+    Absent,
+    Busy,
+    Finished,
+}
+
+pub(crate) fn agent_presence(bin: &Path, agent: &str) -> Result<AgentPresence> {
     check_name(agent)?;
     let value = herdr_value(
         bin,
@@ -108,12 +124,80 @@ pub(crate) fn agent_alive(bin: &Path, agent: &str) -> Result<bool> {
         &["agent".into(), "get".into(), agent.into()],
     );
     match value {
-        Ok(_) => Ok(true),
         // The formatted error always contains the subcommand. Only a missing
         // agent means the session is gone. A dead server is a real failure.
-        Err(err) if err.to_string().contains("agent_not_found") => Ok(false),
+        Err(err) if err.to_string().contains("agent_not_found") => Ok(AgentPresence::Absent),
+        Err(err) => Err(err),
+        Ok(value) => {
+            let status = value
+                .get("result")
+                .and_then(|result| result.get("agent"))
+                .and_then(|agent| agent.get("agent_status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if status == "done" || status == "idle" {
+                Ok(AgentPresence::Finished)
+            } else {
+                Ok(AgentPresence::Busy)
+            }
+        }
+    }
+}
+
+/// Close the pane that holds this agent. Intake calls this after the result
+/// is read, and again when a previous run left a finished session behind.
+/// A card session is not closed: the next role prompts that same session.
+/// A missing agent is already closed. The last pane of the `keel` workspace
+/// may refuse `pane close`; that workspace is then closed and created again
+/// on the next run.
+pub(crate) fn close_agent(bin: &Path, agent: &str) -> Result<()> {
+    check_name(agent)?;
+    let value = herdr_value(
+        bin,
+        Path::new("."),
+        &["agent".into(), "get".into(), agent.into()],
+    );
+    let value = match value {
+        Err(err) if err.to_string().contains("agent_not_found") => return Ok(()),
+        other => other?,
+    };
+    let row = value
+        .get("result")
+        .and_then(|result| result.get("agent"))
+        .ok_or_else(|| Error::Invalid("herdr agent get returned no agent".into()))?;
+    let pane = row
+        .get("pane_id")
+        .and_then(Value::as_str)
+        .filter(|pane| !pane.is_empty())
+        .ok_or_else(|| Error::Invalid("herdr agent get returned no pane".into()))?;
+    let workspace = row.get("workspace_id").and_then(Value::as_str);
+    match herdr(
+        bin,
+        Path::new("."),
+        &["pane".into(), "close".into(), pane.to_string()],
+    ) {
+        Ok(_) => Ok(()),
+        Err(err) if err.to_string().contains("confirmation_required") => {
+            let Some(workspace) = workspace else {
+                return Err(err);
+            };
+            if keel_workspace(bin)?.as_deref() != Some(workspace) {
+                return Err(err);
+            }
+            herdr(
+                bin,
+                Path::new("."),
+                &["workspace".into(), "close".into(), workspace.to_string()],
+            )?;
+            Ok(())
+        }
         Err(err) => Err(err),
     }
+}
+
+fn keel_workspace(bin: &Path) -> Result<Option<String>> {
+    let listed = herdr(bin, Path::new("."), &["workspace".into(), "list".into()])?;
+    Ok(workspace_id(&listed))
 }
 
 fn check_name(agent: &str) -> Result<()> {
@@ -340,7 +424,7 @@ fn label(args: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_name, prompt_claude};
+    use super::{agent_name, agent_presence, close_agent, prompt_claude, AgentPresence};
 
     fn scratch() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -444,6 +528,93 @@ esac
         assert_eq!(log.matches("agent prompt").count(), 3, "{log}");
         assert!(log.contains("pane split"), "{log}");
         assert_eq!(agent_name("k_ABC", "plan"), "kabc-plan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_intake_agent_is_closed_and_a_busy_one_is_not() {
+        let dir = scratch();
+        let bin = dir.join("herdr");
+        let state = dir.join("state");
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+set -eu
+state={state}
+mkdir -p "$state"
+printf '%s\n' "$*" >> "$state/log"
+case "$1 $2" in
+  'agent get')
+    if [ ! -f "$state/status" ]; then
+      echo 'agent_not_found' >&2
+      exit 1
+    fi
+    status=$(cat "$state/status")
+    printf '%s\n' '{{"result":{{"agent":{{"agent_status":"'"$status"'","pane_id":"wR:p9","workspace_id":"wR"}}}}}}'
+    ;;
+  'pane close')
+    if [ -f "$state/confirm" ]; then
+      echo 'confirmation_required' >&2
+      exit 1
+    fi
+    printf '%s\n' '{{"result":{{"type":"pane_closed"}}}}'
+    ;;
+  'workspace list')
+    printf '%s\n' '{{"result":{{"workspaces":[{{"workspace_id":"wR","label":"keel"}}]}}}}'
+    ;;
+  'workspace close')
+    printf '%s\n' '{{"result":{{"type":"workspace_closed"}}}}'
+    ;;
+  *)
+    echo "unexpected $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+                state = state.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        assert_eq!(
+            agent_presence(&bin, "intaketeams-auto").unwrap(),
+            AgentPresence::Absent
+        );
+        close_agent(&bin, "intaketeams-auto").unwrap();
+        let log = std::fs::read_to_string(state.join("log")).unwrap();
+        assert!(!log.contains("pane close"), "{log}");
+
+        std::fs::write(state.join("status"), "working").unwrap();
+        assert_eq!(
+            agent_presence(&bin, "intaketeams-auto").unwrap(),
+            AgentPresence::Busy
+        );
+        std::fs::write(state.join("status"), "blocked").unwrap();
+        assert_eq!(
+            agent_presence(&bin, "intaketeams-auto").unwrap(),
+            AgentPresence::Busy
+        );
+        std::fs::write(state.join("status"), "done").unwrap();
+        assert_eq!(
+            agent_presence(&bin, "intaketeams-auto").unwrap(),
+            AgentPresence::Finished
+        );
+        close_agent(&bin, "intaketeams-auto").unwrap();
+        std::fs::write(state.join("status"), "idle").unwrap();
+        assert_eq!(
+            agent_presence(&bin, "intaketeams-auto").unwrap(),
+            AgentPresence::Finished
+        );
+        std::fs::write(state.join("confirm"), "1").unwrap();
+        close_agent(&bin, "intaketeams-auto").unwrap();
+        let log = std::fs::read_to_string(state.join("log")).unwrap();
+        assert!(log.contains("pane close wR:p9"), "{log}");
+        assert!(log.contains("workspace close wR"), "{log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
