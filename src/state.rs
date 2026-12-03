@@ -49,6 +49,14 @@ enum ItemState {
     AwaitingMerge,
     MergeConflict,
     Merged,
+    /// Ops plan is approved. The prepare run has not finished.
+    Preparing,
+    /// Ops prepare wrote the diff. Nothing has been applied.
+    AwaitingApproval,
+    /// Ops apply is in progress.
+    Applying,
+    /// Ops change was applied. Not a git merge and not a pull request.
+    Done,
     Dropped,
 }
 
@@ -65,6 +73,10 @@ impl ItemState {
             ItemState::AwaitingMerge => "awaiting_merge",
             ItemState::MergeConflict => "merge_conflict",
             ItemState::Merged => "merged",
+            ItemState::Preparing => "preparing",
+            ItemState::AwaitingApproval => "awaiting_approval",
+            ItemState::Applying => "applying",
+            ItemState::Done => "done",
             ItemState::Dropped => "dropped",
         }
     }
@@ -81,6 +93,10 @@ impl ItemState {
             "awaiting_merge" => ItemState::AwaitingMerge,
             "merge_conflict" => ItemState::MergeConflict,
             "merged" => ItemState::Merged,
+            "preparing" => ItemState::Preparing,
+            "awaiting_approval" => ItemState::AwaitingApproval,
+            "applying" => ItemState::Applying,
+            "done" => ItemState::Done,
             "dropped" => ItemState::Dropped,
             other => {
                 return Err(Error::Invalid(format!("unknown item state {other}")));
@@ -139,6 +155,10 @@ pub enum Role {
     Resolve,
     /// Review that resolution. A clean result continues the merge.
     ResolveReview,
+    /// Ops. Show the change. Do not apply it.
+    Prepare,
+    /// Ops. Apply the prepared change.
+    Apply,
 }
 
 impl Role {
@@ -150,6 +170,8 @@ impl Role {
             Role::Review => "review",
             Role::Resolve => "resolve",
             Role::ResolveReview => "resolve_review",
+            Role::Prepare => "prepare",
+            Role::Apply => "apply",
         }
     }
 }
@@ -236,6 +258,12 @@ pub struct RawIntake {
     pub body: String,
     pub repo: Option<PathBuf>,
     pub target_branch: Option<String>,
+    /// `code` or `ops`. Empty is rejected.
+    pub kind: String,
+    /// When set, the item is created already `dropped` and never enters inbox.
+    pub drop_reason: Option<String>,
+    /// https link back to the source message. Not HTML.
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -329,12 +357,20 @@ pub struct PlanDocument {
 struct Item {
     title: String,
     state: ItemState,
+    kind: String,
     repo: Option<String>,
     target_branch: Option<String>,
     plan_json: Option<String>,
     claim_token: Option<String>,
     claim_external: bool,
     claim_pid: Option<i64>,
+}
+
+fn is_terminal(state: ItemState) -> bool {
+    matches!(
+        state,
+        ItemState::Merged | ItemState::Dropped | ItemState::Done
+    )
 }
 
 struct Job {
@@ -388,6 +424,32 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
     if raw.external_id.as_deref().is_some_and(str::is_empty) {
         return Err(Error::Invalid("external_id is empty".into()));
     }
+    if !matches!(raw.kind.as_str(), "code" | "ops") {
+        return Err(Error::Invalid("kind must be code or ops".into()));
+    }
+    let drop_reason = match raw.drop_reason.as_deref() {
+        None => None,
+        Some(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(Error::Invalid("drop reason is empty".into()));
+            }
+            if text.chars().count() > 500 {
+                return Err(Error::Invalid("drop reason exceeds 500 characters".into()));
+            }
+            Some(text.to_string())
+        }
+    };
+    if let Some(link) = raw.link.as_deref() {
+        if !https_url(link) {
+            return Err(Error::Invalid("link must be an https URL".into()));
+        }
+    }
+    let initial = if drop_reason.is_some() {
+        ItemState::Dropped
+    } else {
+        ItemState::Inbox
+    };
     let repo = match &raw.repo {
         Some(path) => Some(path_to_utf8(path)?),
         None => None,
@@ -409,8 +471,8 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
         tx.execute(
             "INSERT INTO items (
                 id, title, body, source, external_id, repo, target_branch,
-                state, plan_rev, summary, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'inbox', 0, '', ?8, ?8)",
+                state, kind, drop_reason, link, plan_rev, summary, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, '', ?12, ?12)",
             params![
                 id,
                 title,
@@ -419,6 +481,10 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
                 raw.external_id,
                 repo,
                 target_branch,
+                initial.as_str(),
+                raw.kind,
+                drop_reason,
+                raw.link,
                 now
             ],
         )?;
@@ -430,8 +496,8 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
             None,
             "create",
             None,
-            Some(ItemState::Inbox.as_str()),
-            None,
+            Some(initial.as_str()),
+            drop_reason.as_deref(),
         )?;
         Ok(id)
     })
@@ -456,9 +522,17 @@ pub fn claim_item(conn: &mut Connection, item_id: &str, spec: ClaimSpec) -> Resu
                     "resolve claim requires merge_conflict",
                 ));
             }
+            (Role::Prepare, ItemState::Preparing) if item.kind == "ops" => ItemState::Preparing,
+            (Role::Apply, ItemState::Applying) if item.kind == "ops" => ItemState::Applying,
+            (Role::Prepare | Role::Apply, _) => {
+                return Err(conflict(
+                    item.state,
+                    "ops claim requires preparing or applying",
+                ));
+            }
             (Role::Implement | Role::Review, _) => {
                 return Err(Error::Invalid(
-                    "item claim role must be plan, revise, or resolve".into(),
+                    "item claim role must be plan, revise, resolve, prepare, or apply".into(),
                 ));
             }
         };
@@ -559,7 +633,12 @@ pub fn claim_job(conn: &mut Connection, job_id: &str, spec: ClaimSpec) -> Result
                 }
                 JobState::InReview
             }
-            Role::Plan | Role::Revise | Role::Resolve | Role::ResolveReview => {
+            Role::Plan
+            | Role::Revise
+            | Role::Resolve
+            | Role::ResolveReview
+            | Role::Prepare
+            | Role::Apply => {
                 return Err(Error::Invalid(
                     "job claim role must be implement or review".into(),
                 ));
@@ -652,6 +731,9 @@ pub fn release_item(conn: &mut Connection, item_id: &str, release: Release) -> R
             ItemState::Revising => ItemState::AwaitingPlanReview,
             // The conflict stays. Releasing the fixer or the reviewer does not merge.
             ItemState::MergeConflict => ItemState::MergeConflict,
+            // A dead prepare or apply is not started again.
+            ItemState::Preparing => ItemState::Preparing,
+            ItemState::Applying => ItemState::Applying,
             _ => {
                 return Err(conflict(
                     item.state,
@@ -1104,7 +1186,7 @@ pub fn note(conn: &mut Connection, item_id: &str, text: &str) -> Result<String> 
     }
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
-        if matches!(item.state, ItemState::Merged | ItemState::Dropped) {
+        if is_terminal(item.state) {
             return Err(conflict(item.state, "cannot note a terminal item"));
         }
         let now = sql_now(tx)?;
@@ -1145,7 +1227,7 @@ pub fn note(conn: &mut Connection, item_id: &str, text: &str) -> Result<String> 
 pub fn waive(conn: &mut Connection, item_id: &str, point_id: &str) -> Result<()> {
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
-        if matches!(item.state, ItemState::Merged | ItemState::Dropped) {
+        if is_terminal(item.state) {
             return Err(conflict(item.state, "cannot waive a terminal item"));
         }
         let status: Option<String> = tx
@@ -1215,6 +1297,9 @@ pub fn approve(conn: &mut Connection, item_id: &str, base_sha: &str) -> Result<V
         }
         if open_point_count(tx, item_id)? > 0 {
             return Err(conflict(item.state, "approve blocked by an open point"));
+        }
+        if item.kind == "ops" {
+            return approve_ops(tx, item_id, &item);
         }
         if item.repo.as_deref().unwrap_or("").is_empty()
             || item.target_branch.as_deref().unwrap_or("").is_empty()
@@ -1288,6 +1373,215 @@ pub fn approve(conn: &mut Connection, item_id: &str, base_sha: &str) -> Result<V
         )?;
         Ok(ids)
     })
+}
+
+fn approve_ops(tx: &Transaction, item_id: &str, item: &Item) -> Result<Vec<String>> {
+    let Some(plan_json) = item.plan_json.as_deref() else {
+        return Err(conflict(item.state, "plan_json is missing"));
+    };
+    let tools = plan_tools(plan_json)?;
+    if tools.is_empty() {
+        return Err(conflict(item.state, "ops plan must name tools"));
+    }
+    let now = sql_now(tx)?;
+    set_item_state(tx, item_id, ItemState::Preparing, &now)?;
+    event(
+        tx,
+        &now,
+        HUMAN,
+        Some(item_id),
+        None,
+        "approve",
+        Some(item.state.as_str()),
+        Some(ItemState::Preparing.as_str()),
+        None,
+    )?;
+    Ok(Vec::new())
+}
+
+/// Store the dry-run diff and wait for a person. Does not apply the change.
+pub fn submit_prepare(
+    conn: &mut Connection,
+    item_id: &str,
+    claim_token: &str,
+    document: &str,
+) -> Result<()> {
+    let diff = required_text_field(document, "diff")?;
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.kind != "ops" || item.state != ItemState::Preparing {
+            return Err(conflict(item.state, "prepare submit requires preparing"));
+        }
+        match_token(item.claim_token.as_deref(), claim_token, item.state)?;
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET prepare_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![document, now, item_id],
+        )?;
+        clear_item_claim(
+            tx,
+            item_id,
+            ItemState::AwaitingApproval,
+            &now,
+            Some(claim_token),
+            None,
+        )?;
+        let detail = clip_detail(&diff);
+        event(
+            tx,
+            &now,
+            WORKER,
+            Some(item_id),
+            None,
+            "submit_prepare",
+            Some(item.state.as_str()),
+            Some(ItemState::AwaitingApproval.as_str()),
+            Some(&detail),
+        )?;
+        Ok(())
+    })
+}
+
+/// The person accepted the diff. The apply run has not started yet.
+pub fn approve_change(conn: &mut Connection, item_id: &str) -> Result<()> {
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.kind != "ops" || item.state != ItemState::AwaitingApproval {
+            return Err(conflict(item.state, "apply requires awaiting_approval"));
+        }
+        let now = sql_now(tx)?;
+        set_item_state(tx, item_id, ItemState::Applying, &now)?;
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(item_id),
+            None,
+            "approve_change",
+            Some(item.state.as_str()),
+            Some(ItemState::Applying.as_str()),
+            None,
+        )?;
+        Ok(())
+    })
+}
+
+/// Send the diff back. The note is what the next prepare run reads.
+pub fn reject_change(conn: &mut Connection, item_id: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::Invalid("reject text is empty".into()));
+    }
+    if text.chars().count() > 4000 {
+        return Err(Error::Invalid("reject text exceeds 4000 characters".into()));
+    }
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.kind != "ops" || item.state != ItemState::AwaitingApproval {
+            return Err(conflict(item.state, "reject requires awaiting_approval"));
+        }
+        let now = sql_now(tx)?;
+        set_item_state(tx, item_id, ItemState::Preparing, &now)?;
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(item_id),
+            None,
+            "reject_change",
+            Some(item.state.as_str()),
+            Some(ItemState::Preparing.as_str()),
+            Some(text),
+        )?;
+        Ok(())
+    })
+}
+
+pub fn submit_apply(
+    conn: &mut Connection,
+    item_id: &str,
+    claim_token: &str,
+    document: &str,
+) -> Result<()> {
+    let summary = required_text_field(document, "summary")?;
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.kind != "ops" || item.state != ItemState::Applying {
+            return Err(conflict(item.state, "apply submit requires applying"));
+        }
+        match_token(item.claim_token.as_deref(), claim_token, item.state)?;
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET apply_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![document, now, item_id],
+        )?;
+        clear_item_claim(tx, item_id, ItemState::Done, &now, Some(claim_token), None)?;
+        let detail = clip_detail(&summary);
+        event(
+            tx,
+            &now,
+            WORKER,
+            Some(item_id),
+            None,
+            "submit_apply",
+            Some(item.state.as_str()),
+            Some(ItemState::Done.as_str()),
+            Some(&detail),
+        )?;
+        Ok(())
+    })
+}
+
+fn clip_detail(text: &str) -> String {
+    let mut out: String = text.chars().take(500).collect();
+    if text.chars().count() > 500 {
+        out.push('…');
+    }
+    out
+}
+
+fn required_text_field(document: &str, key: &str) -> Result<String> {
+    if document.len() > DOC_MAX {
+        return Err(Error::Invalid("document exceeds 256 KiB".into()));
+    }
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|err| Error::Invalid(format!("result is not JSON: {err}")))?;
+    let text = value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| Error::Invalid(format!("result {key} is empty")))?;
+    Ok(text.to_string())
+}
+
+/// Tool names from a plan. Code plans may omit the array. Ops may not.
+pub fn plan_tools(document: &str) -> Result<Vec<String>> {
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|err| Error::Invalid(format!("plan is not JSON: {err}")))?;
+    let Some(object) = value.as_object() else {
+        return Err(Error::Invalid("plan must be a JSON object".into()));
+    };
+    match object.get("tools") {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Array(entries)) => {
+            let mut tools = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let tool = entry
+                    .as_str()
+                    .ok_or_else(|| Error::Invalid("tool must be a string".into()))?;
+                if tool.is_empty()
+                    || tool.chars().any(|ch| ch.is_control() || ch == '\'')
+                    || tool.starts_with('-')
+                {
+                    return Err(Error::Invalid(format!("refusing tool {tool}")));
+                }
+                tools.push(tool.to_string());
+            }
+            Ok(tools)
+        }
+        Some(_) => Err(Error::Invalid("tools must be an array".into())),
+    }
 }
 
 pub fn submit_implement(
@@ -1656,7 +1950,7 @@ pub fn reject_job(conn: &mut Connection, job_id: &str, text: &str) -> Result<()>
 pub fn drop_item(conn: &mut Connection, item_id: &str, force: bool) -> Result<()> {
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
-        if matches!(item.state, ItemState::Merged | ItemState::Dropped) {
+        if is_terminal(item.state) {
             return Err(conflict(item.state, "terminal items cannot be dropped"));
         }
         let jobs = job_flags(tx, item_id)?;
@@ -1666,7 +1960,11 @@ pub fn drop_item(conn: &mut Connection, item_id: &str, force: bool) -> Result<()
             })
             || matches!(
                 item.state,
-                ItemState::Planning | ItemState::Revising | ItemState::Implementing
+                ItemState::Planning
+                    | ItemState::Revising
+                    | ItemState::Implementing
+                    | ItemState::Preparing
+                    | ItemState::Applying
             );
         if needs_force && !force {
             return Err(conflict(item.state, "drop requires --force"));
@@ -2871,7 +3169,7 @@ fn find_external(tx: &Transaction, source: &str, external_id: &str) -> Result<Op
 fn load_item(tx: &Transaction, item_id: &str) -> Result<Item> {
     let row = tx
         .query_row(
-            "SELECT title, state, repo, target_branch, plan_json, claim_token,
+            "SELECT title, state, kind, repo, target_branch, plan_json, claim_token,
                     claim_external, claim_pid
              FROM items WHERE id = ?1",
             params![item_id],
@@ -2879,12 +3177,13 @@ fn load_item(tx: &Transaction, item_id: &str) -> Result<Item> {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             },
         )
@@ -2892,6 +3191,7 @@ fn load_item(tx: &Transaction, item_id: &str) -> Result<Item> {
     let Some((
         title,
         state,
+        kind,
         repo,
         target_branch,
         plan_json,
@@ -2905,6 +3205,7 @@ fn load_item(tx: &Transaction, item_id: &str) -> Result<Item> {
     Ok(Item {
         title,
         state: ItemState::parse(&state)?,
+        kind,
         repo,
         target_branch,
         plan_json,
@@ -3112,6 +3413,9 @@ mod tests {
             body: "Say what happens at 400 files".into(),
             repo: repo.then(|| PathBuf::from("/tmp/repo")),
             target_branch: repo.then(|| "main".into()),
+            kind: "code".into(),
+            drop_reason: None,
+            link: None,
         }
     }
 
@@ -3478,6 +3782,112 @@ mod tests {
         let err = validate_plan_json(r#"{"jobs":[{"title":"t","subjobs":{}}]}"#).unwrap_err();
         assert!(matches!(err, Error::Invalid(_)));
         assert!(validate_plan_json(&"x".repeat(DOC_MAX + 1)).is_err());
+    }
+
+    #[test]
+    fn ops_prepare_waits_for_approval_and_a_skip_stays_dropped() {
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.kind = "ops".into();
+        raw.title = "Rotate the flag".into();
+        let id = create_item(&mut conn, raw).unwrap();
+        let claim = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+        let plan = r#"{"summary":"Show the flag, then set it.","jobs":[],"tools":["cms"]}"#;
+        submit_plan(
+            &mut conn,
+            &id,
+            &claim.token,
+            plan,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        let jobs = approve(&mut conn, &id, "unused").unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(item_state(&mut conn, &id), "preparing");
+
+        let bare = r#"{"summary":"no tools","jobs":[]}"#;
+        conn.execute(
+            "UPDATE items SET plan_json = ?1, state = 'awaiting_plan_review' WHERE id = ?2",
+            params![bare, id],
+        )
+        .unwrap();
+        assert!(approve(&mut conn, &id, "unused").is_err());
+        conn.execute(
+            "UPDATE items SET plan_json = ?1, state = 'preparing' WHERE id = ?2",
+            params![plan, id],
+        )
+        .unwrap();
+
+        assert!(plan_tools(r#"{"tools":["-rf"]}"#).is_err());
+        assert!(plan_tools(r#"{"tools":["cms'"]}"#).is_err());
+        assert!(plan_tools(r#"{"tools":[""]}"#).is_err());
+        assert!(plan_tools(r#"{"summary":"s"}"#).unwrap().is_empty());
+
+        let prepare = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:prepare", Role::Prepare),
+        )
+        .unwrap();
+        assert!(submit_prepare(&mut conn, &id, &prepare.token, r#"{"diff":""}"#).is_err());
+        submit_prepare(
+            &mut conn,
+            &id,
+            &prepare.token,
+            r#"{"diff":"would set flag=1"}"#,
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        assert!(claim_token_item(&mut conn, &id).is_none());
+
+        reject_change(&mut conn, &id, "show the old value too").unwrap();
+        assert_eq!(item_state(&mut conn, &id), "preparing");
+        let again = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:prepare", Role::Prepare),
+        )
+        .unwrap();
+        release_item(&mut conn, &id, Release::human()).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "preparing");
+        assert!(claim_token_item(&mut conn, &id).is_none());
+        let held = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:prepare", Role::Prepare),
+        )
+        .unwrap();
+        assert_ne!(held.token, again.token);
+        submit_prepare(&mut conn, &id, &held.token, r#"{"diff":"old=0 new=1"}"#).unwrap();
+
+        approve_change(&mut conn, &id).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "applying");
+        let apply =
+            claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
+        submit_apply(&mut conn, &id, &apply.token, r#"{"summary":"flag is 1"}"#).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "done");
+        assert!(note(&mut conn, &id, "too late").is_err());
+
+        let mut skip = intake(false);
+        skip.external_id = Some("m-1".into());
+        skip.source = "teams".into();
+        skip.drop_reason = Some("chatter".into());
+        skip.link = Some("https://teams.example/m/1".into());
+        let skipped = create_item(&mut conn, skip.clone()).unwrap();
+        assert_eq!(item_state(&mut conn, &skipped), "dropped");
+        skip.title = "A different title".into();
+        skip.drop_reason = None;
+        let again_id = create_item(&mut conn, skip).unwrap();
+        assert_eq!(again_id, skipped);
+        assert_eq!(item_state(&mut conn, &skipped), "dropped");
+        assert!(create_item(
+            &mut conn,
+            RawIntake {
+                link: Some("http://teams.example/m".into()),
+                ..intake(false)
+            },
+        )
+        .is_err());
     }
 
     #[test]

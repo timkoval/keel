@@ -43,9 +43,11 @@ keel add --repo ~/git-local/some-repo --branch feat/short-name "Short title"
 keel add --repo ~/git-local/some-repo --body "What to change" "Short title"
 ```
 
-The title is one argument. `--repo` is the checkout the agents will use. `--branch` is the branch `keel merge` updates, and it is fixed at add time. Set both. Keel does not substitute the repo's current branch, and a plan against a repo with no branch stops with `target_branch is unset`. Without `--body`, a terminal records an empty body. A pipe becomes the body, up to 32 KiB.
+The title is one argument. `--repo` is the checkout the agents will use. `--branch` is the branch `keel merge` updates, and it is fixed at add time. Set both for a code item. Keel does not substitute the repo's current branch, and a plan against a repo with no branch stops with `target_branch is unset`. Without `--body`, a terminal records an empty body. A pipe becomes the body, up to 32 KiB.
 
-The command prints the item id and the card URL. `keel add` does not start an agent. An agent files an item with this same command, including both `--repo` and `--branch`.
+`--kind` is `code` or `ops`. Leaving it out means `code`. `--source` and `--external-id` record where the item came from. The same source and id return the existing item and do not open a second one. `--link` is an https URL back to that message. `--drop` files the item already `dropped`, with that text as the reason, so a skip is still on the board.
+
+The command prints the item id and the card URL. `keel add` does not start an agent. An agent files an item with this same command, including both `--repo` and `--branch` when the work is code.
 
 ## A session that is already running
 
@@ -60,7 +62,7 @@ keel submit ID --token TOKEN --file plan.json
 
 `keel claim` stores no pid. `keel heartbeat ID --token TOKEN` only slides the lease timestamp. Keel does not expire this row, and it stays claimed until `keel release ID`.
 
-`keel add --adapter claude` makes that card's later plan, revise, implement, review, and conflict fixer start an interactive Claude session. The daemon calls `herdr`. It opens one workspace labeled `keel` without focusing it, so it stays out of the workspace you are typing in. A second card, or the same card in a different permission mode, gets another pane in that workspace. A free pane is reused only when it is already in that card's worktree. Plan, revise, and review use `--permission-mode plan`. Implement and resolve use `auto`. The same card and mode reuse that session. Claude does the work itself. `-p` and `--message` are not used. A card without `--adapter claude` stays on Grok.
+`keel add --adapter claude` makes that card's later plan, revise, implement, review, prepare, apply, and conflict fixer start an interactive Claude session. The daemon calls `herdr`. It opens one workspace labeled `keel` without focusing it, so it stays out of the workspace you are typing in. A second card, or the same card in a different permission mode, gets another pane in that workspace. A free pane is reused only when it is already in that card's worktree. Plan, revise, and review use `--permission-mode plan`. Implement and resolve use `auto`. The same card and mode reuse that session. Claude does the work itself. `-p` and `--message` are not used. A card without `--adapter claude` stays on Grok.
 
 ## One item, end to end
 
@@ -169,7 +171,11 @@ Item states, in the order the board shows them:
 | `awaiting_merge` | Wait. The daemon merges when the checkout is clean and on the branch |
 | `merge_conflict` | Wait for the resolution review, or fix the integrate worktree yourself |
 | `merged` | The job branches are on the feature branch. The pull request into `main` is still open until you merge it |
-| `dropped` | Left the queue |
+| `preparing` | An ops item. The prepare run is showing the change and has not applied it |
+| `awaiting_approval` | Read the dry-run on the board. Approve applies it. Reject, with a note, prepares again |
+| `applying` | The apply run is making that change. It does not commit or push |
+| `done` | The ops change was applied. This is not a git merge |
+| `dropped` | Left the queue. A triage skip lands here with the reason |
 
 A job moves `queued` → `implementing` → `ready_for_review` → `in_review` → `feedback_pending`. From `feedback_pending`, accept finishes it and reject returns it to `queued`.
 
@@ -187,7 +193,22 @@ On the host:
 | Card | printed by `keel add` and `keel url ID` |
 | Health | `http://127.0.0.1:7431/health` |
 
-While an item is `merge_conflict`, the card, the board, and any job review page show how many fixer passes this conflict has used (`fixer 2 of 3`, or `fixer stopped, 3 of 3` once the cap is reached). The board and the card each reload every 30 seconds and keep the scroll position. A comment that is focused or already typed waits. The comment box is on the card, not the board. That comment is an open point, the same as `keel note`. The card lists every remark and, under the ones a revision answered, that revision's summary. The board shows only the latest remark, linking to the card. A plan in review has an approve button on the board. Approve pins the current tip of the item's target branch and does not merge. A clean approved review has a review link, a fix button, and an approve button on that job. A residual risk is sent back without the approve button. Fix sends the leaf back to the implementer. Approve accepts the leaf and does not merge. A browser will only submit those forms from the page itself. `POST /board` and every other document path are still rejected. The daemon merges an accepted item when the checkout is ready. The merge command stays on the CLI as well.
+While an item is `merge_conflict`, the card, the board, and any job review page show how many fixer passes this conflict has used (`fixer 2 of 3`, or `fixer stopped, 3 of 3` once the cap is reached). The board and the card each reload every 30 seconds and keep the scroll position. A comment that is focused or already typed waits. The comment box is on the card, not the board. That comment is an open point, the same as `keel note`. The card lists every remark and, under the ones a revision answered, that revision's summary. The board shows only the latest remark, linking to the card. A plan in review has an approve button on the board. Approve pins the current tip of the item's target branch and does not merge. An ops item has no jobs. That approve starts prepare instead. While the item is `awaiting_approval` the board shows the dry-run, an approve button, and a reject box. Approve starts apply. Reject starts prepare again. A prepare or apply that dies stays where it is. `keel run ID --role prepare` or `--role apply` starts it again. Those runs use a scratch directory, not a git worktree, and a Claude session is limited to the tools named in the plan. A clean approved review has a review link, a fix button, and an approve button on that job. A residual risk is sent back without the approve button. Fix sends the leaf back to the implementer. Approve accepts the leaf and does not merge. A browser will only submit those forms from the page itself. `POST /board` and every other document path are still rejected. The daemon merges an accepted item when the checkout is ready. The merge command stays on the CLI as well.
+
+## Intake
+
+Keel does not know Teams, Slack, or mail. A block in `~/.config/keel/config.toml` names a skill and an interval. `enabled = false`, or no `enabled` key, schedules nothing.
+
+```
+[intake.teams]
+enabled = true
+every   = "15m"
+skill   = "keel:teams-intake"
+```
+
+`every` is at least 60 seconds and ends in `s`, `m`, or `h`. On each interval the daemon starts one Claude session in the Herdr workspace labeled `keel`, without focusing it. The skill files items with `keel add`. It writes `{"cursor":"..."}` when it is done. A missing cursor keeps the previous one. The next interval does not start while that session is still running.
+
+`keel:teams-intake` ships in `plugin/skills/teams-intake/SKILL.md`. It searches messages since the cursor, keeps those that mention your user id, and files `code`, `ops`, or a dropped skip. A name with no @-mention is not recorded. The connector is read-only, so the card links to the message instead of replying. Edit the repo map in that file. Another source is another skill name and another `[intake.<name>]` block.
 
 ## Check the daemon
 

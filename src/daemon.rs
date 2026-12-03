@@ -1,5 +1,6 @@
 //! One process owns the database. Mutations stay on the Unix socket, except
-//! the card comment form, the plan approve form, and the job approve and fix forms.
+//! the card comment form, the plan approve form, the ops approve and reject
+//! forms, and the job approve and fix forms.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -50,6 +51,10 @@ pub(crate) const ITEM_STATES: &[&str] = &[
     "awaiting_merge",
     "merge_conflict",
     "merged",
+    "preparing",
+    "awaiting_approval",
+    "applying",
+    "done",
     "dropped",
 ];
 
@@ -66,6 +71,8 @@ struct Shared {
     /// Feature-branch publish talks to the network. The next tick skips it
     /// while one sweep is still pushing.
     pr_sweep: AtomicBool,
+    /// Intake source names whose triage run has not returned.
+    intake_busy: Mutex<std::collections::BTreeSet<String>>,
 }
 
 pub(crate) struct LockGuard {
@@ -140,6 +147,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
         config: config.clone(),
         auto_revise,
         pr_sweep: AtomicBool::new(false),
+        intake_busy: Mutex::new(std::collections::BTreeSet::new()),
     });
     // Before accept, so a restart cannot hand the worktree to a new claim
     // while the previous group is still alive. Failures leave the row leased.
@@ -184,6 +192,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_feedback(&shared);
                 sweep_auto_merge(&shared);
                 sweep_feature_prs(&shared);
+                spawn_intake(&shared);
             });
         }
         if idle {
@@ -580,7 +589,7 @@ fn board_post_route(path: &str) -> Option<(&str, &str)> {
     if parts.next().is_some() || !render::safe_id(id) {
         return None;
     }
-    if !matches!(action, "note" | "approve") {
+    if !matches!(action, "note" | "approve" | "apply" | "reject") {
         return None;
     }
     Some((id, action))
@@ -653,6 +662,8 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
     match action {
         "note" => board_note(shared, id, req),
         "approve" => board_approve(shared, id),
+        "apply" => board_apply(shared, id),
+        "reject" => board_reject(shared, id, req),
         _ => method_not_allowed("GET"),
     }
 }
@@ -690,13 +701,14 @@ fn board_approve(shared: &Arc<Shared>, id: &str) -> Response {
             Err(err) => return board_fail(err),
         };
         match conn.query_row(
-            "SELECT state, repo, target_branch FROM items WHERE id = ?1",
+            "SELECT state, kind, repo, target_branch FROM items WHERE id = ?1",
             params![id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 ))
             },
         ) {
@@ -705,10 +717,30 @@ fn board_approve(shared: &Arc<Shared>, id: &str) -> Response {
             Err(err) => Err(Error::Sqlite(err)),
         }
     };
-    let (state_name, repo, branch) = match located {
+    let (state_name, kind, repo, branch) = match located {
         Ok(row) => row,
         Err(err) => return board_fail(err),
     };
+    if kind == "ops" {
+        if state_name != "awaiting_plan_review" {
+            return board_fail(Error::Conflict {
+                state: state_name,
+                message: "approve requires awaiting_plan_review".into(),
+            });
+        }
+        let approved = {
+            let mut conn = match lock_db(&shared.db) {
+                Ok(conn) => conn,
+                Err(err) => return board_fail(err),
+            };
+            state::approve(&mut conn, id, "-")
+        };
+        if let Err(err) = approved {
+            return board_fail(err);
+        }
+        maybe_auto_prepare(shared, id);
+        return see_other("/board");
+    }
     if state_name != "awaiting_plan_review" {
         return board_fail(Error::Conflict {
             state: state_name,
@@ -999,8 +1031,83 @@ fn ticket_session_busy(conn: &Connection, target: Target, id: &str) -> Result<bo
     Ok(false)
 }
 
-/// Approve starts every leaf. Reject and retry start that one leaf again.
-/// A claim that already happened is not started again, so a dead run stays queued.
+/// One triage run per source. A source still in `intake_busy` is left alone.
+fn spawn_intake(shared: &Arc<Shared>) {
+    for source in shared.config.intakes.clone() {
+        {
+            let Ok(mut held) = shared.intake_busy.lock() else {
+                return;
+            };
+            if !held.insert(source.name.clone()) {
+                continue;
+            }
+        }
+        let shared = Arc::clone(shared);
+        thread::spawn(move || {
+            let name = source.name.clone();
+            if let Err(err) = crate::intake::tick(&shared.db, &shared.config, &source) {
+                note_log(
+                    &shared.config.data_dir,
+                    "daemon",
+                    &format!("intake {name}: {err}"),
+                );
+            }
+            if let Ok(mut held) = shared.intake_busy.lock() {
+                held.remove(&name);
+            }
+        });
+    }
+}
+
+/// Plan approval, or a rejected diff, starts prepare. A released prepare is not started again.
+fn maybe_auto_prepare(shared: &Arc<Shared>, id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    start_auto(shared, Target::Item, id, state::Role::Prepare);
+}
+
+fn maybe_auto_apply(shared: &Arc<Shared>, id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    start_auto(shared, Target::Item, id, state::Role::Apply);
+}
+
+fn board_apply(shared: &Arc<Shared>, id: &str) -> Response {
+    let applied = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::approve_change(&mut conn, id)
+    };
+    if let Err(err) = applied {
+        return board_fail(err);
+    }
+    maybe_auto_apply(shared, id);
+    see_other("/board")
+}
+
+fn board_reject(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
+    let text = match form_field(&req.body, "text") {
+        Ok(text) => text,
+        Err(err) => return board_fail(err),
+    };
+    let rejected = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::reject_change(&mut conn, id, &text)
+    };
+    if let Err(err) = rejected {
+        return board_fail(err);
+    }
+    maybe_auto_prepare(shared, id);
+    see_other("/board")
+}
+
 fn maybe_auto_implement_item(shared: &Arc<Shared>, item_id: &str) {
     if !shared.auto_revise {
         return;
@@ -2738,6 +2845,22 @@ fn apply_outcome(
             )?;
             Ok(())
         }
+        state::Role::Prepare => {
+            let document = output.ok_or_else(|| {
+                Error::Invalid(format!("{} did not write a prepare result", launch.adapter))
+            })?;
+            let mut conn = lock_db(&shared.db)?;
+            state::submit_prepare(&mut conn, &launch.id, &launch.token, document)?;
+            Ok(())
+        }
+        state::Role::Apply => {
+            let document = output.ok_or_else(|| {
+                Error::Invalid(format!("{} did not write an apply result", launch.adapter))
+            })?;
+            let mut conn = lock_db(&shared.db)?;
+            state::submit_apply(&mut conn, &launch.id, &launch.token, document)?;
+            Ok(())
+        }
     }
 }
 
@@ -2891,7 +3014,7 @@ fn abandon_worker(shared: &Shared, launch: &WorkerLaunch, reason: &str) -> Resul
     Ok(())
 }
 
-fn note_log(data_dir: &Path, id: &str, line: &str) {
+pub(crate) fn note_log(data_dir: &Path, id: &str, line: &str) {
     let logs = data_dir.join("logs");
     let _ = std::fs::create_dir_all(&logs);
     if render::safe_id(id) {
@@ -2981,6 +3104,11 @@ fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
     let repo = optional_string(obj, "repo")?.filter(|value| !value.is_empty());
     let target_branch = optional_string(obj, "target_branch")?.filter(|value| !value.is_empty());
     let adapter = optional_string(obj, "adapter")?.filter(|value| !value.is_empty());
+    let kind = optional_string(obj, "kind")?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "code".into());
+    let drop_reason = optional_string(obj, "drop_reason")?.filter(|value| !value.is_empty());
+    let link = optional_string(obj, "link")?.filter(|value| !value.is_empty());
     Ok((
         RawIntake {
             source,
@@ -2989,6 +3117,9 @@ fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
             body,
             repo: repo.map(PathBuf::from),
             target_branch,
+            kind,
+            drop_reason,
+            link,
         },
         adapter,
     ))
@@ -3080,8 +3211,10 @@ fn board_response(shared: &Shared) -> Response {
 }
 
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
-    let mut stmt = conn
-        .prepare("SELECT id, title, state, plan_rev, pr_url FROM items ORDER BY updated_at, id")?;
+    let mut stmt = conn.prepare(
+        "SELECT id, title, state, plan_rev, pr_url, prepare_json, link, drop_reason
+             FROM items ORDER BY updated_at, id",
+    )?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -3089,11 +3222,14 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
             row.get::<_, Option<String>>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (id, title, state_name, plan_rev, pr_url) = row?;
+        let (id, title, state_name, plan_rev, pr_url, prepare_json, link, drop_reason) = row?;
         if !render::safe_id(&id) {
             continue;
         }
@@ -3128,6 +3264,9 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             latest: load_latest_note(conn, &id)?,
             integrate_worktree,
             fixer,
+            diff: prepare_diff(prepare_json.as_deref()),
+            link: link.filter(|url| state::https_url(url)),
+            reason: drop_reason.filter(|text| !text.is_empty()),
         });
     }
     Ok(BoardView {
@@ -3137,6 +3276,16 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             .collect(),
         items,
     })
+}
+
+fn prepare_diff(json: Option<&str>) -> Option<String> {
+    let value: Value = serde_json::from_str(json?).ok()?;
+    let text = value.get("diff").and_then(Value::as_str)?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<Vec<BoardJobView>> {
@@ -3326,7 +3475,8 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     let row = conn
         .query_row(
             "SELECT id, title, body, source, repo, target_branch, state, summary,
-                    plan_rev, created_at, updated_at, pr_url
+                    plan_rev, created_at, updated_at, pr_url, kind, prepare_json,
+                    link, drop_reason
              FROM items WHERE id = ?1",
             params![id],
             |row| {
@@ -3347,6 +3497,10 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     fixer: None,
                     pr_url: row.get(11)?,
                     failures: Vec::new(),
+                    kind: row.get(12)?,
+                    diff: prepare_diff(row.get::<_, Option<String>>(13)?.as_deref()),
+                    link: row.get(14)?,
+                    drop_reason: row.get(15)?,
                 })
             },
         )
@@ -3360,6 +3514,12 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     card.failures = load_card_failures(conn, id)?;
     if !card.pr_url.as_deref().is_some_and(state::https_url) {
         card.pr_url = None;
+    }
+    if !card.link.as_deref().is_some_and(state::https_url) {
+        card.link = None;
+    }
+    if card.drop_reason.as_deref().is_some_and(str::is_empty) {
+        card.drop_reason = None;
     }
     Ok(card)
 }
@@ -3495,7 +3655,7 @@ fn load_item_json(conn: &Connection, id: &str, config: &Config) -> Result<Value>
     let row = conn
         .query_row(
             "SELECT id, title, body, source, external_id, repo, target_branch, state,
-                    summary, plan_rev, created_at, updated_at
+                    summary, plan_rev, created_at, updated_at, kind, link, drop_reason
              FROM items WHERE id = ?1",
             params![id],
             |row| {
@@ -3512,6 +3672,9 @@ fn load_item_json(conn: &Connection, id: &str, config: &Config) -> Result<Value>
                     "plan_rev": row.get::<_, i64>(9)?,
                     "created_at": row.get::<_, String>(10)?,
                     "updated_at": row.get::<_, String>(11)?,
+                    "kind": row.get::<_, String>(12)?,
+                    "link": row.get::<_, Option<String>>(13)?,
+                    "drop_reason": row.get::<_, Option<String>>(14)?,
                 }))
             },
         )
@@ -3826,7 +3989,11 @@ fn approve_response(shared: &Arc<Shared>, id: &str, req: &Request, surface_cli: 
     };
     match approved {
         Ok((job_ids, state_name)) => {
-            maybe_auto_implement_item(shared, id);
+            if state_name == "preparing" {
+                maybe_auto_prepare(shared, id);
+            } else {
+                maybe_auto_implement_item(shared, id);
+            }
             finish_plan(
                 shared,
                 id,
@@ -3917,9 +4084,11 @@ fn submit_response(shared: &Shared, id: &str, req: &Request) -> Response {
             Ok(state_name) => match state_name.as_str() {
                 "planning" => state::submit_plan(&mut conn, id, &token, &document, tree),
                 "revising" => state::submit_revision(&mut conn, id, &token, &document, tree),
+                "preparing" => state::submit_prepare(&mut conn, id, &token, &document),
+                "applying" => state::submit_apply(&mut conn, id, &token, &document),
                 _ => Err(Error::Conflict {
                     state: state_name,
-                    message: "submit requires planning or revising".into(),
+                    message: "submit requires planning, revising, preparing, or applying".into(),
                 }),
             },
             Err(err) => Err(err),
@@ -5671,6 +5840,7 @@ mod tests {
             config: cfg.clone(),
             auto_revise: true,
             pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         {
             let conn = open(&cfg.db_path).unwrap();
@@ -5991,6 +6161,7 @@ mod tests {
             config: cfg.clone(),
             auto_revise: true,
             pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         let blocked = _rm.0.join("blocked");
         let other = _rm.0.join("other");
@@ -6065,6 +6236,7 @@ mod tests {
             config: cfg.clone(),
             auto_revise: true,
             pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -6134,6 +6306,7 @@ mod tests {
             config: cfg.clone(),
             auto_revise: false,
             pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         };
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -6212,6 +6385,7 @@ mod tests {
             config: cfg.clone(),
             auto_revise: false,
             pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         settle_review(&shared, "j_fix");
         settle_review(&shared, "j_ok");
@@ -6383,6 +6557,9 @@ mod tests {
                     body: "body".into(),
                     repo: None,
                     target_branch: None,
+                    kind: "code".into(),
+                    drop_reason: None,
+                    link: None,
                 },
             )
             .unwrap();

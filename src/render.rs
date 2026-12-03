@@ -40,6 +40,11 @@ pub struct CardView {
     pub pr_url: Option<String>,
     /// Job title and the handoff error, while that failure is still the latest event.
     pub failures: Vec<(String, String)>,
+    pub kind: String,
+    /// Ops dry-run. Empty for a code item.
+    pub diff: Option<String>,
+    pub link: Option<String>,
+    pub drop_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +138,10 @@ pub struct BoardItemView {
     pub integrate_worktree: Option<String>,
     /// Set only for `merge_conflict`. How many fixer passes this conflict has used.
     pub fixer: Option<FixerCount>,
+    /// Ops dry-run shown while the item is `awaiting_approval`.
+    pub diff: Option<String>,
+    pub link: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Fixer launches since the latest merge attempt, and the cap that stops the loop.
@@ -189,6 +198,11 @@ pub fn card_page(card: &CardView) -> String {
             ("passes", &passes_row(&card.fixer)),
             ("pr", &pr_row(&card.pr_url)),
             ("failures", &failures_row(&card.failures)),
+            ("kind", &kind_row(&card.kind)),
+            ("link", &link_row(&card.link)),
+            ("reason", &reason_row(&card.drop_reason)),
+            ("diff", &diff_block(&card.diff)),
+            ("ops", &ops_forms(card)),
             ("body", &escape(&card.body)),
             ("thread", &thread_html(card)),
             ("comment", &comment_form(card)),
@@ -279,8 +293,52 @@ fn thread_html(card: &CardView) -> String {
     out
 }
 
+fn kind_row(kind: &str) -> String {
+    if kind.is_empty() || kind == "code" {
+        return String::new();
+    }
+    format!("<dt>kind</dt><dd class=\"mono\">{}</dd>", escape(kind))
+}
+
+fn link_row(url: &Option<String>) -> String {
+    let Some(url) = url else {
+        return String::new();
+    };
+    if !crate::state::https_url(url) {
+        return String::new();
+    }
+    format!(
+        "<dt>link</dt><dd><a href=\"{url}\">{url}</a></dd>",
+        url = escape(url)
+    )
+}
+
+fn reason_row(reason: &Option<String>) -> String {
+    let Some(reason) = reason.as_deref().filter(|text| !text.is_empty()) else {
+        return String::new();
+    };
+    format!("<dt>skipped</dt><dd>{}</dd>", escape(reason))
+}
+
+fn diff_block(diff: &Option<String>) -> String {
+    let Some(diff) = diff else {
+        return String::new();
+    };
+    format!("<pre class=\"body diff\">{}</pre>\n", escape(diff))
+}
+
+fn ops_forms(card: &CardView) -> String {
+    if card.state != "awaiting_approval" {
+        return String::new();
+    }
+    format!(
+        "<form class=\"act\" method=\"post\" action=\"/i/{id}/apply\">\n<button class=\"approve\" type=\"submit\">approve</button>\n</form>\n<form class=\"act\" method=\"post\" action=\"/i/{id}/reject\">\n<label>reject<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">reject</button>\n</form>\n",
+        id = escape(&card.id)
+    )
+}
+
 fn comment_form(card: &CardView) -> String {
-    if card.state == "merged" || card.state == "dropped" {
+    if card.state == "merged" || card.state == "dropped" || card.state == "done" {
         return String::new();
     }
     format!(
@@ -618,6 +676,8 @@ pub fn board_page(board: &BoardView) -> String {
                 "latest": item.latest,
                 "fixer_passes": item.fixer.map(|count| count.passes),
                 "fixer_cap": item.fixer.map(|count| count.cap),
+                "link": item.link,
+                "reason": item.reason,
                 "jobs": jobs,
             })
         })
@@ -656,7 +716,7 @@ fn column_class(column: &str) -> &'static str {
     match column {
         "dropped" => "col dropped",
         "merge_conflict" => "col conflict",
-        "merged" => "col done",
+        "merged" | "done" => "col done",
         _ => "col",
     }
 }
@@ -686,6 +746,38 @@ fn board_item_html(item: &BoardItemView) -> String {
         out.push_str("<p class=\"mono dim passes\">");
         out.push_str(&escape(&fixer_label(fixer.passes, fixer.cap)));
         out.push_str("</p>\n");
+    }
+    if let Some(link) = item
+        .link
+        .as_deref()
+        .filter(|url| crate::state::https_url(url))
+    {
+        out.push_str("<a class=\"plan\" href=\"");
+        out.push_str(&escape(link));
+        out.push_str("\">message</a>\n");
+    }
+    if let Some(reason) = &item.reason {
+        out.push_str("<p class=\"mono dim\">skipped: ");
+        out.push_str(&escape(reason));
+        out.push_str("</p>\n");
+    }
+    if item.state == "awaiting_approval" {
+        if let Some(diff) = &item.diff {
+            let shown: String = diff.chars().take(1500).collect();
+            out.push_str("<pre class=\"diff\">");
+            out.push_str(&escape(&shown));
+            out.push_str("</pre>\n");
+        }
+        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+        out.push_str(&escape(&item.id));
+        out.push_str(
+            "/apply\">\n<button class=\"approve\" type=\"submit\">approve</button>\n</form>\n",
+        );
+        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+        out.push_str(&escape(&item.id));
+        out.push_str(
+            "/reject\">\n<label>reject<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">reject</button>\n</form>\n",
+        );
     }
     let mut more = String::new();
     if !item.jobs.is_empty() {
@@ -906,11 +998,14 @@ fn card_doc(card: &CardView) -> Value {
         "summary": card.summary,
         "open_points": points,
         "jobs": [],
-        "diff": Value::Null,
         "verdict": Value::Null,
         "fixer_passes": card.fixer.map(|count| count.passes),
         "fixer_cap": card.fixer.map(|count| count.cap),
         "pr_url": card.pr_url,
+        "item_kind": card.kind,
+        "link": card.link,
+        "drop_reason": card.drop_reason,
+        "diff": card.diff,
         "failures": card.failures.iter().map(|(title, reason)| json!({
             "title": title,
             "reason": reason,
@@ -1155,6 +1250,10 @@ mod tests {
             fixer: None,
             pr_url: None,
             failures: vec![("Leaf".into(), "herdr <agent> failed".into())],
+            kind: "code".into(),
+            diff: None,
+            link: None,
+            drop_reason: None,
         }
     }
 
@@ -1273,6 +1372,10 @@ mod tests {
             "awaiting_merge",
             "merge_conflict",
             "merged",
+            "preparing",
+            "awaiting_approval",
+            "applying",
+            "done",
             "dropped",
         ];
         let html = board_page(&BoardView {
@@ -1325,6 +1428,9 @@ mod tests {
                             failure: None,
                         },
                     ],
+                    diff: None,
+                    link: None,
+                    reason: None,
                 },
                 BoardItemView {
                     id: "k_merge".into(),
@@ -1337,6 +1443,9 @@ mod tests {
                     integrate_worktree: Some("/tmp/keel/worktrees/k_merge/integrate".into()),
                     fixer: Some(FixerCount { passes: 2, cap: 3 }),
                     jobs: vec![],
+                    diff: None,
+                    link: None,
+                    reason: None,
                 },
                 BoardItemView {
                     id: "k_plan".into(),
@@ -1349,6 +1458,9 @@ mod tests {
                     integrate_worktree: None,
                     fixer: None,
                     jobs: vec![],
+                    diff: None,
+                    link: None,
+                    reason: None,
                 },
                 BoardItemView {
                     id: "k_done".into(),
@@ -1361,6 +1473,39 @@ mod tests {
                     integrate_worktree: None,
                     fixer: None,
                     jobs: vec![],
+                    diff: None,
+                    link: None,
+                    reason: None,
+                },
+                BoardItemView {
+                    id: "k_ops".into(),
+                    title: "Flag".into(),
+                    state: "awaiting_approval".into(),
+                    card_url: "http://127.0.0.1:7431/i/k_ops/card".into(),
+                    plan_url: None,
+                    pr_url: None,
+                    latest: None,
+                    integrate_worktree: None,
+                    fixer: None,
+                    jobs: vec![],
+                    diff: Some("cms <diff>".into()),
+                    link: Some("https://teams.example/m/1".into()),
+                    reason: None,
+                },
+                BoardItemView {
+                    id: "k_skip".into(),
+                    title: "Thanks".into(),
+                    state: "dropped".into(),
+                    card_url: "http://127.0.0.1:7431/i/k_skip/card".into(),
+                    plan_url: None,
+                    pr_url: None,
+                    latest: None,
+                    integrate_worktree: None,
+                    fixer: None,
+                    jobs: vec![],
+                    diff: None,
+                    link: None,
+                    reason: Some("chatter".into()),
                 },
             ],
         });
@@ -1412,7 +1557,14 @@ mod tests {
         assert_eq!(doc["kind"], "board");
         assert_eq!(doc["columns"].as_array().unwrap().len(), columns.len());
         assert_eq!(doc["columns"][0], "inbox");
-        assert_eq!(doc["columns"][10], "dropped");
+        assert_eq!(doc["columns"][10], "preparing");
+        assert_eq!(doc["columns"][14], "dropped");
+        assert!(html.contains("action=\"/i/k_ops/apply\""));
+        assert!(html.contains("action=\"/i/k_ops/reject\""));
+        assert!(html.contains("cms &lt;diff&gt;"));
+        assert!(!html.contains("cms <diff>"));
+        assert!(html.contains("href=\"https://teams.example/m/1\""));
+        assert!(html.contains("skipped: chatter"));
         assert_eq!(doc["items"][0]["title"], "Pin <walk>");
         assert_eq!(doc["items"][0]["jobs"][0]["container"], true);
         assert_eq!(doc["items"][0]["jobs"][0]["state"], "implementing");

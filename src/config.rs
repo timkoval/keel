@@ -4,11 +4,21 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::db::{Error, Result};
 
 const DEFAULT_PROFILE: &str = "default";
 const DEFAULT_PORT: u16 = 7431;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntakeSource {
+    pub name: String,
+    /// At least 60 seconds. The sweep checks more often than this.
+    pub every: Duration,
+    /// Bundled skill name, such as `keel:teams-intake`.
+    pub skill: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -21,6 +31,8 @@ pub struct Config {
     pub db_path: PathBuf,
     pub docs_dir: PathBuf,
     pub publish_root: PathBuf,
+    /// Enabled `[intake.<name>]` blocks. Empty means no triage runs.
+    pub intakes: Vec<IntakeSource>,
 }
 
 impl Config {
@@ -88,21 +100,23 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut profile = DEFAULT_PROFILE.to_string();
     let mut port = DEFAULT_PORT;
     let mut publish_root = spec.home.join("agent-artifacts/local/artifacts");
+    let mut intakes = Vec::new();
     if let Some(path) = file_path {
         let explicit = spec.config_path.is_some();
         match fs::read_to_string(&path) {
             Ok(text) => {
-                let keys = parse_config(&text)
+                let parsed = parse_config(&text)
                     .map_err(|err| Error::Invalid(format!("{}: {err}", path.display())))?;
-                if let Some(value) = keys.get("profile") {
+                if let Some(value) = parsed.keys.get("profile") {
                     profile = value.clone();
                 }
-                if let Some(value) = keys.get("port") {
+                if let Some(value) = parsed.keys.get("port") {
                     port = parse_port(value)?;
                 }
-                if let Some(value) = keys.get("publish_root") {
+                if let Some(value) = parsed.keys.get("publish_root") {
                     publish_root = PathBuf::from(value);
                 }
+                intakes = parsed.intakes;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
             Err(err) => return Err(err.into()),
@@ -137,6 +151,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         data_dir,
         runtime_dir,
         publish_root,
+        intakes,
     })
 }
 
@@ -173,12 +188,27 @@ fn parse_port(value: &str) -> Result<u16> {
     Ok(port)
 }
 
-/// Flat `key = value` pairs. Enough for profile, port, and publish_root.
-fn parse_config(text: &str) -> Result<std::collections::BTreeMap<String, String>> {
-    let mut map = std::collections::BTreeMap::new();
+struct ParsedConfig {
+    keys: std::collections::BTreeMap<String, String>,
+    intakes: Vec<IntakeSource>,
+}
+
+/// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
+fn parse_config(text: &str) -> Result<ParsedConfig> {
+    let mut keys = std::collections::BTreeMap::new();
+    let mut intakes: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    > = std::collections::BTreeMap::new();
+    let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
-        if line.is_empty() || line.starts_with('[') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = parse_section(&line)
+                .map_err(|err| Error::Invalid(format!("line {}: {err}", idx + 1)))?;
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -193,9 +223,92 @@ fn parse_config(text: &str) -> Result<std::collections::BTreeMap<String, String>
         }
         let value = parse_scalar(value.trim())
             .map_err(|err| Error::Invalid(format!("line {}: {err}", idx + 1)))?;
-        map.insert(key.to_string(), value);
+        match &section {
+            Section::Root => {
+                keys.insert(key.to_string(), value);
+            }
+            Section::Skip => {}
+            Section::Intake(name) => {
+                intakes
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(key.to_string(), value);
+            }
+        }
     }
-    Ok(map)
+    let mut parsed = Vec::new();
+    for (name, table) in intakes {
+        let enabled = table.get("enabled").map(String::as_str).unwrap_or("false");
+        if enabled != "true" {
+            if enabled != "false" {
+                return Err(Error::Invalid(format!(
+                    "intake.{name}.enabled must be true or false"
+                )));
+            }
+            continue;
+        }
+        let every = table
+            .get("every")
+            .ok_or_else(|| Error::Invalid(format!("intake.{name}.every is required")))?;
+        let skill = table
+            .get("skill")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| Error::Invalid(format!("intake.{name}.skill is required")))?;
+        parsed.push(IntakeSource {
+            name,
+            every: parse_every(every)?,
+            skill: skill.clone(),
+        });
+    }
+    Ok(ParsedConfig {
+        keys,
+        intakes: parsed,
+    })
+}
+
+enum Section {
+    Root,
+    Intake(String),
+    /// A table this binary does not read. Its keys are not root keys.
+    Skip,
+}
+
+/// `[intake.<name>]` is a source. Any other table is skipped.
+fn parse_section(line: &str) -> Result<Section> {
+    if !line.ends_with(']') || !line.starts_with('[') {
+        return Err(Error::Invalid("bad table".into()));
+    }
+    let name = line[1..line.len() - 1].trim();
+    let Some(rest) = name.strip_prefix("intake.") else {
+        return Ok(Section::Skip);
+    };
+    let ok = !rest.is_empty()
+        && rest.len() <= 32
+        && rest
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if !ok {
+        return Err(Error::Invalid(format!("bad intake name {rest}")));
+    }
+    Ok(Section::Intake(rest.to_string()))
+}
+
+fn parse_every(value: &str) -> Result<Duration> {
+    let value = value.trim();
+    let (count, unit) = value
+        .strip_suffix('s')
+        .map(|count| (count, 1u64))
+        .or_else(|| value.strip_suffix('m').map(|count| (count, 60)))
+        .or_else(|| value.strip_suffix('h').map(|count| (count, 3600)))
+        .ok_or_else(|| Error::Invalid(format!("every {value:?} must end in s, m, or h")))?;
+    let count: u64 = count
+        .parse()
+        .map_err(|_| Error::Invalid(format!("every {value:?} is not a number")))?;
+    let seconds = count.saturating_mul(unit);
+    if seconds < 60 {
+        return Err(Error::Invalid("intake every must be at least 60s".into()));
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 fn strip_comment(raw: &str) -> &str {
@@ -252,6 +365,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         db_path: data_dir.join("keel.db"),
         docs_dir: data_dir.join("docs"),
         publish_root: root.join("artifacts"),
+        intakes: Vec::new(),
     }
 }
 
@@ -359,5 +473,44 @@ mod tests {
         let mut bad_port = spec("/home/op");
         bad_port.port = Some("0".into());
         assert!(resolve(bad_port).is_err());
+    }
+
+    #[test]
+    fn intake_block_is_scheduled_only_when_enabled() {
+        let parsed = parse_config(
+            "\
+profile = \"default\"
+[other]
+port = \"9\"
+[intake.teams]
+enabled = true
+every = \"15m\"
+skill = \"keel:teams-intake\"
+[intake.off]
+enabled = false
+every = \"15m\"
+skill = \"keel:teams-intake\"
+",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.keys.get("profile").map(String::as_str),
+            Some("default")
+        );
+        assert!(parsed.keys.get("port").is_none());
+        assert_eq!(parsed.intakes.len(), 1);
+        assert_eq!(parsed.intakes[0].name, "teams");
+        assert_eq!(parsed.intakes[0].every, Duration::from_secs(15 * 60));
+        assert_eq!(parsed.intakes[0].skill, "keel:teams-intake");
+        assert!(
+            parse_config("[intake.teams]\nenabled = true\nevery = \"30s\"\nskill = \"x\"\n")
+                .is_err()
+        );
+        assert!(parse_config("[intake.teams]\nenabled = true\nevery = \"15m\"\n").is_err());
+        assert!(parse_config(
+            "[intake.teams]\nenabled = \"yes\"\nevery = \"15m\"\nskill = \"x\"\n"
+        )
+        .is_err());
+        assert!(parse_config("[intake.]\nenabled = true\n").is_err());
     }
 }

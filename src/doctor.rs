@@ -1152,6 +1152,9 @@ mod tests {
                 body: "body".into(),
                 repo,
                 target_branch: Some("main".into()),
+                kind: "code".into(),
+                drop_reason: None,
+                link: None,
             },
         )
         .unwrap()
@@ -1175,6 +1178,10 @@ mod tests {
             fixer: None,
             pr_url: None,
             failures: Vec::new(),
+            kind: "code".into(),
+            diff: None,
+            link: None,
+            drop_reason: None,
         });
         let path = cfg.docs_dir.join(id).join("card.html");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1208,14 +1215,14 @@ mod tests {
             .all(|component| component.as_os_str() != "agent-artifacts"));
         {
             let bak_conn = Connection::open(&bak).unwrap();
-            bak_conn.pragma_update(None, "user_version", 7).unwrap();
+            bak_conn.pragma_update(None, "user_version", 99).unwrap();
         }
         backup_if_stale(&conn, &db_path).unwrap();
         let version: i32 = Connection::open(&bak)
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7, "fresh backup was copied again");
+        assert_eq!(version, 99, "fresh backup was copied again");
         {
             let file = fs::OpenOptions::new().write(true).open(&bak).unwrap();
             file.set_modified(SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60))
@@ -1243,7 +1250,7 @@ mod tests {
         let bak = db_path.with_file_name("keel.db.bak");
         {
             let bak_conn = Connection::open(&bak).unwrap();
-            bak_conn.pragma_update(None, "user_version", 7).unwrap();
+            bak_conn.pragma_update(None, "user_version", 99).unwrap();
         }
         {
             let file = fs::OpenOptions::new().write(true).open(&bak).unwrap();
@@ -1261,7 +1268,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 99);
         assert!(tmp.is_dir(), "failure must not replace the temp obstacle");
         assert!(bak.is_file());
     }

@@ -12,6 +12,7 @@ pub(crate) mod doctor;
 pub(crate) mod git;
 pub(crate) mod herdr;
 pub(crate) mod http;
+pub(crate) mod intake;
 pub(crate) mod mcp;
 pub(crate) mod proc;
 pub(crate) mod psinfo;

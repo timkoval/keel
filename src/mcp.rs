@@ -283,7 +283,11 @@ fn tool_defs() -> Vec<Value> {
                     "body": { "type": "string" },
                     "repo": { "type": "string" },
                     "target_branch": { "type": "string" },
-                    "external_id": { "type": "string" }
+                    "external_id": { "type": "string" },
+                    "source": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["code", "ops"] },
+                    "drop_reason": { "type": "string" },
+                    "link": { "type": "string" }
                 },
                 "required": ["title"]
             }),
@@ -324,7 +328,7 @@ fn tool_defs() -> Vec<Value> {
                 "properties": {
                     "id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["item", "job"] },
-                    "role": { "type": "string", "enum": ["plan", "revise", "implement", "review"] },
+                    "role": { "type": "string", "enum": ["plan", "revise", "implement", "review", "prepare", "apply"] },
                     "pid": { "type": "integer" },
                     "worker_id": { "type": "string" }
                 },
@@ -451,6 +455,18 @@ fn tool_add(config: &Config, args: &Map<String, Value>) -> Result<Value> {
     }
     if let Some(external_id) = optional_str(args, "external_id")? {
         body["external_id"] = json!(external_id);
+    }
+    if let Some(source) = optional_str(args, "source")? {
+        body["source"] = json!(source);
+    }
+    if let Some(kind) = optional_str(args, "kind")? {
+        body["kind"] = json!(kind);
+    }
+    if let Some(drop_reason) = optional_str(args, "drop_reason")? {
+        body["drop_reason"] = json!(drop_reason);
+    }
+    if let Some(link) = optional_str(args, "link")? {
+        body["link"] = json!(link);
     }
     socket(config, "POST", "/v1/items", Some(body))
 }
@@ -1163,6 +1179,7 @@ mod tests {
             db_path: PathBuf::from("/tmp/keel.db"),
             docs_dir: PathBuf::from("/tmp"),
             publish_root: PathBuf::from("/tmp"),
+            intakes: Vec::new(),
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

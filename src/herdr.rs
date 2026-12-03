@@ -62,6 +62,7 @@ pub(crate) fn prompt_claude(
     cwd: &Path,
     mode: &str,
     prompt: &str,
+    tools: &[String],
 ) -> Result<()> {
     check_name(agent)?;
     if mode.is_empty() || mode.chars().any(|ch| !(ch.is_ascii_alphanumeric())) {
@@ -89,6 +90,10 @@ pub(crate) fn prompt_claude(
         "--permission-mode".into(),
         mode.into(),
     ];
+    for tool in tools {
+        args.push("--allowedTools".into());
+        args.push(tool.clone());
+    }
     herdr(bin, cwd, &args)?;
     args.clear();
     prompt_agent(bin, cwd, agent, prompt)?;
@@ -426,11 +431,11 @@ esac
         use std::os::unix::fs::PermissionsExt;
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin, perms).unwrap();
-        prompt_claude(&bin, "kabc", &work, "auto", "first").unwrap();
-        prompt_claude(&bin, "kabc", &work, "plan", "second").unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "plan", "second", &[]).unwrap();
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
-        prompt_claude(&bin, "kdef", &other, "auto", "third").unwrap();
+        prompt_claude(&bin, "kdef", &other, "auto", "third", &[]).unwrap();
         let log = std::fs::read_to_string(state.join("log")).unwrap();
         assert!(log.contains("workspace create --label keel"), "{log}");
         assert!(log.contains("--no-focus"), "{log}");

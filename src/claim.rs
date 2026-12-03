@@ -85,9 +85,12 @@ impl FakeAdapter {
 pub fn heartbeat_path(role: Role, id: &str) -> String {
     match role {
         Role::Implement | Role::Review => format!("/v1/jobs/{id}/heartbeat"),
-        Role::Plan | Role::Revise | Role::Resolve | Role::ResolveReview => {
-            format!("/v1/items/{id}/heartbeat")
-        }
+        Role::Plan
+        | Role::Revise
+        | Role::Resolve
+        | Role::ResolveReview
+        | Role::Prepare
+        | Role::Apply => format!("/v1/items/{id}/heartbeat"),
     }
 }
 
@@ -412,8 +415,10 @@ pub fn parse_role(value: &str) -> Result<Role> {
         "review" => Ok(Role::Review),
         "resolve" => Ok(Role::Resolve),
         "resolve_review" => Ok(Role::ResolveReview),
+        "prepare" => Ok(Role::Prepare),
+        "apply" => Ok(Role::Apply),
         other => Err(Error::Invalid(format!(
-            "role must be plan, revise, implement, or review, not {other}"
+            "role must be plan, revise, implement, review, resolve, prepare, or apply, not {other}"
         ))),
     }
 }
@@ -740,6 +745,8 @@ struct Facts {
     latest_note: Option<String>,
     integrate_sha: Option<String>,
     merge_review_json: Option<String>,
+    kind: String,
+    plan_json: Option<String>,
     /// Claude does the work in its own Herdr session. Grok keeps one session
     /// and spawns a subagent per job.
     claude: bool,
@@ -749,10 +756,20 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
     let role = claim.role;
     match target {
         Target::Item => {
-            let (repo, target_branch, body, plan_relpath, base_sha, integrate_sha, merge_review) =
-                conn.query_row(
+            let (
+                repo,
+                target_branch,
+                body,
+                plan_relpath,
+                base_sha,
+                integrate_sha,
+                merge_review,
+                kind,
+                plan_json,
+            ) = conn
+                .query_row(
                     "SELECT repo, target_branch, body, plan_relpath, base_sha, integrate_sha,
-                            merge_review_json
+                            merge_review_json, kind, plan_json
                      FROM items WHERE id = ?1",
                     params![id],
                     |row| {
@@ -764,12 +781,19 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                             row.get::<_, Option<String>>(4)?,
                             row.get::<_, Option<String>>(5)?,
                             row.get::<_, Option<String>>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, Option<String>>(8)?,
                         ))
                     },
                 )
                 .optional()?
                 .ok_or_else(|| Error::NotFound(id.to_string()))?;
             let open_points = load_open_points(conn, id)?;
+            let latest_note = if matches!(role, Role::Prepare | Role::Apply) {
+                reject_note(conn, id)?
+            } else {
+                None
+            };
             Ok(Facts {
                 target,
                 id: id.to_string(),
@@ -784,9 +808,11 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 open_points,
                 base_sha,
                 diff_ref: None,
-                latest_note: None,
+                latest_note,
                 integrate_sha,
                 merge_review_json: merge_review,
+                kind,
+                plan_json,
                 claude: false,
             })
         }
@@ -832,10 +858,54 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 latest_note,
                 integrate_sha: None,
                 merge_review_json: None,
+                kind: "code".into(),
+                plan_json: None,
                 claude: false,
             })
         }
     }
+}
+
+fn reject_note(conn: &Connection, item_id: &str) -> Result<Option<String>> {
+    let note = conn
+        .query_row(
+            "SELECT detail FROM events
+             WHERE item_id = ?1 AND kind = 'reject_change'
+             ORDER BY at DESC, id DESC LIMIT 1",
+            params![item_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    Ok(note.flatten().filter(|text| !text.is_empty()))
+}
+
+fn prepare_scratch(
+    data_dir: &Path,
+    facts: &Facts,
+    prompt_path: &Path,
+    output_path: &Path,
+) -> Result<Prepared> {
+    if facts.kind != "ops" {
+        return Err(Error::Invalid("prepare requires an ops item".into()));
+    }
+    let tools = state::plan_tools(facts.plan_json.as_deref().unwrap_or("{}"))?;
+    if tools.is_empty() {
+        return Err(Error::Invalid("ops plan must name tools".into()));
+    }
+    let scratch = data_dir
+        .join("scratch")
+        .join(&facts.item_id)
+        .join(facts.role.as_str());
+    fs::create_dir_all(&scratch)?;
+    let text = build_prompt(facts, data_dir, output_path, None, false, None);
+    write_prompt(prompt_path, &text)?;
+    Ok(prepared(
+        facts,
+        Some(scratch),
+        prompt_path.to_path_buf(),
+        None,
+        None,
+    ))
 }
 
 fn load_open_points(conn: &Connection, item_id: &str) -> Result<Vec<(String, String)>> {
@@ -1071,6 +1141,9 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
     }
     let prompt_path = data_dir.join("prompts").join(format!("{}.txt", facts.id));
     let output_path = result_path(data_dir, &facts.id, facts.role);
+    if matches!(facts.role, Role::Prepare | Role::Apply) {
+        return prepare_scratch(data_dir, facts, &prompt_path, &output_path);
+    }
     let repo = match facts
         .repo
         .as_ref()
@@ -1107,7 +1180,9 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
         // Review is a second checkout. The implement worktree stays on the branch.
         Role::Implement => facts.id.clone(),
         Role::Review => format!("{}-review", facts.id),
-        Role::Resolve | Role::ResolveReview => unreachable!("resolve is prepared above"),
+        Role::Resolve | Role::ResolveReview | Role::Prepare | Role::Apply => {
+            unreachable!("prepared above")
+        }
     };
     let worktree = data_dir.join("worktrees").join(&facts.item_id).join(slot);
     if let Some(parent) = worktree.parent() {
@@ -1132,7 +1207,9 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
             let branch = job_branch(&facts.item_id, &facts.id);
             place_worktree(&mut partial, &repo, &worktree, facts.role, &branch, &base)?;
         }
-        Role::Resolve | Role::ResolveReview => unreachable!("resolve is prepared above"),
+        Role::Resolve | Role::ResolveReview | Role::Prepare | Role::Apply => {
+            unreachable!("prepared above")
+        }
         Role::Review => {
             let base = required_sha(facts.base_sha.as_deref(), "base_sha")?;
             place_worktree(&mut partial, &repo, &worktree, facts.role, "", &base)?;
@@ -1213,7 +1290,12 @@ fn place_worktree(
         let reuse = match role {
             Role::Implement => found.branch == branch,
             Role::Review => found.branch == "HEAD" && found.head == rev,
-            Role::Plan | Role::Revise | Role::Resolve | Role::ResolveReview => false,
+            Role::Plan
+            | Role::Revise
+            | Role::Resolve
+            | Role::ResolveReview
+            | Role::Prepare
+            | Role::Apply => false,
         };
         if reuse {
             return Ok(());
@@ -1245,7 +1327,7 @@ fn place_worktree(
             git::add_detached(repo, worktree, rev)?;
             partial.worktree = Some(worktree.to_path_buf());
         }
-        Role::Resolve | Role::ResolveReview => {
+        Role::Resolve | Role::ResolveReview | Role::Prepare | Role::Apply => {
             return Err(Error::Invalid("resolve uses the integrate worktree".into()));
         }
     }
@@ -1401,6 +1483,11 @@ fn build_prompt(
                 );
             }
             out.push_str("Do not edit the repo. Do not git checkout.\n\n");
+            if facts.kind == "ops" {
+                out.push_str(
+                    "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash.\n\n",
+                );
+            }
             push_schema(&mut out, output_path);
             push_fence(&mut out, &facts.body);
         }
@@ -1416,6 +1503,11 @@ fn build_prompt(
                 );
             }
             out.push_str("Do not edit the repo. Do not git checkout.\n\n");
+            if facts.kind == "ops" {
+                out.push_str(
+                    "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash.\n\n",
+                );
+            }
             out.push_str(&format!(
                 "Plan HTML: {}\n",
                 display_path(plan_html.as_deref())
@@ -1575,6 +1667,43 @@ fn build_prompt(
             );
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
+        Role::Prepare => {
+            out.push_str("Role: prepare\n");
+            out.push_str("Do not apply the change. Do not git commit and do not git push.\n");
+            out.push_str("Run only the tools named below. Show exactly what would change.\n");
+            if facts.claude {
+                out.push_str("Do this work yourself. Do not spawn a subagent.\n");
+            }
+            out.push_str(&format!("Kind: {}\n", facts.kind));
+            if let Some(plan) = facts.plan_json.as_deref() {
+                out.push_str("Plan JSON:\n");
+                out.push_str(plan);
+                out.push('\n');
+            }
+            if let Some(note) = facts.latest_note.as_deref() {
+                out.push_str("The previous prepare was rejected:\n");
+                out.push_str(note);
+                out.push('\n');
+            }
+            out.push_str("Result schema (JSON object):\n{\"diff\":\"\"}\n");
+            out.push_str("diff is the dry-run output. It must not be empty.\n");
+            out.push_str(&format!("Output path: {}\n", output_path.display()));
+        }
+        Role::Apply => {
+            out.push_str("Role: apply\n");
+            out.push_str("Apply the prepared change. Do not git commit and do not git push.\n");
+            out.push_str("Run only the tools named in the plan.\n");
+            if facts.claude {
+                out.push_str("Do this work yourself. Do not spawn a subagent.\n");
+            }
+            if let Some(plan) = facts.plan_json.as_deref() {
+                out.push_str("Plan JSON:\n");
+                out.push_str(plan);
+                out.push('\n');
+            }
+            out.push_str("Result schema (JSON object):\n{\"summary\":\"\"}\n");
+            out.push_str(&format!("Output path: {}\n", output_path.display()));
+        }
     }
     out
 }
@@ -1630,6 +1759,9 @@ mod tests {
             body: "body".into(),
             repo: None,
             target_branch: None,
+            kind: "code".into(),
+            drop_reason: None,
+            link: None,
         }
     }
 
