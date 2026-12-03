@@ -223,7 +223,13 @@ keel doctor
 
 Doctor reports the schema version, whether the HTML matches its JSON, backup state, leftover worktrees, lease mismatches, and whether a recorded merge still matches the target branch. It does not move git. The only rewrite it does is to rebuild a missing current plan or review page from the JSON already stored.
 
-The database for the default profile is `$XDG_DATA_HOME/keel/default/keel.db` (`~/.local/share/keel/default/keel.db` when `XDG_DATA_HOME` is unset). The socket is `$XDG_RUNTIME_DIR/keel/default/keel.sock`.
+The database for the default profile is `$XDG_DATA_HOME/keel/default/keel.db` (`~/.local/share/keel/default/keel.db` when `XDG_DATA_HOME` is unset). The socket is `$XDG_RUNTIME_DIR/keel/default/keel.sock`. Logs, prompts, diffs, and results stay in that data directory.
+
+`work_root` is where new `worktrees/` and `scratch/` directories are created. It defaults to the data directory, so leaving it unset changes nothing. A checkout that already exists under the data directory stays there. Git recorded that path, and Keel does not move it. A leading `~/` is your home directory. The path has to be absolute after that.
+
+```
+work_root = "~/git-local/.keel"
+```
 
 A second profile is a second daemon and a second database, not a filter on this one. Set `profile` and `port` in `~/.config/keel/config.toml`, or pass `KEEL_PROFILE` and `KEEL_PORT`. The profile name is ASCII letters, digits, `_`, or `-`.
 

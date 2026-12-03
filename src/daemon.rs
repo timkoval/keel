@@ -151,7 +151,12 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
     });
     // Before accept, so a restart cannot hand the worktree to a new claim
     // while the previous group is still alive. Failures leave the row leased.
-    let _ = claim::reap(&shared.db, &shared.config.data_dir, true);
+    let _ = claim::reap_at(
+        &shared.db,
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        true,
+    );
     let mut next_reap = Instant::now() + Duration::from_secs(30);
     // Polled accept so a test can stop the thread without a signal.
     while !shutdown.load(Ordering::SeqCst) {
@@ -184,7 +189,12 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
             next_reap = Instant::now() + Duration::from_secs(30);
             let shared = Arc::clone(&shared);
             thread::spawn(move || {
-                let _ = claim::reap(&shared.db, &shared.config.data_dir, false);
+                let _ = claim::reap_at(
+                    &shared.db,
+                    &shared.config.data_dir,
+                    &shared.config.work_root,
+                    false,
+                );
                 sweep_auto_revise(&shared);
                 sweep_auto_implement(&shared);
                 sweep_dirty_local(&shared);
@@ -419,8 +429,14 @@ fn mutate_response(
                     return fail(err);
                 }
             }
-            match claim::claim_and_prepare(&shared.db, target, id, &input, &shared.config.data_dir)
-            {
+            match claim::claim_and_prepare_at(
+                &shared.db,
+                target,
+                id,
+                &input,
+                &shared.config.data_dir,
+                &shared.config.work_root,
+            ) {
                 Ok(prepared) => {
                     if grok_job {
                         launch_grok(Arc::clone(shared), &prepared);
@@ -438,6 +454,7 @@ fn mutate_response(
                                 target,
                                 id,
                                 &shared.config.data_dir,
+                                &shared.config.work_root,
                                 failure,
                             ));
                         }
@@ -483,7 +500,14 @@ fn mutate_response(
                 Ok(release) => release,
                 Err(err) => return fail(err),
             };
-            match claim::release(&shared.db, target, id, release, &shared.config.data_dir) {
+            match claim::release_at(
+                &shared.db,
+                target,
+                id,
+                release,
+                &shared.config.data_dir,
+                &shared.config.work_root,
+            ) {
                 Ok(state) => Response::json(
                     200,
                     json!({
@@ -1776,6 +1800,7 @@ fn continue_resolution(shared: &Arc<Shared>, id: &str) {
     let report = match crate::git::merge_local(
         &shared.db,
         &shared.config.data_dir,
+        &shared.config.work_root,
         id,
         crate::git::MergeMode::AutoContinue,
     ) {
@@ -1799,12 +1824,12 @@ fn continue_resolution(shared: &Arc<Shared>, id: &str) {
 }
 
 fn integrate_still_open(shared: &Shared, id: &str) -> bool {
-    let path = shared
-        .config
-        .data_dir
-        .join("worktrees")
-        .join(id)
-        .join("integrate");
+    let path = crate::config::worktree_slot(
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        id,
+        "integrate",
+    );
     if crate::git::conflicts_open(&path).unwrap_or(false) {
         return true;
     }
@@ -1971,7 +1996,13 @@ fn pr_body(titles: &str) -> String {
 }
 
 fn merge_item(shared: &Shared, id: &str, mode: crate::git::MergeMode) {
-    if let Err(err) = crate::git::merge_local(&shared.db, &shared.config.data_dir, id, mode) {
+    if let Err(err) = crate::git::merge_local(
+        &shared.db,
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        id,
+        mode,
+    ) {
         note_log(&shared.config.data_dir, id, &format!("auto merge: {err}"));
     }
 }
@@ -2182,7 +2213,14 @@ fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role)
         worker_id: None,
         pid: None,
     };
-    match claim::claim_and_prepare(&shared.db, target, id, &input, &shared.config.data_dir) {
+    match claim::claim_and_prepare_at(
+        &shared.db,
+        target,
+        id,
+        &input,
+        &shared.config.data_dir,
+        &shared.config.work_root,
+    ) {
         Ok(prepared) if adapter == "claude" => launch_claude(Arc::clone(shared), &prepared),
         Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
         Err(err) => record_handoff_failure(shared, target, id, role, &err),
@@ -2386,10 +2424,11 @@ pub(crate) fn abandon_failed_spawn(
     target: Target,
     id: &str,
     data_dir: &Path,
+    work_root: &Path,
     failure: proc::SpawnFailure,
 ) -> Error {
     if !failure.group_live {
-        let _ = claim::release(db, target, id, state::Release::human(), data_dir);
+        let _ = claim::release_at(db, target, id, state::Release::human(), data_dir, work_root);
     }
     failure.error
 }
@@ -2519,7 +2558,13 @@ fn merge_response(shared: &Shared, id: &str, req: &Request, surface_cli: bool) -
         crate::git::MergeMode::Plain
     };
     // Git runs outside the SQLite mutex. The flock lives inside merge_local.
-    match crate::git::merge_local(&shared.db, &shared.config.data_dir, id, mode) {
+    match crate::git::merge_local(
+        &shared.db,
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        id,
+        mode,
+    ) {
         Ok(report) => Response::json(
             200,
             json!({
@@ -3004,12 +3049,13 @@ fn abandon_worker(shared: &Shared, launch: &WorkerLaunch, reason: &str) -> Resul
             return Ok(());
         }
     }
-    claim::release(
+    claim::release_at(
         &shared.db,
         launch.target,
         &launch.id,
         state::Release::human(),
         &shared.config.data_dir,
+        &shared.config.work_root,
     )?;
     Ok(())
 }
@@ -3242,11 +3288,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
         // Merge keeps this checkout on disk. There is no path column to migrate.
         let integrate_worktree = if state_name == "merge_conflict" {
             Some(
-                config
-                    .data_dir
-                    .join("worktrees")
-                    .join(&id)
-                    .join("integrate")
+                crate::config::worktree_slot(&config.data_dir, &config.work_root, &id, "integrate")
                     .display()
                     .to_string(),
             )
@@ -4168,7 +4210,8 @@ fn item_submit_facts(
             state: state.clone(),
             message: "claim snapshot is missing".into(),
         })?;
-    let worktree = shared.config.data_dir.join("worktrees").join(id).join(slot);
+    let worktree =
+        crate::config::worktree_slot(&shared.config.data_dir, &shared.config.work_root, id, slot);
     let repo = PathBuf::from(repo);
     let live = crate::git::snapshot(&worktree)?;
     let primary = crate::git::snapshot(&repo)?;

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::db::{Error, Result};
@@ -28,6 +28,9 @@ pub struct Config {
     pub profile: String,
     pub port: u16,
     pub data_dir: PathBuf,
+    /// Parent of `worktrees/` and `scratch/`. Defaults to `data_dir`.
+    /// A checkout that already exists under `data_dir/worktrees` stays there.
+    pub work_root: PathBuf,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub lock_path: PathBuf,
@@ -125,6 +128,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut intakes = Vec::new();
     let mut source_adapters = BTreeMap::new();
     let mut default_adapter = None;
+    let mut work_root_raw = None;
     if let Some(path) = file_path {
         let explicit = spec.config_path.is_some();
         match fs::read_to_string(&path) {
@@ -142,6 +146,9 @@ fn resolve(spec: Spec) -> Result<Config> {
                 }
                 if let Some(value) = parsed.keys.get("default_adapter") {
                     default_adapter = Some(parse_worker_adapter(value)?);
+                }
+                if let Some(value) = parsed.keys.get("work_root") {
+                    work_root_raw = Some(value.clone());
                 }
                 intakes = parsed.intakes;
                 source_adapters = parsed.source_adapters;
@@ -169,6 +176,10 @@ fn resolve(spec: Spec) -> Result<Config> {
         .xdg_data_home
         .unwrap_or_else(|| spec.home.join(".local/share"));
     let data_dir = data_root.join("keel").join(&profile);
+    let work_root = match work_root_raw {
+        Some(value) => expand_work_root(&value, &spec.home)?,
+        None => data_dir.clone(),
+    };
     // No runtime dir: the socket sits next to the database, still mode 0600.
     let runtime_dir = match spec.xdg_runtime_dir {
         Some(dir) => dir.join("keel").join(&profile),
@@ -182,6 +193,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         db_path: data_dir.join("keel.db"),
         docs_dir: data_dir.join("docs"),
         data_dir,
+        work_root,
         runtime_dir,
         publish_root,
         config_dir,
@@ -211,6 +223,67 @@ fn validate_profile(profile: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// `~/path` uses `home`. Anything else must already be absolute.
+fn expand_work_root(value: &str, home: &Path) -> Result<PathBuf> {
+    let path = if value == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = value.strip_prefix("~/") {
+        if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        }
+    } else if value.starts_with('~') {
+        return Err(Error::Invalid(
+            "work_root tilde must be ~/path, not another user".into(),
+        ));
+    } else {
+        PathBuf::from(value)
+    };
+    if !path.is_absolute() {
+        return Err(Error::Invalid(format!(
+            "work_root must be absolute, not {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// `worktrees/<item>/<slot>`. A directory already under the data folder is kept.
+/// A missing one is created under `work_root`.
+pub(crate) fn worktree_slot(
+    data_dir: &Path,
+    work_root: &Path,
+    item_id: &str,
+    slot: &str,
+) -> PathBuf {
+    let fresh = work_root.join("worktrees").join(item_id).join(slot);
+    if data_dir == work_root {
+        return fresh;
+    }
+    let legacy = data_dir.join("worktrees").join(item_id).join(slot);
+    if legacy.is_dir() {
+        legacy
+    } else {
+        fresh
+    }
+}
+
+/// Roots of `worktrees/`, the data folder first. One entry when they are the same path.
+pub(crate) fn worktree_roots(data_dir: &Path, work_root: &Path) -> Vec<PathBuf> {
+    let legacy = data_dir.join("worktrees");
+    let fresh = work_root.join("worktrees");
+    if legacy == fresh {
+        vec![legacy]
+    } else {
+        vec![legacy, fresh]
+    }
+}
+
+pub(crate) fn scratch_dir(work_root: &Path) -> PathBuf {
+    work_root.join("scratch")
 }
 
 fn parse_port(value: &str) -> Result<u16> {
@@ -416,6 +489,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         profile: "default".into(),
         port,
         data_dir: data_dir.clone(),
+        work_root: data_dir.clone(),
         runtime_dir: runtime_dir.clone(),
         socket_path: runtime_dir.join("keel.sock"),
         lock_path: data_dir.join("keel.lock"),
@@ -643,6 +717,69 @@ enabled = false
         let mut bad = spec("/home/op");
         bad.xdg_config_home = Some(dir.join("cfg"));
         assert!(resolve(bad).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_root_defaults_to_data_and_keeps_an_existing_slot() {
+        let cfg = resolve(spec("/home/op")).unwrap();
+        assert_eq!(cfg.work_root, cfg.data_dir);
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-work-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "work_root = \"~/git-local/.keel\"\n",
+        )
+        .unwrap();
+        let mut from_file = spec("/home/op");
+        from_file.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(from_file).unwrap();
+        assert_eq!(cfg.work_root, PathBuf::from("/home/op/git-local/.keel"));
+        assert_ne!(cfg.work_root, cfg.data_dir);
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "work_root = \"relative\"\n",
+        )
+        .unwrap();
+        let mut relative = spec("/home/op");
+        relative.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(relative).is_err());
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "work_root = \"~other/x\"\n",
+        )
+        .unwrap();
+        let mut other = spec("/home/op");
+        other.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(other).is_err());
+
+        let data = dir.join("data");
+        let work = dir.join("work");
+        let legacy = data.join("worktrees").join("k_old").join("plan");
+        fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(worktree_slot(&data, &work, "k_old", "plan"), legacy);
+        assert_eq!(
+            worktree_slot(&data, &work, "k_old", "j_new"),
+            work.join("worktrees").join("k_old").join("j_new")
+        );
+        assert_eq!(
+            worktree_slot(&data, &data, "k_new", "plan"),
+            data.join("worktrees").join("k_new").join("plan")
+        );
+        assert_eq!(worktree_roots(&data, &data), vec![data.join("worktrees")]);
+        assert_eq!(
+            worktree_roots(&data, &work),
+            vec![data.join("worktrees"), work.join("worktrees")]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -100,7 +100,8 @@ pub(crate) fn run(db: &Mutex<Connection>, config: &Config) -> Result<Vec<String>
     }
     remember_relpath(db, &updates)?;
 
-    let mut worktrees = worktree_lines(&config.data_dir, &snap.items, &snap.jobs);
+    let mut worktrees =
+        worktree_lines(&config.data_dir, &config.work_root, &snap.items, &snap.jobs);
     if worktrees.is_empty() {
         lines.push("worktrees: ok".into());
     } else {
@@ -710,15 +711,22 @@ fn remember_relpath(db: &Mutex<Connection>, updates: &[RelPath]) -> Result<()> {
     Ok(())
 }
 
-fn worktree_lines(data_dir: &Path, items: &[ItemFact], jobs: &[JobFact]) -> Vec<String> {
+fn worktree_lines(
+    data_dir: &Path,
+    work_root: &Path,
+    items: &[ItemFact],
+    jobs: &[JobFact],
+) -> Vec<String> {
     let mut lines = Vec::new();
     let states: BTreeMap<&str, &str> = items
         .iter()
         .map(|item| (item.id.as_str(), item.state.as_str()))
         .collect();
     let by_id: BTreeMap<&str, &JobFact> = jobs.iter().map(|job| (job.id.as_str(), job)).collect();
-    let root = data_dir.join("worktrees");
-    if let Ok(item_dirs) = fs::read_dir(&root) {
+    for root in crate::config::worktree_roots(data_dir, work_root) {
+        let Ok(item_dirs) = fs::read_dir(&root) else {
+            continue;
+        };
         for item_dir in item_dirs.flatten() {
             if !item_dir
                 .file_type()

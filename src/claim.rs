@@ -105,6 +105,17 @@ pub fn claim_and_prepare(
     input: &ClaimInput,
     data_dir: &Path,
 ) -> Result<Prepared> {
+    claim_and_prepare_at(db, target, id, input, data_dir, data_dir)
+}
+
+pub(crate) fn claim_and_prepare_at(
+    db: &Mutex<Connection>,
+    target: Target,
+    id: &str,
+    input: &ClaimInput,
+    data_dir: &Path,
+    work_root: &Path,
+) -> Result<Prepared> {
     let mut conn = lock_db(db)?;
     // Starttime is read while this process holds the writer mutex, then the
     // claim transaction commits and the guard ends before any git command.
@@ -125,7 +136,7 @@ pub fn claim_and_prepare(
     };
     drop(conn);
 
-    match prepare_workspace(db, data_dir, &facts) {
+    match prepare_workspace(db, data_dir, work_root, &facts) {
         Ok(prepared) => Ok(prepared),
         Err(err) => {
             if let Err(clear_err) = undo_claim_locked(db, target, id) {
@@ -192,12 +203,23 @@ pub fn release(
     release: Release,
     data_dir: &Path,
 ) -> Result<String> {
+    release_at(db, target, id, release, data_dir, data_dir)
+}
+
+pub(crate) fn release_at(
+    db: &Mutex<Connection>,
+    target: Target,
+    id: &str,
+    release: Release,
+    data_dir: &Path,
+    work_root: &Path,
+) -> Result<String> {
     let mode = if release.cause == ReleaseCause::Expiry {
         ObserveMode::ExplicitExpiry
     } else {
         ObserveMode::Human
     };
-    commit_release(db, target, id, release, data_dir, mode)
+    commit_release(db, target, id, release, data_dir, work_root, mode)
 }
 
 fn commit_release(
@@ -206,6 +228,7 @@ fn commit_release(
     id: &str,
     mut release: Release,
     data_dir: &Path,
+    work_root: &Path,
     mode: ObserveMode,
 ) -> Result<String> {
     let observed = {
@@ -259,7 +282,7 @@ fn commit_release(
     // Read before the transition. It clears claim_role. Implement and review
     // checkouts stay: the next claim reuses them. Plan and revise are removed
     // on release and on expiry, outside this mutex.
-    let plan_tree = plan_revise_worktree(&conn, target, id, data_dir)?;
+    let plan_tree = plan_revise_worktree(&conn, target, id, data_dir, work_root)?;
     match target {
         Target::Item => state::release_item(&mut conn, id, release)?,
         Target::Job => state::release_job(&mut conn, id, release)?,
@@ -276,6 +299,15 @@ fn commit_release(
 /// not expired. A null pid is left leased. External pids are not signaled.
 /// The id list is not the signal decision: each row is read again first.
 pub fn reap(db: &Mutex<Connection>, data_dir: &Path, startup: bool) -> Result<()> {
+    reap_at(db, data_dir, data_dir, startup)
+}
+
+pub(crate) fn reap_at(
+    db: &Mutex<Connection>,
+    data_dir: &Path,
+    work_root: &Path,
+    startup: bool,
+) -> Result<()> {
     let rows = {
         let conn = lock_db(db)?;
         load_reap_ids(&conn)?
@@ -294,6 +326,7 @@ pub fn reap(db: &Mutex<Connection>, data_dir: &Path, startup: bool) -> Result<()
             &row.id,
             Release::expiry(false),
             data_dir,
+            work_root,
             mode,
         ) {
             continue;
@@ -881,6 +914,7 @@ fn reject_note(conn: &Connection, item_id: &str) -> Result<Option<String>> {
 
 fn prepare_scratch(
     data_dir: &Path,
+    work_root: &Path,
     facts: &Facts,
     prompt_path: &Path,
     output_path: &Path,
@@ -892,8 +926,7 @@ fn prepare_scratch(
     if tools.is_empty() {
         return Err(Error::Invalid("ops plan must name tools".into()));
     }
-    let scratch = data_dir
-        .join("scratch")
+    let scratch = crate::config::scratch_dir(work_root)
         .join(&facts.item_id)
         .join(facts.role.as_str());
     fs::create_dir_all(&scratch)?;
@@ -942,6 +975,7 @@ fn plan_revise_worktree(
     target: Target,
     id: &str,
     data_dir: &Path,
+    work_root: &Path,
 ) -> Result<Option<(PathBuf, PathBuf)>> {
     if target != Target::Item || !crate::render::safe_id(id) {
         return Ok(None);
@@ -968,7 +1002,7 @@ fn plan_revise_worktree(
     };
     Ok(Some((
         PathBuf::from(repo),
-        data_dir.join("worktrees").join(id).join(slot),
+        crate::config::worktree_slot(data_dir, work_root, id, slot),
     )))
 }
 
@@ -1047,16 +1081,18 @@ pub(crate) fn reset_result(data_dir: &Path, id: &str, role: Role) -> Result<Path
 
 /// The integrate checkout already exists. Resolve works in it and must not
 /// delete it. The reviewer gets a detached copy that release removes.
-fn prepare_resolution(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> Result<Prepared> {
+fn prepare_resolution(
+    db: &Mutex<Connection>,
+    data_dir: &Path,
+    work_root: &Path,
+    facts: &Facts,
+) -> Result<Prepared> {
     let repo = facts
         .repo
         .clone()
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| Error::Invalid("repo is unset".into()))?;
-    let integrate = data_dir
-        .join("worktrees")
-        .join(&facts.item_id)
-        .join("integrate");
+    let integrate = crate::config::worktree_slot(data_dir, work_root, &facts.item_id, "integrate");
     let branch = format!("keel/{}/integrate", facts.item_id);
     let found = git::linked_checkout(&repo, &integrate)?.ok_or_else(|| {
         Error::Invalid(format!(
@@ -1086,10 +1122,8 @@ fn prepare_resolution(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) ->
     let worktree = if facts.role == Role::Resolve {
         integrate
     } else {
-        let slot = data_dir
-            .join("worktrees")
-            .join(&facts.item_id)
-            .join("integrate-review");
+        let slot =
+            crate::config::worktree_slot(data_dir, work_root, &facts.item_id, "integrate-review");
         if git::linked_checkout(&repo, &slot)?.is_some() {
             git::remove_worktree(&repo, &slot)?;
         }
@@ -1135,14 +1169,19 @@ fn prepare_resolution(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) ->
     ))
 }
 
-fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> Result<Prepared> {
+fn prepare_workspace(
+    db: &Mutex<Connection>,
+    data_dir: &Path,
+    work_root: &Path,
+    facts: &Facts,
+) -> Result<Prepared> {
     if !crate::render::safe_id(&facts.id) || !crate::render::safe_id(&facts.item_id) {
         return Err(Error::Invalid("id is not a path segment".into()));
     }
     let prompt_path = data_dir.join("prompts").join(format!("{}.txt", facts.id));
     let output_path = result_path(data_dir, &facts.id, facts.role);
     if matches!(facts.role, Role::Prepare | Role::Apply) {
-        return prepare_scratch(data_dir, facts, &prompt_path, &output_path);
+        return prepare_scratch(data_dir, work_root, facts, &prompt_path, &output_path);
     }
     let repo = match facts
         .repo
@@ -1164,7 +1203,7 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
     };
 
     if matches!(facts.role, Role::Resolve | Role::ResolveReview) {
-        return prepare_resolution(db, data_dir, facts);
+        return prepare_resolution(db, data_dir, work_root, facts);
     }
     let mut partial = PartialTree {
         repo: repo.clone(),
@@ -1184,7 +1223,7 @@ fn prepare_workspace(db: &Mutex<Connection>, data_dir: &Path, facts: &Facts) -> 
             unreachable!("prepared above")
         }
     };
-    let worktree = data_dir.join("worktrees").join(&facts.item_id).join(slot);
+    let worktree = crate::config::worktree_slot(data_dir, work_root, &facts.item_id, &slot);
     if let Some(parent) = worktree.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -2406,5 +2445,42 @@ mod tests {
         assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), primary);
         assert_eq!(again.snapshot.expect("snapshot").head, primary);
         assert!(git::branch_exists(&repo, &branch).unwrap());
+    }
+
+    #[test]
+    fn a_new_worktree_uses_work_root_and_an_existing_one_stays() {
+        let root = scratch_dir();
+        let repo = root.join("repo");
+        git::init_repo(&repo);
+        let db = Mutex::new(open_in_memory().unwrap());
+        let mut raw = intake();
+        raw.repo = Some(repo.clone());
+        raw.target_branch = Some("main".into());
+        let id = {
+            let mut conn = db.lock().unwrap();
+            state::create_item(&mut conn, raw).unwrap()
+        };
+        let data = root.join("data");
+        let work = root.join("work");
+        let prepared =
+            claim_and_prepare_at(&db, Target::Item, &id, &plan_input(), &data, &work).unwrap();
+        let path = prepared.worktree.expect("worktree");
+        assert!(path.starts_with(&work), "{}", path.display());
+        assert!(path.ends_with(format!("worktrees/{id}/plan")));
+        release_at(&db, Target::Item, &id, Release::human(), &data, &work).unwrap();
+        assert!(!path.exists());
+
+        let legacy = data.join("worktrees").join(&id).join("plan");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let head = git::rev_parse(&repo, "HEAD").unwrap();
+        git::add_detached(&repo, &legacy, &head).unwrap();
+        let again =
+            claim_and_prepare_at(&db, Target::Item, &id, &plan_input(), &data, &work).unwrap();
+        let kept = again.worktree.expect("kept");
+        assert_eq!(kept, legacy);
+        assert!(!work.join("worktrees").join(&id).join("plan").exists());
+        release_at(&db, Target::Item, &id, Release::human(), &data, &work).unwrap();
+        assert!(!legacy.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

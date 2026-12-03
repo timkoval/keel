@@ -287,6 +287,7 @@ enum MergeResult {
 pub(crate) fn merge_local(
     db: &Mutex<Connection>,
     data_dir: &Path,
+    work_root: &Path,
     item_id: &str,
     mode: MergeMode,
 ) -> Result<MergeReport> {
@@ -304,7 +305,7 @@ pub(crate) fn merge_local(
         return Err(Error::Invalid("repo changed; retry merge".into()));
     }
     let branch = integrate_branch(item_id)?;
-    let worktree = data_dir.join("worktrees").join(item_id).join("integrate");
+    let worktree = crate::config::worktree_slot(data_dir, work_root, item_id, "integrate");
     match mode {
         MergeMode::Abort => throw_integrate(db, item_id, &facts, &branch, &worktree)?,
         MergeMode::Continue => {
@@ -322,13 +323,13 @@ pub(crate) fn merge_local(
         }
         MergeMode::Auto => {
             finish_auto(
-                db, data_dir, item_id, &mut facts, &leaves, &branch, &worktree,
+                db, data_dir, work_root, item_id, &mut facts, &leaves, &branch, &worktree,
             )?;
         }
         MergeMode::AutoContinue => {
             continue_integrate(db, item_id, &mut facts, &branch, &worktree)?;
             finish_auto(
-                db, data_dir, item_id, &mut facts, &leaves, &branch, &worktree,
+                db, data_dir, work_root, item_id, &mut facts, &leaves, &branch, &worktree,
             )?;
         }
     }
@@ -494,7 +495,12 @@ enum AutoLand {
 
 /// Leave the human checkout alone unless it is already the target branch and
 /// has no tracked edits. Otherwise land on that branch in a daemon worktree.
-fn auto_land(repo: &Path, data_dir: &Path, facts: &state::MergeFacts) -> Result<AutoLand> {
+fn auto_land(
+    repo: &Path,
+    data_dir: &Path,
+    work_root: &Path,
+    facts: &state::MergeFacts,
+) -> Result<AutoLand> {
     let snap = snapshot(repo)?;
     if snap.branch == facts.target_branch {
         let _ = restore_local_noise(repo);
@@ -516,7 +522,7 @@ fn auto_land(repo: &Path, data_dir: &Path, facts: &state::MergeFacts) -> Result<
         )));
     }
     if let Some(holding) = worktree_holding(repo, &facts.target_branch)? {
-        if keel_land(&holding, data_dir) {
+        if keel_land(&holding, data_dir, work_root) {
             // A crash after ensure_land leaves the target checked out here.
             // The next item cannot land until that checkout is gone.
             remove_worktree(repo, &holding)?;
@@ -558,19 +564,26 @@ fn worktree_holding(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
 }
 
 /// Keel's own `worktrees/<item>/land` checkout, not a checkout the human made.
-fn keel_land(path: &Path, data_dir: &Path) -> bool {
+fn keel_land(path: &Path, data_dir: &Path, work_root: &Path) -> bool {
     let Ok(path) = path.canonicalize() else {
         return false;
     };
-    let Ok(root) = data_dir.join("worktrees").canonicalize() else {
+    if path.file_name().and_then(|name| name.to_str()) != Some("land") {
         return false;
-    };
-    path.starts_with(&root) && path.file_name().and_then(|name| name.to_str()) == Some("land")
+    }
+    crate::config::worktree_roots(data_dir, work_root)
+        .iter()
+        .any(|root| {
+            root.canonicalize()
+                .map(|root| path.starts_with(root))
+                .unwrap_or(false)
+        })
 }
 
 fn finish_auto(
     db: &Mutex<Connection>,
     data_dir: &Path,
+    work_root: &Path,
     item_id: &str,
     facts: &mut state::MergeFacts,
     leaves: &[state::MergeLeaf],
@@ -579,7 +592,7 @@ fn finish_auto(
 ) -> Result<()> {
     // A refused landing must not build integrate. That would move updated_at
     // and let a later item cut in front.
-    let land = auto_land(&facts.repo, data_dir, facts)?;
+    let land = auto_land(&facts.repo, data_dir, work_root, facts)?;
     if let AutoLand::Wait(reason) = &land {
         return Err(Error::Invalid(reason.clone()));
     }
@@ -588,7 +601,7 @@ fn finish_auto(
     }
     match land {
         AutoLand::Here => merge_into(db, item_id, facts, branch, worktree, &facts.repo),
-        AutoLand::Aside => aside_phase(db, data_dir, item_id, facts, branch, worktree),
+        AutoLand::Aside => aside_phase(db, data_dir, work_root, item_id, facts, branch, worktree),
         AutoLand::Wait(_) => unreachable!("wait returned above"),
     }
 }
@@ -596,13 +609,14 @@ fn finish_auto(
 fn aside_phase(
     db: &Mutex<Connection>,
     data_dir: &Path,
+    work_root: &Path,
     item_id: &str,
     facts: &state::MergeFacts,
     branch: &str,
     worktree: &Path,
 ) -> Result<()> {
     let repo = &facts.repo;
-    let land = data_dir.join("worktrees").join(item_id).join("land");
+    let land = crate::config::worktree_slot(data_dir, work_root, item_id, "land");
     ensure_land(repo, &land, &facts.target_branch)?;
     let merged = merge_into(db, item_id, facts, branch, worktree, &land);
     remove_worktree(repo, &land)?;
@@ -1416,18 +1430,36 @@ mod land_tests {
         let land = data.join("worktrees").join("k_old").join("land");
         std::fs::create_dir_all(land.parent().unwrap()).unwrap();
         add_existing_branch(&dir, &land, "topic").unwrap();
-        let decided = auto_land(&dir, &data, &facts(dir.clone(), "topic", &base)).unwrap();
+        let decided = auto_land(&dir, &data, &data, &facts(dir.clone(), "topic", &base)).unwrap();
         assert!(matches!(decided, AutoLand::Aside), "{decided:?}");
         assert!(!land.exists());
 
         let other = dir.join("other");
         add_existing_branch(&dir, &other, "topic").unwrap();
-        let err = match auto_land(&dir, &data, &facts(dir.clone(), "topic", &base)).unwrap() {
+        let err = match auto_land(&dir, &data, &data, &facts(dir.clone(), "topic", &base)).unwrap()
+        {
             AutoLand::Wait(reason) => reason,
             other => panic!("expected wait, got {other:?}"),
         };
         assert!(err.contains(other.to_str().unwrap()), "{err}");
         assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_land_under_work_root_is_still_keels() {
+        let dir = scratch();
+        let base = init_repo(&dir);
+        git(&dir, &["checkout", "-b", "topic"]);
+        git(&dir, &["checkout", "main"]);
+        let data = dir.join("data");
+        let work = dir.join("work");
+        let land = work.join("worktrees").join("k_new").join("land");
+        std::fs::create_dir_all(land.parent().unwrap()).unwrap();
+        add_existing_branch(&dir, &land, "topic").unwrap();
+        let decided = auto_land(&dir, &data, &work, &facts(dir.clone(), "topic", &base)).unwrap();
+        assert!(matches!(decided, AutoLand::Aside), "{decided:?}");
+        assert!(!land.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1446,7 +1478,7 @@ mod land_tests {
         git(&dir, &["commit", "-m", "main"]);
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        let err = match auto_land(&dir, &data, &facts(dir.clone(), "main", &side)).unwrap() {
+        let err = match auto_land(&dir, &data, &data, &facts(dir.clone(), "main", &side)).unwrap() {
             AutoLand::Wait(reason) => reason,
             other => panic!("expected wait, got {other:?}"),
         };
