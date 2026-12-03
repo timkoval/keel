@@ -2,6 +2,7 @@
 //! the card comment form, the plan approve form, the ops approve and reject
 //! forms, and the job approve and fix forms.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -195,6 +196,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                     &shared.config.work_root,
                     false,
                 );
+                sweep_auto_plan(&shared);
                 sweep_auto_revise(&shared);
                 sweep_auto_implement(&shared);
                 sweep_dirty_local(&shared);
@@ -934,6 +936,86 @@ fn maybe_auto_revise(shared: &Arc<Shared>, id: &str) {
         return;
     }
     start_auto(shared, Target::Item, id, state::Role::Revise);
+}
+
+/// An inbox item whose source opted in is claimed for plan. The claim moves
+/// it to `planning`. A plan claim that already ran is not started again.
+fn sweep_auto_plan(shared: &Arc<Shared>) {
+    if !shared.auto_revise || shared.config.auto_plan.is_empty() {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM items
+             WHERE state = 'inbox' AND claim_token IS NULL
+             ORDER BY updated_at, id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        let mut ids = Vec::new();
+        for id in rows.flatten() {
+            ids.push(id);
+        }
+        ids
+    };
+    for id in ids {
+        maybe_auto_plan(shared, &id);
+    }
+}
+
+fn maybe_auto_plan(shared: &Arc<Shared>, id: &str) {
+    if !shared.auto_revise {
+        return;
+    }
+    let wants = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match wants_auto_plan(&conn, id, &shared.config.auto_plan) {
+            Ok(wants) => wants,
+            Err(err) => {
+                note_log(&shared.config.data_dir, id, &format!("auto plan: {err}"));
+                return;
+            }
+        }
+    };
+    if !wants || ticket_is_busy(shared, Target::Item, id) {
+        return;
+    }
+    start_auto(shared, Target::Item, id, state::Role::Plan);
+}
+
+fn wants_auto_plan(conn: &Connection, id: &str, sources: &BTreeSet<String>) -> Result<bool> {
+    let found = conn
+        .query_row(
+            "SELECT state, claim_token IS NOT NULL, source FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state_name, claimed, source)) = found else {
+        return Ok(false);
+    };
+    if state_name != "inbox" || claimed || !sources.contains(&source) {
+        return Ok(false);
+    }
+    // A claim released in the same second never started. Any later plan claim,
+    // including one the trust prompt abandoned, stays stopped until `keel run`.
+    Ok(role_claim_at(conn, id, "plan")?.is_none())
 }
 
 fn sweep_auto_revise(shared: &Arc<Shared>) {
@@ -2236,10 +2318,11 @@ fn record_handoff_failure(
     role: state::Role,
     err: &Error,
 ) {
+    let logged = with_trust_repo(&err.to_string(), item_repo(shared, target, id).as_deref());
     note_log(
         &shared.config.data_dir,
         id,
-        &format!("auto {}: {err}", role.as_str()),
+        &format!("auto {}: {logged}", role.as_str()),
     );
     if target != Target::Job || role != state::Role::Implement {
         return;
@@ -3025,10 +3108,14 @@ fn implement_facts(shared: &Shared, launch: &WorkerLaunch) -> Result<ImplementFa
 }
 
 fn abandon_worker(shared: &Shared, launch: &WorkerLaunch, reason: &str) -> Result<()> {
+    let logged = with_trust_repo(
+        reason,
+        item_repo(shared, launch.target, &launch.id).as_deref(),
+    );
     note_log(
         &shared.config.data_dir,
         &launch.id,
-        &format!("{}: {reason}", launch.adapter),
+        &format!("{}: {logged}", launch.adapter),
     );
     if reason.contains("process group is not empty") {
         return Err(Error::Conflict {
@@ -3058,6 +3145,30 @@ fn abandon_worker(shared: &Shared, launch: &WorkerLaunch, reason: &str) -> Resul
         &shared.config.work_root,
     )?;
     Ok(())
+}
+
+/// Claude's trust dialog makes Herdr return `agent_not_ready` and nothing else.
+/// The repository it is asking about is the item's repo, not the worktree.
+fn with_trust_repo(reason: &str, repo: Option<&str>) -> String {
+    let Some(repo) = repo.map(str::trim).filter(|repo| !repo.is_empty()) else {
+        return reason.to_string();
+    };
+    if !reason.contains("agent_not_ready") || reason.contains(repo) {
+        return reason.to_string();
+    }
+    format!("{reason}; trust the repository: {repo}")
+}
+
+fn item_repo(shared: &Shared, target: Target, id: &str) -> Option<String> {
+    let conn = lock_db(&shared.db).ok()?;
+    let sql = match target {
+        Target::Item => "SELECT repo FROM items WHERE id = ?1",
+        Target::Job => "SELECT i.repo FROM jobs j JOIN items i ON i.id = j.item_id WHERE j.id = ?1",
+    };
+    conn.query_row(sql, params![id], |row| row.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .filter(|repo| !repo.is_empty())
 }
 
 pub(crate) fn note_log(data_dir: &Path, id: &str, line: &str) {
@@ -5094,6 +5205,61 @@ mod tests {
     use crate::state::RawIntake;
     use std::os::unix::net::UnixListener as StdUnix;
 
+    #[test]
+    fn auto_plan_starts_once_and_a_trust_block_names_the_repo() {
+        assert_eq!(
+            with_trust_repo("herdr agent prompt: agent_not_ready", None),
+            "herdr agent prompt: agent_not_ready"
+        );
+        assert_eq!(
+            with_trust_repo("herdr agent prompt: agent_not_ready", Some("/src/plutus")),
+            "herdr agent prompt: agent_not_ready; trust the repository: /src/plutus"
+        );
+        assert_eq!(
+            with_trust_repo("claude is not on PATH", Some("/src/plutus")),
+            "claude is not on PATH"
+        );
+
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let raw = RawIntake {
+            source: "teams".into(),
+            external_id: None,
+            title: "Rotate the key".into(),
+            body: "body".into(),
+            repo: None,
+            target_branch: None,
+            kind: "ops".into(),
+            drop_reason: None,
+            link: None,
+            adapter: None,
+        };
+        let id = state::create_item(&mut conn, raw).unwrap();
+        let teams = BTreeSet::from(["teams".to_string()]);
+        assert!(wants_auto_plan(&conn, &id, &teams).unwrap());
+        assert!(!wants_auto_plan(&conn, &id, &BTreeSet::new()).unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-12-04T00:00:00Z', 'daemon', ?1, 'claim', 'plan')",
+            params![id],
+        )
+        .unwrap();
+        assert!(!wants_auto_plan(&conn, &id, &teams).unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-12-04T00:00:00Z', 'daemon', ?1, 'release', '')",
+            params![id],
+        )
+        .unwrap();
+        assert!(wants_auto_plan(&conn, &id, &teams).unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-12-04T00:00:01Z', 'daemon', ?1, 'claim', 'plan')",
+            params![id],
+        )
+        .unwrap();
+        assert!(!wants_auto_plan(&conn, &id, &teams).unwrap());
+    }
+
     fn api(cfg: &Config, method: &str, path: &str, body: Option<&[u8]>) -> Response {
         let mut stream = UnixStream::connect(&cfg.socket_path).unwrap();
         stream
@@ -6683,8 +6849,10 @@ mod tests {
         );
         let claimed: Value = serde_json::from_slice(&claimed.body).unwrap();
         let token = claimed["claim_token"].as_str().unwrap().to_string();
-        // No repo, so plan does not create a worktree. The prompt is still written.
-        assert!(claimed["worktree"].is_null());
+        // No repo, so plan uses a scratch directory rather than a git worktree.
+        let scratch = cfg.work_root.join("scratch").join(&id).join("plan");
+        assert_eq!(claimed["worktree"].as_str(), scratch.to_str());
+        assert!(scratch.is_dir());
         assert!(claimed["snapshot"].is_null());
         let prompt_path = claimed["prompt_path"].as_str().unwrap();
         assert!(Path::new(prompt_path).is_file());

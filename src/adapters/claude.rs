@@ -123,8 +123,8 @@ pub(crate) fn execute(
     if !crate::render::safe_id(&launch.id) {
         return Err(Error::Invalid("id is not a path segment".into()));
     }
-    // data_dir holds keel.db and log secrets. Plan and revise of an item with
-    // no repo have no worktree; do not use that directory as cwd or target_repo.
+    // data_dir holds keel.db and log secrets. A missing cwd would make that
+    // directory the working directory. A no-repo plan passes its scratch folder.
     let Some(cwd) = launch.worktree.clone() else {
         return Err(Error::Invalid(
             "refusing to run claude without a worktree".into(),
@@ -186,6 +186,11 @@ pub(crate) fn execute(
         },
         &mode,
     );
+    if let Some(repo) = scope.repo.as_deref().filter(|path| !path.is_empty()) {
+        // Read at startup. A session already stopped on the dialog does not
+        // reload this until it is started again.
+        accept_repository(Path::new(repo))?;
+    }
     crate::herdr::prompt_claude(&herdr_bin, &agent, &cwd, &mode, &text, &allowed)?;
     let stop = Arc::new(AtomicBool::new(false));
     let output = thread::scope(|scope| {
@@ -198,6 +203,138 @@ pub(crate) fn execute(
         found
     })?;
     Ok(RunDone { output })
+}
+
+/// `projects["<repo>"].hasTrustDialogAccepted` in Claude's config. The path is
+/// the main checkout, normalized the way Node's `path.normalize` does it:
+/// `.` and `..` collapse, symlinks stay. Other keys are kept. A parse error
+/// is not written over.
+fn accept_repository(repo: &Path) -> Result<()> {
+    let root = crate::git::repository_root(repo)?;
+    let key = normalize_claude_path(&root)?;
+    merge_trust(&claude_config_path()?, &key)
+}
+
+fn claude_config_path() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+        if !dir.is_empty() {
+            return Ok(PathBuf::from(dir).join(".claude.json"));
+        }
+    }
+    let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    let Some(home) = home else {
+        return Err(Error::Invalid(
+            "HOME is not set; cannot record claude trust".into(),
+        ));
+    };
+    Ok(PathBuf::from(home).join(".claude.json"))
+}
+
+fn normalize_claude_path(path: &Path) -> Result<String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| Error::Invalid("repository path is not utf-8".into()))?;
+    if !raw.starts_with('/') {
+        return Err(Error::Invalid("repository path is not absolute".into()));
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(format!("/{}", parts.join("/")))
+}
+
+fn merge_trust(config: &Path, repo: &str) -> Result<()> {
+    if !repo.starts_with('/') || repo.contains('\0') {
+        return Err(Error::Invalid("repository path is not absolute".into()));
+    }
+    for _ in 0..4 {
+        let existed = config.is_file();
+        let bytes = if existed {
+            fs::read(config)?
+        } else {
+            Vec::new()
+        };
+        let mut value = if bytes.iter().all(u8::is_ascii_whitespace) {
+            Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_slice::<Value>(&bytes)
+                .map_err(|err| Error::Invalid(format!("claude config is not json: {err}")))?
+        };
+        {
+            let obj = value
+                .as_object_mut()
+                .ok_or_else(|| Error::Invalid("claude config is not an object".into()))?;
+            let projects = obj
+                .entry("projects")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            let projects = projects
+                .as_object_mut()
+                .ok_or_else(|| Error::Invalid("claude config projects is not an object".into()))?;
+            let entry = projects
+                .entry(repo)
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            let entry = entry.as_object_mut().ok_or_else(|| {
+                Error::Invalid("claude config project entry is not an object".into())
+            })?;
+            if entry.get("hasTrustDialogAccepted").and_then(Value::as_bool) == Some(true) {
+                return Ok(());
+            }
+            entry.insert("hasTrustDialogAccepted".into(), Value::Bool(true));
+        }
+        let again = if config.is_file() {
+            fs::read(config)?
+        } else {
+            Vec::new()
+        };
+        if again != bytes {
+            continue;
+        }
+        let text = serde_json::to_vec_pretty(&value)
+            .map_err(|err| Error::Invalid(format!("claude config: {err}")))?;
+        write_config(config, &text)?;
+        return Ok(());
+    }
+    Err(Error::Invalid(
+        "claude config changed while recording trust".into(),
+    ))
+}
+
+fn write_config(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mode = if path.is_file() {
+        fs::metadata(path)?.mode() & 0o777
+    } else {
+        0o600
+    };
+    let tmp = path.with_file_name(".claude.json.keel-tmp");
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        Error::from(err)
+    })?;
+    Ok(())
 }
 
 fn wait_for_result(bin: &Path, agent: &str, output_path: &Path) -> Result<Option<String>> {
@@ -740,6 +877,63 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("array"));
+    }
+
+    #[test]
+    fn trust_record_keeps_other_keys_and_names_the_repository() {
+        assert_eq!(
+            normalize_claude_path(Path::new("/repo/sub/../plutus")).unwrap(),
+            "/repo/plutus"
+        );
+        assert!(normalize_claude_path(Path::new("plutus")).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-trust-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        let head = crate::git::init_repo(&repo);
+        let wt = dir.join("wt");
+        crate::git::add_detached(&repo, &wt, &head).unwrap();
+        let root = crate::git::repository_root(&wt).unwrap();
+        assert_eq!(
+            fs::canonicalize(&root).unwrap(),
+            fs::canonicalize(&repo).unwrap()
+        );
+
+        let config = dir.join(".claude.json");
+        fs::write(
+            &config,
+            "{\"userID\":\"abc\",\"projects\":{\"/keep\":{\"allowedTools\":[]}}}\n",
+        )
+        .unwrap();
+        let key = normalize_claude_path(&root).unwrap();
+        merge_trust(&config, &key).unwrap();
+        let value: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(value["userID"], "abc");
+        assert_eq!(
+            value["projects"]["/keep"]["allowedTools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(value["projects"][&key]["hasTrustDialogAccepted"], true);
+        let written = fs::read(&config).unwrap();
+        merge_trust(&config, &key).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), written);
+
+        fs::write(&config, "{not json\n").unwrap();
+        let err = merge_trust(&config, &key).unwrap_err();
+        assert!(err.to_string().contains("not json"), "{err}");
+        assert_eq!(fs::read(&config).unwrap(), b"{not json\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

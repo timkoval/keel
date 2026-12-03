@@ -905,6 +905,7 @@ mod tests {
             config_dir: std::path::PathBuf::from("/tmp/keel-tui-unused/config"),
             intakes: Vec::new(),
             source_adapters: std::collections::BTreeMap::new(),
+            auto_plan: std::collections::BTreeSet::new(),
             default_adapter: None,
         };
         let err = run(&config).unwrap_err();
