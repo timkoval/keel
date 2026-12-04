@@ -1164,6 +1164,7 @@ mod tests {
                 drop_reason: None,
                 link: None,
                 adapter: None,
+                reply_target: None,
             },
         )
         .unwrap()
@@ -1193,6 +1194,9 @@ mod tests {
             ops_note: None,
             link: None,
             drop_reason: None,
+            reply_draft: None,
+            reply_sent: None,
+            reply_can_send: false,
         });
         let path = cfg.docs_dir.join(id).join("card.html");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

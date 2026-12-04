@@ -1185,6 +1185,7 @@ mod tests {
             source_adapters: std::collections::BTreeMap::new(),
             auto_plan: std::collections::BTreeSet::new(),
             default_adapter: None,
+            teams: None,
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

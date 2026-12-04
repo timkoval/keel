@@ -423,6 +423,7 @@ mod tests {
                     drop_reason: None,
                     link: None,
                     adapter: None,
+                    reply_target: None,
                 },
             )
             .unwrap()
@@ -655,6 +656,7 @@ mod tests {
                     drop_reason: None,
                     link: None,
                     adapter: None,
+                    reply_target: None,
                 },
             )
             .unwrap()

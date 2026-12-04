@@ -267,6 +267,9 @@ pub struct RawIntake {
     /// `grok` or `claude`. `None` stores Grok. A repeat of the same source and
     /// external id returns the existing row and does not change this.
     pub adapter: Option<String>,
+    /// Canonical reply target JSON. A repeat of the same source and external
+    /// id returns the existing row and does not change this.
+    pub reply_target: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -479,8 +482,9 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
         tx.execute(
             "INSERT INTO items (
                 id, title, body, source, external_id, repo, target_branch,
-                state, kind, drop_reason, link, adapter, plan_rev, summary, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, '', ?13, ?13)",
+                state, kind, drop_reason, link, adapter, reply_target,
+                plan_rev, summary, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, '', ?14, ?14)",
             params![
                 id,
                 title,
@@ -494,6 +498,7 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
                 drop_reason,
                 raw.link,
                 adapter,
+                raw.reply_target,
                 now
             ],
         )?;
@@ -1544,11 +1549,19 @@ pub fn submit_apply(
             return Err(conflict(item.state, "apply submit requires applying"));
         }
         match_token(item.claim_token.as_deref(), claim_token, item.state)?;
+        let reply = reply_draft_for_apply(tx, item_id, applied, &object)?;
         let now = sql_now(tx)?;
         tx.execute(
             "UPDATE items SET apply_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![document, now, item_id],
         )?;
+        if let Some(reply) = reply {
+            tx.execute(
+                "UPDATE items SET reply_draft = ?1
+                 WHERE id = ?2 AND reply_sent IS NULL",
+                params![reply, item_id],
+            )?;
+        }
         clear_item_claim(tx, item_id, next, &now, Some(claim_token), None)?;
         let detail = clip_detail(&summary);
         event(
@@ -1561,6 +1574,79 @@ pub fn submit_apply(
             Some(item.state.as_str()),
             Some(next.as_str()),
             Some(&detail),
+        )?;
+        Ok(())
+    })
+}
+
+/// `reply` is required only when this apply landed and the item has a target.
+/// The stored draft already starts with the outbox mark.
+fn reply_draft_for_apply(
+    tx: &Transaction,
+    item_id: &str,
+    applied: bool,
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<String>> {
+    let target: Option<String> = tx.query_row(
+        "SELECT reply_target FROM items WHERE id = ?1",
+        params![item_id],
+        |row| row.get(0),
+    )?;
+    if !applied || target.is_none() {
+        return Ok(None);
+    }
+    let reply = result_text(object, "reply")?;
+    Ok(Some(crate::teams::sent_text(&reply)?))
+}
+
+/// Record the one reply. A second call conflicts. The file is written first.
+pub fn mark_reply_sent(conn: &mut Connection, item_id: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::Invalid("reply is empty".into()));
+    }
+    with_tx(conn, |tx| {
+        let (state_name, target, draft, sent): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = tx
+            .query_row(
+                "SELECT state, reply_target, reply_draft, reply_sent FROM items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(item_id.to_string()))?;
+        if target.is_none() {
+            return Err(Error::Invalid("item has no reply target".into()));
+        }
+        if draft.as_deref().is_none_or(str::is_empty) {
+            return Err(conflict(state_name.as_str(), "reply is not ready"));
+        }
+        if sent.is_some() {
+            return Err(conflict(state_name.as_str(), "reply already sent"));
+        }
+        let now = sql_now(tx)?;
+        let updated = tx.execute(
+            "UPDATE items SET reply_sent = ?1, reply_draft = ?1, updated_at = ?2
+             WHERE id = ?3 AND reply_sent IS NULL",
+            params![text, now, item_id],
+        )?;
+        if updated == 0 {
+            return Err(conflict(state_name.as_str(), "reply already sent"));
+        }
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(item_id),
+            None,
+            "reply",
+            Some(&state_name),
+            Some(&state_name),
+            Some(text),
         )?;
         Ok(())
     })
@@ -2192,6 +2278,15 @@ pub fn record_pr_url(conn: &mut Connection, repo: &str, branch: &str, url: &str)
         tx.execute(
             "UPDATE items SET pr_url = ?1 WHERE repo = ?2 AND target_branch = ?3",
             params![url, repo, branch],
+        )?;
+        let draft = format!("Opened {url}");
+        tx.execute(
+            "UPDATE items SET reply_draft = ?1
+             WHERE repo = ?2 AND target_branch = ?3
+               AND reply_target IS NOT NULL
+               AND reply_draft IS NULL
+               AND reply_sent IS NULL",
+            params![draft, repo, branch],
         )?;
         let now = sql_now(tx)?;
         for id in &ids {
@@ -3551,6 +3646,7 @@ mod tests {
             drop_reason: None,
             link: None,
             adapter: None,
+            reply_target: None,
         }
     }
 
@@ -4105,6 +4201,164 @@ mod tests {
             },
         )
         .is_err());
+    }
+
+    fn reply_row(conn: &Connection, id: &str) -> (Option<String>, Option<String>, Option<String>) {
+        conn.query_row(
+            "SELECT reply_target, reply_draft, reply_sent FROM items WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    const CHAT_TARGET: &str = r#"{"kind":"chat","chatId":"19:abc@unq.gbl.spaces","senderId":"aad-1","senderName":"Yuki","senderKind":"person"}"#;
+
+    #[test]
+    fn an_applied_reply_is_drafted_only_when_a_target_is_stored() {
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.kind = "ops".into();
+        raw.source = "teams".into();
+        raw.external_id = Some("m-reply".into());
+        raw.reply_target = Some(CHAT_TARGET.into());
+        let id = create_item(&mut conn, raw.clone()).unwrap();
+        conn.execute(
+            "UPDATE items SET state = 'applying' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let apply =
+            claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
+        let err = submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"summary":"done","applied":true}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("reply"), "{err}");
+        assert_eq!(item_state(&mut conn, &id), "applying");
+
+        submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"summary":"not yet","applied":false,"reply":"ignore me"}"#,
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        assert!(reply_row(&conn, &id).1.is_none());
+
+        conn.execute(
+            "UPDATE items SET state = 'applying' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let apply =
+            claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
+        submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"summary":"landed","applied":true,"reply":"landed <x>"}"#,
+        )
+        .unwrap();
+        let (_, draft, sent) = reply_row(&conn, &id);
+        assert_eq!(draft.as_deref(), Some("🤖 landed <x>"));
+        assert!(sent.is_none());
+
+        mark_reply_sent(&mut conn, &id, "🤖 landed <x>").unwrap();
+        assert!(mark_reply_sent(&mut conn, &id, "🤖 again").is_err());
+        reopen_item(&mut conn, &id).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "preparing");
+        let (_, draft, sent) = reply_row(&conn, &id);
+        assert_eq!(draft.as_deref(), Some("🤖 landed <x>"));
+        assert_eq!(sent.as_deref(), Some("🤖 landed <x>"));
+
+        let mut bare = intake(false);
+        bare.kind = "ops".into();
+        let bare_id = create_item(&mut conn, bare).unwrap();
+        conn.execute(
+            "UPDATE items SET state = 'applying' WHERE id = ?1",
+            params![bare_id],
+        )
+        .unwrap();
+        let apply = claim_item(
+            &mut conn,
+            &bare_id,
+            ClaimSpec::daemon("grok:apply", Role::Apply),
+        )
+        .unwrap();
+        submit_apply(
+            &mut conn,
+            &bare_id,
+            &apply.token,
+            r#"{"summary":"flag is 1","applied":true,"reply":"should not store"}"#,
+        )
+        .unwrap();
+        assert!(reply_row(&conn, &bare_id).1.is_none());
+
+        raw.reply_target = Some(
+            r#"{"kind":"chat","chatId":"19:other","senderId":"z","senderName":"Zed","senderKind":"bot"}"#
+                .into(),
+        );
+        raw.title = "A later title".into();
+        assert_eq!(create_item(&mut conn, raw).unwrap(), id);
+        assert_eq!(reply_row(&conn, &id).0.as_deref(), Some(CHAT_TARGET));
+    }
+
+    #[test]
+    fn a_pull_request_drafts_a_reply_when_the_target_is_stored() {
+        let mut conn = mem();
+        let mut with_target = intake(true);
+        with_target.reply_target = Some(CHAT_TARGET.into());
+        let id = create_item(&mut conn, with_target).unwrap();
+        let mut without = intake(true);
+        without.title = "No target".into();
+        let other = create_item(&mut conn, without).unwrap();
+        let url = "https://github.com/example/repo/pull/9";
+        record_pr_url(&mut conn, "/tmp/repo", "main", url).unwrap();
+        assert_eq!(
+            reply_row(&conn, &id).1.as_deref(),
+            Some(format!("Opened {url}").as_str())
+        );
+        assert!(reply_row(&conn, &other).1.is_none());
+
+        conn.execute(
+            "UPDATE items SET reply_draft = 'keep me' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        record_pr_url(
+            &mut conn,
+            "/tmp/repo",
+            "main",
+            "https://github.com/example/repo/pull/10",
+        )
+        .unwrap();
+        assert_eq!(reply_row(&conn, &id).1.as_deref(), Some("keep me"));
+
+        let mut already = intake(true);
+        already.title = "Already sent".into();
+        already.reply_target = Some(CHAT_TARGET.into());
+        let sent_id = create_item(&mut conn, already).unwrap();
+        conn.execute(
+            "UPDATE items SET reply_sent = '🤖 already', reply_draft = NULL WHERE id = ?1",
+            params![sent_id],
+        )
+        .unwrap();
+        record_pr_url(
+            &mut conn,
+            "/tmp/repo",
+            "main",
+            "https://github.com/example/repo/pull/11",
+        )
+        .unwrap();
+        let (_, draft, sent) = reply_row(&conn, &sent_id);
+        assert!(draft.is_none());
+        assert_eq!(sent.as_deref(), Some("🤖 already"));
+        assert_eq!(reply_row(&conn, &id).1.as_deref(), Some("keep me"));
     }
 
     #[test]

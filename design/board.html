@@ -41,6 +41,69 @@ main { max-width: none; padding: 0.75rem; }
   background: var(--bg-elev);
   border-bottom: 1px solid var(--line);
 }
+.colstick {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0 0 0.45rem;
+  padding-bottom: 0.45rem;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--line);
+}
+.colstick .colhead {
+  position: static;
+  margin: 0;
+  border-bottom: none;
+}
+.compose { margin-top: 0.45rem; }
+.compose-row { display: flex; gap: 0.35rem; }
+.compose input[type="text"],
+.compose textarea,
+.compose select {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+  padding: 0.3rem 0.4rem;
+}
+.compose-row input { flex: 1; min-width: 0; }
+.compose textarea {
+  display: block;
+  min-height: 4.5rem;
+  margin-top: 0.3rem;
+  resize: vertical;
+}
+.compose details { margin-top: 0.35rem; }
+.compose summary {
+  cursor: pointer;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+.compose label {
+  display: block;
+  margin-top: 0.4rem;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+.compose .note,
+.compose .err { margin: 0.4rem 0 0; font-size: 0.75rem; }
+.compose .note { color: var(--text-dim); }
+.compose .err { color: var(--danger); margin-top: 0; margin-bottom: 0.35rem; }
+.compose button {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.25rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
 .col h2 {
   margin: 0;
   min-width: 0;

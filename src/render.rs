@@ -49,6 +49,12 @@ pub struct CardView {
     pub ops_note: Option<String>,
     pub link: Option<String>,
     pub drop_reason: Option<String>,
+    /// Plain text for a Teams reply. None until the work finishes.
+    pub reply_draft: Option<String>,
+    /// Set once that reply has been written to the outbox.
+    pub reply_sent: Option<String>,
+    /// False keeps the draft visible and hides Send reply.
+    pub reply_can_send: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +180,32 @@ pub struct BoardView {
     pub items: Vec<BoardItemView>,
 }
 
+/// The inbox column's composer. An empty adapter means the configured default.
+#[derive(Debug, Clone)]
+pub struct InboxForm {
+    pub error: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub kind: String,
+    pub repo: String,
+    pub adapter: String,
+    pub default_adapter: String,
+}
+
+impl InboxForm {
+    pub fn fresh(default_adapter: &str) -> Self {
+        Self {
+            error: None,
+            title: String::new(),
+            body: String::new(),
+            kind: "code".into(),
+            repo: String::new(),
+            adapter: String::new(),
+            default_adapter: default_adapter.to_string(),
+        }
+    }
+}
+
 pub fn card_page(card: &CardView) -> String {
     let doc = card_doc(card);
     let repo = card.repo.as_deref().filter(|value| !value.is_empty());
@@ -213,6 +245,7 @@ pub fn card_page(card: &CardView) -> String {
             ("ops", &ops_forms(card)),
             ("body", &escape(&card.body)),
             ("thread", &thread_html(card)),
+            ("reply", &reply_form(card)),
             ("comment", &comment_form(card)),
             ("doc", &json_for_html(&doc)),
         ],
@@ -358,6 +391,29 @@ fn ops_forms(card: &CardView) -> String {
         "/reject\">\n<label>reject<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">reject</button>\n</form>\n",
     );
     out
+}
+
+fn reply_form(card: &CardView) -> String {
+    if let Some(sent) = &card.reply_sent {
+        return format!(
+            "<p class=\"mono dim\">reply sent</p>\n<pre class=\"body\">{}</pre>\n",
+            escape(sent)
+        );
+    }
+    let Some(draft) = &card.reply_draft else {
+        return String::new();
+    };
+    if !card.reply_can_send {
+        return format!(
+            "<p class=\"mono dim\">teams notify is off</p>\n<pre class=\"body\">{}</pre>\n",
+            escape(draft)
+        );
+    }
+    format!(
+        "<form class=\"act\" method=\"post\" action=\"/i/{id}/reply\">\n<label>reply<textarea name=\"text\" maxlength=\"4000\" required>{draft}</textarea></label>\n<p class=\"mono dim\">Send adds 🤖 once and writes one outbox file.</p>\n<button type=\"submit\">send reply</button>\n</form>\n",
+        id = escape(&card.id),
+        draft = escape(draft),
+    )
 }
 
 fn comment_form(card: &CardView) -> String {
@@ -646,6 +702,10 @@ pub fn queue_page(queue: &QueueView) -> String {
 }
 
 pub fn board_page(board: &BoardView) -> String {
+    board_page_with(board, &InboxForm::fresh("grok"))
+}
+
+pub fn board_page_with(board: &BoardView, form: &InboxForm) -> String {
     let mut columns = String::new();
     for column in &board.columns {
         // `dropped` stays on the board but is not an active flow step.
@@ -653,16 +713,25 @@ pub fn board_page(board: &BoardView) -> String {
         columns.push_str(column_class(column));
         columns.push_str("\" data-state=\"");
         columns.push_str(&escape(column));
-        columns.push_str("\">\n<header class=\"colhead\"><h2>");
-        columns.push_str(&escape(column));
+        columns.push_str("\">\n");
         let rows: Vec<&BoardItemView> = board
             .items
             .iter()
             .filter(|item| item.state == *column)
             .collect();
-        columns.push_str("</h2><span class=\"n\">");
-        columns.push_str(&rows.len().to_string());
-        columns.push_str("</span></header>\n");
+        let mut header = String::from("<header class=\"colhead\"><h2>");
+        header.push_str(&escape(column));
+        header.push_str("</h2><span class=\"n\">");
+        header.push_str(&rows.len().to_string());
+        header.push_str("</span></header>\n");
+        if column == "inbox" {
+            columns.push_str("<div class=\"colstick\">\n");
+            columns.push_str(&header);
+            columns.push_str(&inbox_form_html(form));
+            columns.push_str("</div>\n");
+        } else {
+            columns.push_str(&header);
+        }
         if rows.is_empty() {
             columns.push_str("<p class=\"empty\">empty</p>\n");
         }
@@ -733,6 +802,58 @@ fn link_path(url: &str) -> &str {
         Some(index) => &rest[index..],
         None => url,
     }
+}
+
+fn inbox_form_html(form: &InboxForm) -> String {
+    let open = !form.body.is_empty()
+        || !form.repo.is_empty()
+        || !form.adapter.is_empty()
+        || (form.kind != "code" && !form.kind.is_empty());
+    let mut out =
+        String::from("<form class=\"compose\" method=\"post\" action=\"/board/inbox\">\n");
+    if let Some(error) = &form.error {
+        out.push_str("<p class=\"err\">");
+        out.push_str(&escape(error));
+        out.push_str("</p>\n");
+    }
+    out.push_str("<div class=\"compose-row\">\n<input type=\"text\" name=\"title\" maxlength=\"120\" required value=\"");
+    out.push_str(&escape(&form.title));
+    out.push_str("\">\n<button type=\"submit\">add</button>\n</div>\n<details");
+    if open {
+        out.push_str(" open");
+    }
+    out.push_str(
+        ">\n<summary>more</summary>\n<label>body\n<textarea name=\"body\" maxlength=\"32768\">",
+    );
+    out.push_str(&escape(&form.body));
+    out.push_str(
+        "</textarea>\n</label>\n<label>kind\n<select name=\"kind\">\n<option value=\"code\"",
+    );
+    if form.kind != "ops" {
+        out.push_str(" selected");
+    }
+    out.push_str(">code</option>\n<option value=\"ops\"");
+    if form.kind == "ops" {
+        out.push_str(" selected");
+    }
+    out.push_str(">ops</option>\n</select>\n</label>\n<label>repo\n<input type=\"text\" name=\"repo\" value=\"");
+    out.push_str(&escape(&form.repo));
+    out.push_str("\">\n</label>\n<label>adapter\n<select name=\"adapter\">\n<option value=\"\"");
+    if form.adapter.is_empty() {
+        out.push_str(" selected");
+    }
+    out.push_str(">default (");
+    out.push_str(&escape(&form.default_adapter));
+    out.push_str(")</option>\n<option value=\"grok\"");
+    if form.adapter == "grok" {
+        out.push_str(" selected");
+    }
+    out.push_str(">grok</option>\n<option value=\"claude\"");
+    if form.adapter == "claude" {
+        out.push_str(" selected");
+    }
+    out.push_str(">claude</option>\n</select>\n</label>\n<p class=\"note\">A code card with no repo can be planned. Implement and review need a repo.</p>\n</details>\n</form>\n");
+    out
 }
 
 fn column_class(column: &str) -> &'static str {
@@ -1286,6 +1407,9 @@ mod tests {
             ops_note: None,
             link: None,
             drop_reason: None,
+            reply_draft: None,
+            reply_sent: None,
+            reply_can_send: false,
         }
     }
 
@@ -1301,6 +1425,30 @@ mod tests {
         assert!(html.contains("action=\"/i/k_abc/reject\""));
         assert!(html.contains("not ready: prod &lt;change&gt;"));
         assert!(!html.contains("prod <change>"));
+    }
+
+    #[test]
+    fn a_reply_preview_sends_once_and_hides_the_button_when_notify_is_off() {
+        let mut card = sample_card();
+        card.reply_draft = Some("Opened <https://github.com/example/repo/pull/9>".into());
+        card.reply_can_send = true;
+        let html = card_page(&card);
+        assert!(html.contains("action=\"/i/k_abc/reply\""));
+        assert!(html.contains(">send reply</button>"));
+        assert!(html.contains("Opened &lt;https://github.com/example/repo/pull/9&gt;"));
+        assert!(html.contains("Send adds 🤖 once"));
+        assert!(!html.contains("Opened <https://"));
+
+        card.reply_can_send = false;
+        let html = card_page(&card);
+        assert!(html.contains("teams notify is off"));
+        assert!(!html.contains("action=\"/i/k_abc/reply\""));
+
+        card.reply_sent = Some("🤖 Opened <url>".into());
+        let html = card_page(&card);
+        assert!(html.contains("reply sent"));
+        assert!(html.contains("🤖 Opened &lt;url&gt;"));
+        assert!(!html.contains(">send reply</button>"));
     }
 
     #[test]
@@ -1403,6 +1551,50 @@ mod tests {
         let doc = doc_json(&html);
         assert_eq!(doc["jobs"][1]["parent_id"], "box");
         assert!(doc["jobs"][0]["parent_id"].is_null());
+    }
+
+    #[test]
+    fn the_inbox_column_files_from_the_page() {
+        let html = board_page(&BoardView {
+            columns: vec!["inbox".into(), "planning".into()],
+            items: vec![],
+        });
+        let inbox_at = html.find("data-state=\"inbox\"").unwrap();
+        let form_at = html.find("action=\"/board/inbox\"").unwrap();
+        let planning_at = html.find("data-state=\"planning\"").unwrap();
+        assert!(inbox_at < form_at && form_at < planning_at, "{html}");
+        assert_eq!(html.matches("action=\"/board/inbox\"").count(), 1, "{html}");
+        assert!(html.contains("name=\"title\""), "{html}");
+        assert!(html.contains("<summary>more</summary>"), "{html}");
+        assert!(html.contains("default (grok)"), "{html}");
+        assert!(html.contains("<details>"), "{html}");
+        assert!(!html.contains("<details open>"), "{html}");
+        assert!(html.contains("<option value=\"code\" selected>"), "{html}");
+        assert!(html.contains("class=\"colstick\""), "{html}");
+
+        let bad = board_page_with(
+            &BoardView {
+                columns: vec!["inbox".into()],
+                items: vec![],
+            },
+            &InboxForm {
+                error: Some("title is empty".into()),
+                title: " <x> ".into(),
+                body: "see <b>".into(),
+                kind: "ops".into(),
+                repo: "/tmp/a&b".into(),
+                adapter: "claude".into(),
+                default_adapter: "grok".into(),
+            },
+        );
+        assert!(bad.contains("title is empty"), "{bad}");
+        assert!(bad.contains("<details open>"), "{bad}");
+        assert!(bad.contains("value=\" &lt;x&gt; \""), "{bad}");
+        assert!(bad.contains("see &lt;b&gt;"), "{bad}");
+        assert!(bad.contains("value=\"/tmp/a&amp;b\""), "{bad}");
+        assert!(bad.contains("<option value=\"ops\" selected>"), "{bad}");
+        assert!(bad.contains("<option value=\"claude\" selected>"), "{bad}");
+        assert!(!bad.contains("value=\"\" selected"), "{bad}");
     }
 
     #[test]

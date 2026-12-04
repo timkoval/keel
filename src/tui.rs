@@ -907,6 +907,7 @@ mod tests {
             source_adapters: std::collections::BTreeMap::new(),
             auto_plan: std::collections::BTreeSet::new(),
             default_adapter: None,
+            teams: None,
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");

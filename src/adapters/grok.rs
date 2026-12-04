@@ -1297,6 +1297,9 @@ mod tests {
             ops_note: None,
             link: None,
             drop_reason: None,
+            reply_draft: None,
+            reply_sent: None,
+            reply_can_send: false,
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));
