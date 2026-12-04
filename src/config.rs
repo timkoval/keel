@@ -52,6 +52,15 @@ pub struct Config {
     /// Used by `keel add` when the flag and the source block are both unset.
     /// `None` leaves the column on Grok.
     pub default_adapter: Option<String>,
+    /// Set only when `[notify.teams]` is enabled and names an outbox.
+    pub teams: Option<TeamsNotify>,
+}
+
+/// One directory of JSON files. A flow outside Keel posts each new file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamsNotify {
+    pub enabled: bool,
+    pub outbox: PathBuf,
 }
 
 impl Config {
@@ -135,6 +144,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut auto_plan = BTreeSet::new();
     let mut default_adapter = None;
     let mut work_root_raw = None;
+    let mut teams_raw = None;
     if let Some(path) = file_path {
         let explicit = spec.config_path.is_some();
         match fs::read_to_string(&path) {
@@ -159,6 +169,7 @@ fn resolve(spec: Spec) -> Result<Config> {
                 intakes = parsed.intakes;
                 source_adapters = parsed.source_adapters;
                 auto_plan = parsed.auto_plan;
+                teams_raw = parsed.teams;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
             Err(err) => return Err(err.into()),
@@ -184,8 +195,15 @@ fn resolve(spec: Spec) -> Result<Config> {
         .unwrap_or_else(|| spec.home.join(".local/share"));
     let data_dir = data_root.join("keel").join(&profile);
     let work_root = match work_root_raw {
-        Some(value) => expand_work_root(&value, &spec.home)?,
+        Some(value) => expand_home(&value, &spec.home, "work_root")?,
         None => data_dir.clone(),
+    };
+    let teams = match teams_raw {
+        Some((true, outbox)) => Some(TeamsNotify {
+            enabled: true,
+            outbox: expand_home(&outbox, &spec.home, "outbox")?,
+        }),
+        Some((false, _)) | None => None,
     };
     // No runtime dir: the socket sits next to the database, still mode 0600.
     let runtime_dir = match spec.xdg_runtime_dir {
@@ -208,6 +226,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         source_adapters,
         auto_plan,
         default_adapter,
+        teams,
     })
 }
 
@@ -234,7 +253,7 @@ fn validate_profile(profile: &str) -> Result<()> {
 }
 
 /// `~/path` uses `home`. Anything else must already be absolute.
-fn expand_work_root(value: &str, home: &Path) -> Result<PathBuf> {
+fn expand_home(value: &str, home: &Path, label: &str) -> Result<PathBuf> {
     let path = if value == "~" {
         home.to_path_buf()
     } else if let Some(rest) = value.strip_prefix("~/") {
@@ -244,15 +263,15 @@ fn expand_work_root(value: &str, home: &Path) -> Result<PathBuf> {
             home.join(rest)
         }
     } else if value.starts_with('~') {
-        return Err(Error::Invalid(
-            "work_root tilde must be ~/path, not another user".into(),
-        ));
+        return Err(Error::Invalid(format!(
+            "{label} tilde must be ~/path, not another user"
+        )));
     } else {
         PathBuf::from(value)
     };
     if !path.is_absolute() {
         return Err(Error::Invalid(format!(
-            "work_root must be absolute, not {}",
+            "{label} must be absolute, not {}",
             path.display()
         )));
     }
@@ -310,12 +329,15 @@ struct ParsedConfig {
     intakes: Vec<IntakeSource>,
     source_adapters: BTreeMap<String, String>,
     auto_plan: BTreeSet<String>,
+    /// `enabled`, then the outbox string. Absent when the table is absent.
+    teams: Option<(bool, String)>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
 fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut keys = BTreeMap::new();
     let mut intakes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut teams: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -349,6 +371,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
                     .entry(name.clone())
                     .or_default()
                     .insert(key.to_string(), value);
+            }
+            Section::NotifyTeams => {
+                teams.insert(key.to_string(), value);
             }
         }
     }
@@ -402,11 +427,40 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             auto_plan: plans,
         });
     }
+    let teams = if teams.is_empty() {
+        None
+    } else {
+        let enabled = match teams.get("enabled").map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => {
+                return Err(Error::Invalid(
+                    "notify.teams.enabled must be true or false".into(),
+                ))
+            }
+        };
+        for key in teams.keys() {
+            if key != "enabled" && key != "outbox" {
+                return Err(Error::Invalid(format!("unknown notify.teams.{key}")));
+            }
+        }
+        let outbox = if enabled {
+            teams
+                .get("outbox")
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .ok_or_else(|| Error::Invalid("notify.teams.outbox is required".into()))?
+        } else {
+            teams.get("outbox").cloned().unwrap_or_default()
+        };
+        Some((enabled, outbox))
+    };
     Ok(ParsedConfig {
         keys,
         intakes: parsed,
         source_adapters,
         auto_plan,
+        teams,
     })
 }
 
@@ -423,6 +477,7 @@ fn parse_worker_adapter(value: &str) -> Result<String> {
 enum Section {
     Root,
     Intake(String),
+    NotifyTeams,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -433,6 +488,9 @@ fn parse_section(line: &str) -> Result<Section> {
         return Err(Error::Invalid("bad table".into()));
     }
     let name = line[1..line.len() - 1].trim();
+    if name == "notify.teams" {
+        return Ok(Section::NotifyTeams);
+    }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
     };
@@ -525,6 +583,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         source_adapters: BTreeMap::new(),
         auto_plan: BTreeSet::new(),
         default_adapter: None,
+        teams: None,
     }
 }
 
@@ -814,6 +873,39 @@ enabled = false
             worktree_roots(&data, &work),
             vec![data.join("worktrees"), work.join("worktrees")]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn teams_notify_is_off_until_enabled_and_the_outbox_expands() {
+        assert!(parse_config("[notify.teams]\nenabled = true\n").is_err());
+        assert!(
+            parse_config("[notify.teams]\nenabled = true\noutbox = \"/tmp/out\"\nextra = 1\n")
+                .is_err()
+        );
+        let off = parse_config("[notify.teams]\nenabled = false\n").unwrap();
+        assert_eq!(off.teams, Some((false, String::new())));
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-teams-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[notify.teams]\nenabled = true\noutbox = \"~/TeamsOutbox\"\n",
+        )
+        .unwrap();
+        let mut from_file = spec("/home/op");
+        from_file.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(from_file).unwrap();
+        let teams = cfg.teams.expect("enabled");
+        assert!(teams.enabled);
+        assert_eq!(teams.outbox, PathBuf::from("/home/op/TeamsOutbox"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 # Teams intake
 
-You are triaging Microsoft Teams for Keel. Do this work yourself. Do not spawn a subagent. Do not reply in Teams, do not react, and do not send a message. The connector is read-only.
+You are triaging Microsoft Teams for Keel. Do this work yourself. Do not spawn a subagent. Do not post, react, or send a message yourself. Pass a reply target when the thread has a place to answer. Keel stores it. A person sends the reply later from the card.
 
 The prompt names the Keel command, the previous cursor, and the result path. Use that command. Do not guess a different binary or profile.
 
@@ -36,10 +36,20 @@ One item per message id. Run the Keel command from the prompt.
 Work:
 
 ```
-<keel> add --source teams --external-id <message id> --kind code|ops --link <https url> --body <thread excerpt> "<title>"
+<keel> add --source teams --external-id <message id> --kind code|ops --link <https url> --body <thread excerpt> --reply-to '<json>' "<title>"
 ```
 
-Add `--repo` and `--branch` when the map has them.
+Add `--repo` and `--branch` when the map has them. Omit `--reply-to` when there is nowhere to answer. Do not invent ids.
+
+`--reply-to` is one JSON object. A chat, including a 1:1 chat, is `kind` `chat` plus `chatId` (`19:…@thread.v2` or `19:…@unq.gbl.spaces`). A channel is `kind` `channel` plus `teamId`, `channelId`, and `messageId`. A chat object does not include channel ids. A channel object does not include `chatId`. Both include `senderId`, `senderName`, and `senderKind`. `senderKind` is `person`, or `bot` when the sender is a workflow, an app, or a flow.
+
+```json
+{"kind":"chat","chatId":"19:…@thread.v2","senderId":"…","senderName":"…","senderKind":"person"}
+```
+
+```json
+{"kind":"channel","teamId":"…","channelId":"…","messageId":"…","senderId":"…","senderName":"…","senderKind":"bot"}
+```
 
 Skip:
 
@@ -47,7 +57,7 @@ Skip:
 <keel> add --source teams --external-id <message id> --drop "<why>" --link <https url> "<title>"
 ```
 
-A second call with the same source and message id returns the existing item. It does not reopen a skip. Use the message id, not the thread id, so a later message can still become its own item.
+A second call with the same source and message id returns the existing item. It does not reopen a skip and it does not change the stored reply target. Use the message id, not the thread id, so a later message can still become its own item.
 
 The link is the Teams message URL. Put the same URL in the body only as text.
 

@@ -18,6 +18,7 @@ pub(crate) mod proc;
 pub(crate) mod psinfo;
 pub(crate) mod render;
 pub mod state;
+pub(crate) mod teams;
 pub(crate) mod tui;
 
 pub use db::{open, Error, Result};

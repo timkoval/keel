@@ -130,7 +130,7 @@ usage:
   keel status
   keel doctor
   keel tui
-  keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] TITLE
+  keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] [--reply-to JSON] TITLE
   keel inbox
   keel list [--state STATE]
   keel show ID
@@ -215,13 +215,14 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
     let mut kind = None;
     let mut drop_reason = None;
     let mut link = None;
+    let mut reply_to = None;
     let mut title = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
             "--repo" | "--branch" | "--body" | "--adapter" | "--source" | "--external-id"
-            | "--kind" | "--drop" | "--link" => {
+            | "--kind" | "--drop" | "--link" | "--reply-to" => {
                 let flag = arg.as_str();
                 i += 1;
                 let value = args
@@ -236,6 +237,7 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
                     "--kind" => kind = Some(value.clone()),
                     "--drop" => drop_reason = Some(value.clone()),
                     "--link" => link = Some(value.clone()),
+                    "--reply-to" => reply_to = Some(value.clone()),
                     _ => body = Some(value.clone()),
                 }
             }
@@ -250,6 +252,9 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
             s if s.starts_with("--kind=") => kind = Some(s["--kind=".len()..].to_string()),
             s if s.starts_with("--drop=") => drop_reason = Some(s["--drop=".len()..].to_string()),
             s if s.starts_with("--link=") => link = Some(s["--link=".len()..].to_string()),
+            s if s.starts_with("--reply-to=") => {
+                reply_to = Some(s["--reply-to=".len()..].to_string())
+            }
             s if s.starts_with('-') => {
                 return Err(Error::Invalid(format!("unknown flag {s}")));
             }
@@ -268,6 +273,11 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
         None if io::stdin().is_terminal() => String::new(),
         None => read_stdin_body()?,
     };
+    let reply_to = match reply_to {
+        None => serde_json::Value::Null,
+        Some(text) => serde_json::from_str(&text)
+            .map_err(|err| Error::Invalid(format!("reply-to is not JSON: {err}")))?,
+    };
     let payload = json!({
         "source": source.unwrap_or_else(|| "cli".into()),
         "external_id": external_id,
@@ -279,6 +289,7 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
         "kind": kind.unwrap_or_else(|| "code".into()),
         "drop_reason": drop_reason,
         "link": link,
+        "reply_to": reply_to,
     });
     let created = daemon_json(
         config,

@@ -1,6 +1,6 @@
 //! One process owns the database. Mutations stay on the Unix socket, except
 //! the card comment form, the plan approve form, the ops approve and reject
-//! forms, and the job approve and fix forms.
+//! forms, the job approve and fix forms, and the inbox form.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -584,9 +584,9 @@ fn resolve_response(shared: &Shared, id: Option<&str>) -> Response {
     }
 }
 
-/// The document port serves pages. The only writes are the board's comment
-/// and approve forms. Tailscale Serve forwards the whole port, so nothing
-/// else on it accepts a POST.
+/// The document port serves pages. The only writes are the board's comment,
+/// approve, apply, reject, inbox, and reply forms. Tailscale Serve forwards
+/// the whole port, so nothing else on it accepts a POST.
 fn route_tcp(req: &Request, shared: &Arc<Shared>) -> Response {
     if req.method == "POST" {
         return route_board_post(req, shared);
@@ -617,7 +617,7 @@ fn board_post_route(path: &str) -> Option<(&str, &str)> {
     if parts.next().is_some() || !render::safe_id(id) {
         return None;
     }
-    if !matches!(action, "note" | "approve" | "apply" | "reject") {
+    if !matches!(action, "note" | "approve" | "apply" | "reject" | "reply") {
         return None;
     }
     Some((id, action))
@@ -671,6 +671,12 @@ fn origin_matches_request_host(origin: &str, req: &Request) -> bool {
 }
 
 fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
+    if req.path == "/board/inbox" {
+        if !same_origin_form(req) {
+            return board_message(403, "This form only submits from the board page.");
+        }
+        return board_inbox(shared, req);
+    }
     if let Some((item_id, job_id, action)) = board_job_route(&req.path) {
         if !same_origin_form(req) {
             return board_message(403, "This form only submits from the board page.");
@@ -692,8 +698,126 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
         "approve" => board_approve(shared, id),
         "apply" => board_apply(shared, id),
         "reject" => board_reject(shared, id, req),
+        "reply" => board_reply(shared, id, req),
         _ => method_not_allowed("GET"),
     }
+}
+
+/// File one inbox card. This does not claim it and does not start a plan.
+fn board_inbox(shared: &Shared, req: &Request) -> Response {
+    let title = match form_optional(&req.body, "title") {
+        Ok(value) => value,
+        Err(err) => return board_fail(err),
+    };
+    let body = match form_optional(&req.body, "body") {
+        Ok(value) => value,
+        Err(err) => return board_fail(err),
+    };
+    let kind_raw = match form_optional(&req.body, "kind") {
+        Ok(value) => value,
+        Err(err) => return board_fail(err),
+    };
+    let repo = match form_optional(&req.body, "repo") {
+        Ok(value) => value,
+        Err(err) => return board_fail(err),
+    };
+    let adapter_raw = match form_optional(&req.body, "adapter") {
+        Ok(value) => value,
+        Err(err) => return board_fail(err),
+    };
+    let kind = {
+        let trimmed = kind_raw.trim();
+        if trimmed.is_empty() {
+            "code".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let adapter = adapter_raw.trim().to_string();
+    let repo_text = repo.trim().to_string();
+    let form = render::InboxForm {
+        error: None,
+        title,
+        body,
+        kind: kind.clone(),
+        repo: repo_text.clone(),
+        adapter: adapter.clone(),
+        default_adapter: board_default_adapter(&shared.config),
+    };
+    let explicit = if adapter.is_empty() {
+        None
+    } else {
+        Some(adapter.as_str())
+    };
+    let resolved = match shared.config.item_adapter("board", explicit) {
+        Ok(value) => value,
+        Err(err) => return inbox_invalid(shared, &form, err),
+    };
+    let raw = state::RawIntake {
+        source: "board".into(),
+        external_id: None,
+        title: form.title.clone(),
+        body: form.body.clone(),
+        repo: if repo_text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&repo_text))
+        },
+        target_branch: None,
+        kind,
+        drop_reason: None,
+        link: None,
+        adapter: resolved,
+        reply_target: None,
+    };
+    let created = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::create_item(&mut conn, raw)
+    };
+    let id = match created {
+        Ok(id) => id,
+        Err(err) => return inbox_invalid(shared, &form, err),
+    };
+    // The row is committed. A failed card write is repaired on the next read.
+    let _ = publish_card(shared, &id);
+    see_other("/board")
+}
+
+fn board_default_adapter(config: &Config) -> String {
+    match config.item_adapter("board", None) {
+        Ok(Some(adapter)) => adapter,
+        _ => "grok".into(),
+    }
+}
+
+fn inbox_invalid(shared: &Shared, form: &render::InboxForm, err: Error) -> Response {
+    match err {
+        Error::Invalid(message) => {
+            let mut kept = form.clone();
+            kept.error = Some(message);
+            board_form_response(shared, 400, &kept)
+        }
+        other => board_fail(other),
+    }
+}
+
+fn board_form_response(shared: &Shared, status: u16, form: &render::InboxForm) -> Response {
+    let view = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match load_board(&conn, &shared.config) {
+            Ok(view) => view,
+            Err(err) => return board_fail(err),
+        }
+    };
+    let mut response = Response::html(render::board_page_with(&view, form));
+    response.status = status;
+    response
 }
 
 fn board_note(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
@@ -2405,6 +2529,79 @@ fn launch_grok(shared: Arc<Shared>, prepared: &claim::Prepared) {
     });
 }
 
+fn board_reply(shared: &Shared, id: &str, req: &Request) -> Response {
+    let text = match form_field(&req.body, "text") {
+        Ok(text) => text,
+        Err(err) => return board_fail(err),
+    };
+    let loaded = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        conn.query_row(
+            "SELECT reply_target, reply_draft, reply_sent FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+    };
+    let (target, draft, sent) = match loaded {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return board_fail(Error::NotFound(id.to_string()))
+        }
+        Err(err) => return board_fail(Error::Sqlite(err)),
+    };
+    if sent.is_some() {
+        return board_fail(Error::Conflict {
+            state: "reply".into(),
+            message: "reply already sent".into(),
+        });
+    }
+    let Some(target) = target else {
+        return board_fail(Error::Invalid("item has no reply target".into()));
+    };
+    if draft.as_deref().is_none_or(str::is_empty) {
+        return board_fail(Error::Conflict {
+            state: "reply".into(),
+            message: "reply is not ready".into(),
+        });
+    }
+    let Some(teams) = shared.config.teams.clone().filter(|teams| teams.enabled) else {
+        return board_fail(Error::Invalid("teams notify is off".into()));
+    };
+    let target = match crate::teams::parse_stored(&target) {
+        Ok(target) => target,
+        Err(err) => return board_fail(err),
+    };
+    let body = match crate::teams::sent_text(&text) {
+        Ok(body) => body,
+        Err(err) => return board_fail(err),
+    };
+    let document = crate::teams::outbox_document(&target, &body);
+    if let Err(err) = crate::teams::write_outbox(&teams.outbox, id, &document) {
+        return board_fail(err);
+    }
+    let marked = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::mark_reply_sent(&mut conn, id, &body)
+    };
+    if let Err(err) = marked {
+        return board_fail(err);
+    }
+    let _ = publish_card(shared, id);
+    see_other(&format!("/i/{id}/card"))
+}
+
 fn board_fail(err: Error) -> Response {
     board_message(http::status_code(&err), &err.to_string())
 }
@@ -2416,6 +2613,16 @@ fn board_message(status: u16, message: &str) -> Response {
     ));
     response.status = status;
     response
+}
+
+fn form_optional(body: &[u8], name: &str) -> Result<String> {
+    match form_field(body, name) {
+        Ok(value) => Ok(value),
+        Err(Error::Invalid(message)) if message == format!("{name} is required") => {
+            Ok(String::new())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn form_field(body: &[u8], name: &str) -> Result<String> {
@@ -3268,6 +3475,12 @@ fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
         .unwrap_or_else(|| "code".into());
     let drop_reason = optional_string(obj, "drop_reason")?.filter(|value| !value.is_empty());
     let link = optional_string(obj, "link")?.filter(|value| !value.is_empty());
+    let reply_target = match obj.get("reply_to") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(crate::teams::target_json(&crate::teams::parse_reply_to(
+            value,
+        )?)),
+    };
     Ok((
         RawIntake {
             source,
@@ -3280,6 +3493,7 @@ fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
             drop_reason,
             link,
             adapter: None,
+            reply_target,
         },
         adapter,
     ))
@@ -3367,7 +3581,8 @@ fn board_response(shared: &Shared) -> Response {
             Err(err) => return fail(err),
         }
     };
-    Response::html(render::board_page(&view))
+    let form = render::InboxForm::fresh(&board_default_adapter(&shared.config));
+    Response::html(render::board_page_with(&view, &form))
 }
 
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
@@ -3663,15 +3878,20 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
         .query_row(
             "SELECT id, title, body, source, repo, target_branch, state, summary,
                     plan_rev, created_at, updated_at, pr_url, kind, prepare_json,
-                    link, drop_reason, apply_json
+                    link, drop_reason, apply_json, reply_draft, reply_sent
              FROM items WHERE id = ?1",
             params![id],
             |row| {
                 let state: String = row.get(6)?;
                 let prepare_json: Option<String> = row.get(13)?;
                 let apply_json: Option<String> = row.get(16)?;
+                let reply_draft: Option<String> = row.get(17)?;
+                let reply_sent: Option<String> = row.get(18)?;
                 let (diff, ops_ready, ops_note) =
                     ops_fields(&state, prepare_json.as_deref(), apply_json.as_deref());
+                let reply_can_send = reply_draft.as_deref().is_some_and(|text| !text.is_empty())
+                    && reply_sent.is_none()
+                    && config.teams.is_some();
                 Ok(CardView {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -3695,6 +3915,9 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     ops_note,
                     link: row.get(14)?,
                     drop_reason: row.get(15)?,
+                    reply_draft,
+                    reply_sent,
+                    reply_can_send,
                 })
             },
         )
@@ -5306,6 +5529,7 @@ mod tests {
             drop_reason: None,
             link: None,
             adapter: None,
+            reply_target: None,
         };
         let id = state::create_item(&mut conn, raw).unwrap();
         let teams = BTreeSet::from(["teams".to_string()]);
@@ -5680,6 +5904,121 @@ mod tests {
         let posted = tcp(&cfg, "POST", "/board", Some(b"{}"));
         assert_eq!(posted.status, 405);
         assert!(String::from_utf8_lossy(&posted.body).contains("method not allowed"));
+        drop(running);
+    }
+
+    #[test]
+    fn the_inbox_form_files_a_card_and_keeps_a_bad_one() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let board = tcp(&cfg, "GET", "/board", None);
+        let html = String::from_utf8(board.body).unwrap();
+        assert!(html.contains("action=\"/board/inbox\""), "{html}");
+        assert!(html.contains("default (grok)"), "{html}");
+
+        let empty = tcp(&cfg, "POST", "/board/inbox", Some(b"title="));
+        assert_eq!(empty.status, 400);
+        let empty_html = String::from_utf8(empty.body).unwrap();
+        assert!(empty_html.contains("title is empty"), "{empty_html}");
+        assert!(empty_html.contains("<details>"), "{empty_html}");
+        assert!(!empty_html.contains("<details open>"), "{empty_html}");
+
+        let kept = tcp(
+            &cfg,
+            "POST",
+            "/board/inbox",
+            Some(b"title=&body=see+%3Cb%3E&kind=ops"),
+        );
+        assert_eq!(kept.status, 400);
+        let kept_html = String::from_utf8(kept.body).unwrap();
+        assert!(kept_html.contains("<details open>"), "{kept_html}");
+        assert!(kept_html.contains("see &lt;b&gt;"), "{kept_html}");
+        assert!(
+            kept_html.contains("<option value=\"ops\" selected>"),
+            "{kept_html}"
+        );
+
+        let bad_kind = tcp(&cfg, "POST", "/board/inbox", Some(b"title=Nope&kind=nope"));
+        assert_eq!(bad_kind.status, 400);
+        assert!(String::from_utf8_lossy(&bad_kind.body).contains("kind must be code or ops"));
+
+        let bad_adapter = tcp(
+            &cfg,
+            "POST",
+            "/board/inbox",
+            Some(b"title=Nope&adapter=codex"),
+        );
+        assert_eq!(bad_adapter.status, 400);
+        assert!(String::from_utf8_lossy(&bad_adapter.body)
+            .contains("adapter must be grok or claude, not codex"));
+
+        let cross = tcp_with(
+            &cfg,
+            "POST",
+            "/board/inbox",
+            Some(b"title=From+elsewhere"),
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://evil.example"),
+            ],
+        );
+        assert_eq!(cross.status, 403);
+
+        let filed = tcp(
+            &cfg,
+            "POST",
+            "/board/inbox",
+            Some(
+                b"title=File+%3Cme%3E&body=do+it&kind=code&repo=%2Ftmp%2Fkeel-repo&adapter=claude",
+            ),
+        );
+        assert_eq!(filed.status, 303);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+            let (title, body, state_name, kind, source, adapter, repo, claimed): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                bool,
+            ) = conn
+                .query_row(
+                    "SELECT title, body, state, kind, source, adapter, repo,
+                            claim_token IS NOT NULL
+                     FROM items",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(title, "File <me>");
+            assert_eq!(body, "do it");
+            assert_eq!(state_name, "inbox");
+            assert_eq!(kind, "code");
+            assert_eq!(source, "board");
+            assert_eq!(adapter, "claude");
+            assert_eq!(repo, "/tmp/keel-repo");
+            assert!(!claimed);
+        }
+        let shown = tcp(&cfg, "GET", "/board", None);
+        assert!(String::from_utf8_lossy(&shown.body).contains("File &lt;me&gt;"));
         drop(running);
     }
 
@@ -6762,6 +7101,152 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_click_writes_one_outbox_file_and_notify_off_does_not() {
+        let _rm = Rm(scratch_dir());
+        let outbox = _rm.0.join("outbox");
+        fs::create_dir_all(&outbox).unwrap();
+        let (cfg, running) = {
+            let mut last = None;
+            let mut started = None;
+            for _ in 0..5 {
+                let mut cfg = isolated(&_rm.0, free_port());
+                cfg.teams = Some(crate::config::TeamsNotify {
+                    enabled: true,
+                    outbox: outbox.clone(),
+                });
+                match Running::start(cfg.clone()) {
+                    Ok(running) => {
+                        started = Some((cfg, running));
+                        break;
+                    }
+                    Err(err) => last = Some(err),
+                }
+            }
+            started.unwrap_or_else(|| panic!("daemon did not start: {last:?}"))
+        };
+        let payload = json!({
+            "source": "teams",
+            "external_id": "m-1",
+            "title": "Ship it",
+            "body": "body",
+            "kind": "ops",
+            "reply_to": {
+                "kind": "chat",
+                "chatId": "19:abc@unq.gbl.spaces",
+                "senderId": "aad-1",
+                "senderName": "Yuki",
+                "senderKind": "person"
+            }
+        });
+        let created = api(
+            &cfg,
+            "POST",
+            "/v1/items",
+            Some(payload.to_string().as_bytes()),
+        );
+        assert_eq!(
+            created.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&created.body)
+        );
+        let created: Value = serde_json::from_slice(&created.body).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items SET reply_draft = ?1 WHERE id = ?2",
+                params!["landed <x>", id],
+            )
+            .unwrap();
+        }
+        let card = tcp(&cfg, "GET", &format!("/i/{id}/card"), None);
+        let card_html = String::from_utf8(card.body).unwrap();
+        assert!(card_html.contains(&format!("action=\"/i/{id}/reply\"")));
+        assert!(card_html.contains(">send reply</button>"));
+
+        let sent = tcp(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/reply"),
+            Some(b"text=landed+%3Cx%3E"),
+        );
+        assert_eq!(sent.status, 303, "{}", String::from_utf8_lossy(&sent.body));
+        let file = outbox.join(format!("keel-{id}.json"));
+        let value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(value["kind"], "chat");
+        assert_eq!(value["chatId"], "19:abc@unq.gbl.spaces");
+        assert_eq!(value["html"], "<p>🤖 landed &lt;x&gt;</p>");
+        assert_eq!(value["mention"]["id"], "aad-1");
+        assert_eq!(value["mention"]["name"], "Yuki");
+        assert!(value.get("teamId").is_none());
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let stored: String = conn
+                .query_row(
+                    "SELECT reply_sent FROM items WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, "🤖 landed <x>");
+        }
+        let again = tcp(&cfg, "POST", &format!("/i/{id}/reply"), Some(b"text=again"));
+        assert_eq!(again.status, 409);
+        assert!(String::from_utf8_lossy(&again.body).contains("reply already sent"));
+        let reread: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(reread["html"], "<p>🤖 landed &lt;x&gt;</p>");
+        drop(running);
+
+        let _off = Rm(scratch_dir());
+        let (off_cfg, off_running) = boot_at(&_off.0).unwrap();
+        let created = api(
+            &off_cfg,
+            "POST",
+            "/v1/items",
+            Some(payload.to_string().as_bytes()),
+        );
+        assert_eq!(
+            created.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&created.body)
+        );
+        let created: Value = serde_json::from_slice(&created.body).unwrap();
+        let off_id = created["id"].as_str().unwrap().to_string();
+        {
+            let conn = open(&off_cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items SET reply_draft = 'waiting' WHERE id = ?1",
+                params![off_id],
+            )
+            .unwrap();
+        }
+        let card = tcp(&off_cfg, "GET", &format!("/i/{off_id}/card"), None);
+        assert!(String::from_utf8_lossy(&card.body).contains("teams notify is off"));
+        let blocked = tcp(
+            &off_cfg,
+            "POST",
+            &format!("/i/{off_id}/reply"),
+            Some(b"text=waiting"),
+        );
+        assert_eq!(blocked.status, 400);
+        assert!(String::from_utf8_lossy(&blocked.body).contains("teams notify is off"));
+        {
+            let conn = open(&off_cfg.db_path).unwrap();
+            let sent: Option<String> = conn
+                .query_row(
+                    "SELECT reply_sent FROM items WHERE id = ?1",
+                    params![off_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(sent.is_none());
+        }
+        drop(off_running);
+    }
+
+    #[test]
     fn fix_sends_an_approved_review_back_to_the_implementer() {
         let _rm = Rm(scratch_dir());
         let (cfg, running) = boot_at(&_rm.0).unwrap();
@@ -6845,6 +7330,7 @@ mod tests {
                     drop_reason: None,
                     link: None,
                     adapter: None,
+                    reply_target: None,
                 },
             )
             .unwrap();

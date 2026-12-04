@@ -780,6 +780,8 @@ struct Facts {
     merge_review_json: Option<String>,
     kind: String,
     plan_json: Option<String>,
+    /// The item has a Teams reply target, so an applied result must name `reply`.
+    teams_reply: bool,
     /// Claude does the work in its own Herdr session. Grok keeps one session
     /// and spawns a subagent per job.
     claude: bool,
@@ -799,10 +801,11 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 merge_review,
                 kind,
                 plan_json,
+                teams_reply,
             ) = conn
                 .query_row(
                     "SELECT repo, target_branch, body, plan_relpath, base_sha, integrate_sha,
-                            merge_review_json, kind, plan_json
+                            merge_review_json, kind, plan_json, reply_target IS NOT NULL
                      FROM items WHERE id = ?1",
                     params![id],
                     |row| {
@@ -816,6 +819,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                             row.get::<_, Option<String>>(6)?,
                             row.get::<_, String>(7)?,
                             row.get::<_, Option<String>>(8)?,
+                            row.get::<_, bool>(9)?,
                         ))
                     },
                 )
@@ -846,6 +850,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 merge_review_json: merge_review,
                 kind,
                 plan_json,
+                teams_reply,
                 claude: false,
             })
         }
@@ -893,6 +898,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 merge_review_json: None,
                 kind: "code".into(),
                 plan_json: None,
+                teams_reply: false,
                 claude: false,
             })
         }
@@ -1777,7 +1783,18 @@ fn build_prompt(
                 out.push_str(plan);
                 out.push('\n');
             }
-            out.push_str("Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false}\n");
+            if facts.teams_reply {
+                out.push_str(
+                    "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"reply\":\"\"}\n",
+                );
+                out.push_str(
+                    "When applied is true, reply is required. It is the short note for Teams, plain text, not HTML.\n",
+                );
+            } else {
+                out.push_str(
+                    "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false}\n",
+                );
+            }
             out.push_str(
                 "applied is true only when the change is in place. false does not finish the card. summary is the reason shown on the board, and the card returns to awaiting approval.\n",
             );
@@ -1842,6 +1859,7 @@ mod tests {
             drop_reason: None,
             link: None,
             adapter: None,
+            reply_target: None,
         }
     }
 

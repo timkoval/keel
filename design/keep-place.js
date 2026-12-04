@@ -30,6 +30,10 @@
     for (var i = 0; i < fields.length; i++) {
       if (fields[i] === document.activeElement || fields[i].value) return true;
     }
+    var picks = document.querySelectorAll("select");
+    for (var j = 0; j < picks.length; j++) {
+      if (picks[j] === document.activeElement || picks[j].selectedIndex > 0) return true;
+    }
     return false;
   }
   var timer;
