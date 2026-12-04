@@ -1409,13 +1409,22 @@ fn approve_ops(tx: &Transaction, item_id: &str, item: &Item) -> Result<Vec<Strin
 }
 
 /// Store the dry-run diff and wait for a person. Does not apply the change.
+/// `ready: false` still waits here, and approve is refused until a later
+/// prepare says it is ready.
 pub fn submit_prepare(
     conn: &mut Connection,
     item_id: &str,
     claim_token: &str,
     document: &str,
 ) -> Result<()> {
-    let diff = required_text_field(document, "diff")?;
+    let object = result_object(document)?;
+    let diff = result_text(&object, "diff")?;
+    let ready = result_bool(&object, "ready")?;
+    let summary = if ready {
+        None
+    } else {
+        Some(result_text(&object, "summary")?)
+    };
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
         if item.kind != "ops" || item.state != ItemState::Preparing {
@@ -1424,7 +1433,7 @@ pub fn submit_prepare(
         match_token(item.claim_token.as_deref(), claim_token, item.state)?;
         let now = sql_now(tx)?;
         tx.execute(
-            "UPDATE items SET prepare_json = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE items SET prepare_json = ?1, apply_json = NULL, updated_at = ?2 WHERE id = ?3",
             params![document, now, item_id],
         )?;
         clear_item_claim(
@@ -1435,7 +1444,7 @@ pub fn submit_prepare(
             Some(claim_token),
             None,
         )?;
-        let detail = clip_detail(&diff);
+        let detail = clip_detail(summary.as_deref().unwrap_or(&diff));
         event(
             tx,
             &now,
@@ -1452,11 +1461,20 @@ pub fn submit_prepare(
 }
 
 /// The person accepted the diff. The apply run has not started yet.
+/// A dry run that is not `ready` cannot be approved.
 pub fn approve_change(conn: &mut Connection, item_id: &str) -> Result<()> {
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
         if item.kind != "ops" || item.state != ItemState::AwaitingApproval {
             return Err(conflict(item.state, "apply requires awaiting_approval"));
+        }
+        let prepare_json: Option<String> = tx.query_row(
+            "SELECT prepare_json FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        if !dry_run_view(prepare_json.as_deref()).ready {
+            return Err(conflict(item.state, "dry run is not ready"));
         }
         let now = sql_now(tx)?;
         set_item_state(tx, item_id, ItemState::Applying, &now)?;
@@ -1512,7 +1530,14 @@ pub fn submit_apply(
     claim_token: &str,
     document: &str,
 ) -> Result<()> {
-    let summary = required_text_field(document, "summary")?;
+    let object = result_object(document)?;
+    let summary = result_text(&object, "summary")?;
+    let applied = result_bool(&object, "applied")?;
+    let next = if applied {
+        ItemState::Done
+    } else {
+        ItemState::AwaitingApproval
+    };
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
         if item.kind != "ops" || item.state != ItemState::Applying {
@@ -1524,7 +1549,7 @@ pub fn submit_apply(
             "UPDATE items SET apply_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![document, now, item_id],
         )?;
-        clear_item_claim(tx, item_id, ItemState::Done, &now, Some(claim_token), None)?;
+        clear_item_claim(tx, item_id, next, &now, Some(claim_token), None)?;
         let detail = clip_detail(&summary);
         event(
             tx,
@@ -1534,8 +1559,39 @@ pub fn submit_apply(
             None,
             "submit_apply",
             Some(item.state.as_str()),
-            Some(ItemState::Done.as_str()),
+            Some(next.as_str()),
             Some(&detail),
+        )?;
+        Ok(())
+    })
+}
+
+/// Bring a finished ops item back to prepare. A code item that merged stays merged.
+pub fn reopen_item(conn: &mut Connection, item_id: &str) -> Result<()> {
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.kind != "ops" || item.state != ItemState::Done {
+            return Err(conflict(item.state, "reopen requires a done ops item"));
+        }
+        if item.claim_token.is_some() {
+            return Err(conflict(item.state, "item is claimed"));
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET apply_json = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, item_id],
+        )?;
+        set_item_state(tx, item_id, ItemState::Preparing, &now)?;
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(item_id),
+            None,
+            "reopen",
+            Some(item.state.as_str()),
+            Some(ItemState::Preparing.as_str()),
+            None,
         )?;
         Ok(())
     })
@@ -1549,19 +1605,88 @@ fn clip_detail(text: &str) -> String {
     out
 }
 
-fn required_text_field(document: &str, key: &str) -> Result<String> {
+fn result_object(document: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
     if document.len() > DOC_MAX {
         return Err(Error::Invalid("document exceeds 256 KiB".into()));
     }
     let value: serde_json::Value = serde_json::from_str(document)
         .map_err(|err| Error::Invalid(format!("result is not JSON: {err}")))?;
-    let text = value
+    match value {
+        serde_json::Value::Object(map) => Ok(map),
+        _ => Err(Error::Invalid("result must be a JSON object".into())),
+    }
+}
+
+fn result_text(object: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<String> {
+    object
         .get(key)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .ok_or_else(|| Error::Invalid(format!("result {key} is empty")))?;
-    Ok(text.to_string())
+        .map(str::to_string)
+        .ok_or_else(|| Error::Invalid(format!("result {key} is empty")))
+}
+
+fn result_bool(object: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<bool> {
+    match object.get(key) {
+        Some(serde_json::Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(Error::Invalid(format!(
+            "result {key} must be true or false"
+        ))),
+        None => Err(Error::Invalid(format!("result {key} is missing"))),
+    }
+}
+
+/// What the board shows from a prepare result. Missing or non-boolean `ready`
+/// is not ready, so an old dry run cannot be approved by accident.
+pub struct DryRunView {
+    pub diff: Option<String>,
+    pub ready: bool,
+    pub summary: Option<String>,
+}
+
+pub fn dry_run_view(document: Option<&str>) -> DryRunView {
+    let Some(document) = document else {
+        return DryRunView {
+            diff: None,
+            ready: false,
+            summary: None,
+        };
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(document) else {
+        return DryRunView {
+            diff: None,
+            ready: false,
+            summary: None,
+        };
+    };
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    DryRunView {
+        diff: text("diff"),
+        ready: value.get("ready").and_then(serde_json::Value::as_bool) == Some(true),
+        summary: text("summary"),
+    }
+}
+
+/// The reason from an apply result that did not land. A missing flag is not a failure note.
+pub fn apply_failure_summary(document: Option<&str>) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(document?).ok()?;
+    if value.get("applied").and_then(serde_json::Value::as_bool) != Some(false) {
+        return None;
+    }
+    value
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 /// Tool names from a plan. Code plans may omit the array. Ops may not.
@@ -3872,15 +3997,33 @@ mod tests {
         )
         .unwrap();
         assert!(submit_prepare(&mut conn, &id, &prepare.token, r#"{"diff":""}"#).is_err());
+        assert!(submit_prepare(
+            &mut conn,
+            &id,
+            &prepare.token,
+            r#"{"diff":"would set flag=1"}"#
+        )
+        .is_err());
+        assert!(submit_prepare(
+            &mut conn,
+            &id,
+            &prepare.token,
+            r#"{"diff":"blocked","ready":false}"#
+        )
+        .is_err());
         submit_prepare(
             &mut conn,
             &id,
             &prepare.token,
-            r#"{"diff":"would set flag=1"}"#,
+            r#"{"diff":"NOT READY","ready":false,"summary":"prod would change"}"#,
         )
         .unwrap();
         assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
         assert!(claim_token_item(&mut conn, &id).is_none());
+        assert!(approve_change(&mut conn, &id)
+            .unwrap_err()
+            .to_string()
+            .contains("not ready"));
 
         reject_change(&mut conn, &id, "show the old value too").unwrap();
         assert_eq!(item_state(&mut conn, &id), "preparing");
@@ -3900,15 +4043,47 @@ mod tests {
         )
         .unwrap();
         assert_ne!(held.token, again.token);
-        submit_prepare(&mut conn, &id, &held.token, r#"{"diff":"old=0 new=1"}"#).unwrap();
+        submit_prepare(
+            &mut conn,
+            &id,
+            &held.token,
+            r#"{"diff":"old=0 new=1","ready":true}"#,
+        )
+        .unwrap();
 
         approve_change(&mut conn, &id).unwrap();
         assert_eq!(item_state(&mut conn, &id), "applying");
         let apply =
             claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
-        submit_apply(&mut conn, &id, &apply.token, r#"{"summary":"flag is 1"}"#).unwrap();
+        assert!(submit_apply(&mut conn, &id, &apply.token, r#"{"summary":"flag is 1"}"#).is_err());
+        submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"summary":"flag stayed 0","applied":false}"#,
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        assert_eq!(
+            apply_failure_summary(Some(r#"{"summary":"flag stayed 0","applied":false}"#))
+                .as_deref(),
+            Some("flag stayed 0")
+        );
+        approve_change(&mut conn, &id).unwrap();
+        let apply =
+            claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
+        submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"summary":"flag is 1","applied":true}"#,
+        )
+        .unwrap();
         assert_eq!(item_state(&mut conn, &id), "done");
         assert!(note(&mut conn, &id, "too late").is_err());
+        assert!(reopen_item(&mut conn, &id).is_ok());
+        assert_eq!(item_state(&mut conn, &id), "preparing");
+        assert!(reopen_item(&mut conn, &id).is_err());
 
         let mut skip = intake(false);
         skip.external_id = Some("m-1".into());

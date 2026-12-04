@@ -373,6 +373,7 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "reject"
             | "retry"
             | "merge"
+            | "reopen"
     ) {
         return None;
     }
@@ -544,6 +545,7 @@ fn mutate_response(
         "merge" => item_action(target, action, || {
             merge_response(shared, id, req, surface_cli)
         }),
+        "reopen" => item_action(target, action, || reopen_response(shared, id, surface_cli)),
         _ => missing(action),
     }
 }
@@ -3370,7 +3372,7 @@ fn board_response(shared: &Shared) -> Response {
 
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, state, plan_rev, pr_url, prepare_json, link, drop_reason
+        "SELECT id, title, state, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason
              FROM items ORDER BY updated_at, id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -3383,11 +3385,13 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             row.get::<_, Option<String>>(5)?,
             row.get::<_, Option<String>>(6)?,
             row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
         ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (id, title, state_name, plan_rev, pr_url, prepare_json, link, drop_reason) = row?;
+        let (id, title, state_name, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason) =
+            row?;
         if !render::safe_id(&id) {
             continue;
         }
@@ -3407,6 +3411,8 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             None
         };
         let fixer = fixer_count(conn, &id, &state_name)?;
+        let (diff, ops_ready, ops_note) =
+            ops_fields(&state_name, prepare_json.as_deref(), apply_json.as_deref());
         items.push(BoardItemView {
             id: id.clone(),
             title,
@@ -3418,7 +3424,9 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             latest: load_latest_note(conn, &id)?,
             integrate_worktree,
             fixer,
-            diff: prepare_diff(prepare_json.as_deref()),
+            diff,
+            ops_ready,
+            ops_note,
             link: link.filter(|url| state::https_url(url)),
             reason: drop_reason.filter(|text| !text.is_empty()),
         });
@@ -3432,14 +3440,39 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     })
 }
 
-fn prepare_diff(json: Option<&str>) -> Option<String> {
-    let value: Value = serde_json::from_str(json?).ok()?;
-    let text = value.get("diff").and_then(Value::as_str)?.trim();
-    if text.is_empty() {
-        None
+fn ops_fields(
+    state: &str,
+    prepare_json: Option<&str>,
+    apply_json: Option<&str>,
+) -> (Option<String>, bool, Option<String>) {
+    let dry = state::dry_run_view(prepare_json);
+    let failure = state::apply_failure_summary(apply_json);
+    let note = if state == "awaiting_approval" {
+        let mut parts = Vec::new();
+        if !dry.ready {
+            match dry.summary.as_deref() {
+                Some(text) => parts.push(format!("not ready: {text}")),
+                None => parts.push("not ready".into()),
+            }
+        }
+        if let Some(text) = failure {
+            parts.push(format!("not applied: {text}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            let joined = parts.join(" ");
+            let mut shown: String = joined.chars().take(500).collect();
+            if joined.chars().count() > 500 {
+                shown.push('…');
+            }
+            Some(shown)
+        }
     } else {
-        Some(text.to_string())
-    }
+        None
+    };
+    let ready = state != "awaiting_approval" || dry.ready;
+    (dry.diff, ready, note)
 }
 
 fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<Vec<BoardJobView>> {
@@ -3630,10 +3663,15 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
         .query_row(
             "SELECT id, title, body, source, repo, target_branch, state, summary,
                     plan_rev, created_at, updated_at, pr_url, kind, prepare_json,
-                    link, drop_reason
+                    link, drop_reason, apply_json
              FROM items WHERE id = ?1",
             params![id],
             |row| {
+                let state: String = row.get(6)?;
+                let prepare_json: Option<String> = row.get(13)?;
+                let apply_json: Option<String> = row.get(16)?;
+                let (diff, ops_ready, ops_note) =
+                    ops_fields(&state, prepare_json.as_deref(), apply_json.as_deref());
                 Ok(CardView {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -3641,7 +3679,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     source: row.get(3)?,
                     repo: row.get(4)?,
                     target_branch: row.get(5)?,
-                    state: row.get(6)?,
+                    state,
                     summary: row.get(7)?,
                     plan_rev: row.get(8)?,
                     created_at: row.get(9)?,
@@ -3652,7 +3690,9 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     pr_url: row.get(11)?,
                     failures: Vec::new(),
                     kind: row.get(12)?,
-                    diff: prepare_diff(row.get::<_, Option<String>>(13)?.as_deref()),
+                    diff,
+                    ops_ready,
+                    ops_note,
                     link: row.get(14)?,
                     drop_reason: row.get(15)?,
                 })
@@ -4162,6 +4202,40 @@ fn approve_response(shared: &Arc<Shared>, id: &str, req: &Request, surface_cli: 
         }
         Err(err) => fail(err),
     }
+}
+
+fn reopen_response(shared: &Arc<Shared>, id: &str, surface_cli: bool) -> Response {
+    if let Err(err) = require_cli(surface_cli) {
+        return fail(err);
+    }
+    let reopened = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return fail(err),
+        };
+        state::reopen_item(&mut conn, id)
+    };
+    if let Err(err) = reopened {
+        return fail(err);
+    }
+    maybe_auto_prepare(shared, id);
+    let state_name = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return fail(err),
+        };
+        match read_item_state(&conn, id) {
+            Ok(state_name) => state_name,
+            Err(err) => return fail(err),
+        }
+    };
+    Response::json(
+        200,
+        json!({
+            "id": id,
+            "state": state_name,
+        }),
+    )
 }
 
 fn drop_response(shared: &Shared, id: &str, req: &Request, surface_cli: bool) -> Response {

@@ -1189,6 +1189,8 @@ mod tests {
             failures: Vec::new(),
             kind: "code".into(),
             diff: None,
+            ops_ready: true,
+            ops_note: None,
             link: None,
             drop_reason: None,
         });

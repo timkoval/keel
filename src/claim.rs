@@ -1756,8 +1756,13 @@ fn build_prompt(
                 out.push_str(note);
                 out.push('\n');
             }
-            out.push_str("Result schema (JSON object):\n{\"diff\":\"\"}\n");
+            out.push_str(
+                "Result schema (JSON object):\n{\"diff\":\"\",\"ready\":false,\"summary\":\"\"}\n",
+            );
             out.push_str("diff is the dry-run output. It must not be empty.\n");
+            out.push_str(
+                "ready is true only when this dry run can be applied. false keeps approve hidden. summary is required then, and it is the note on the board.\n",
+            );
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
         Role::Apply => {
@@ -1772,7 +1777,10 @@ fn build_prompt(
                 out.push_str(plan);
                 out.push('\n');
             }
-            out.push_str("Result schema (JSON object):\n{\"summary\":\"\"}\n");
+            out.push_str("Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false}\n");
+            out.push_str(
+                "applied is true only when the change is in place. false does not finish the card. summary is the reason shown on the board, and the card returns to awaiting approval.\n",
+            );
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
     }
@@ -2095,6 +2103,47 @@ mod tests {
         let revise_dir = root.join("scratch").join(&id).join("revise");
         assert_eq!(prepared.worktree.as_deref(), Some(revise_dir.as_path()));
         assert!(revise_dir.is_dir());
+        release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE items SET state = 'preparing', plan_json = ?1 WHERE id = ?2",
+                params![r#"{"summary":"s","jobs":[],"tools":["cms"]}"#, id],
+            )
+            .unwrap();
+        let prepare = ClaimInput {
+            role: Role::Prepare,
+            adapter: Some("cli".into()),
+            worker_id: None,
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &prepare, &root).unwrap();
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains("\"ready\""), "{prompt}");
+        assert!(prompt.contains("ready is true only when"), "{prompt}");
+        release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE items SET state = 'applying' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        let apply = ClaimInput {
+            role: Role::Apply,
+            adapter: Some("cli".into()),
+            worker_id: None,
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &apply, &root).unwrap();
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains("\"applied\""), "{prompt}");
+        assert!(
+            prompt.contains("applied is true only when the change is in place"),
+            "{prompt}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

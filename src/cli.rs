@@ -105,6 +105,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("submit") => submit_cmd(config, &args[1..]),
         Some("approve") => approve_cmd(config, &args[1..]),
         Some("drop") => drop_cmd(config, &args[1..]),
+        Some("reopen") => reopen_cmd(config, &args[1..]),
         Some("accept") => accept_cmd(config, &args[1..]),
         Some("reject") => reject_cmd(config, &args[1..]),
         Some("retry") => retry_cmd(config, &args[1..]),
@@ -147,6 +148,7 @@ usage:
   keel submit ID --token TOKEN [--file PATH]
   keel approve ID --base SHA
   keel drop ID [--force]
+  keel reopen ID
   keel accept ID
   keel reject ID TEXT
   keel retry ID
@@ -1052,6 +1054,20 @@ fn job_action_path(config: &Config, id: &str, action: &str) -> Result<String> {
         return Err(Error::NotFound(id.to_string()));
     }
     Ok(format!("/v1/jobs/{full_id}/{action}"))
+}
+
+fn reopen_cmd(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel reopen ID".into()));
+    }
+    let path = item_action_path(config, &args[0], "reopen")?;
+    let reopened = daemon_json(config, "POST", &path, Some(b"{}".to_vec()))?;
+    println!(
+        "{} {}",
+        reopened["id"].as_str().unwrap_or(""),
+        reopened["state"].as_str().unwrap_or("")
+    );
+    Ok(())
 }
 
 fn drop_cmd(config: &Config, args: &[String]) -> Result<()> {
