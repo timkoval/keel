@@ -2574,7 +2574,7 @@ fn board_reply(shared: &Shared, id: &str, req: &Request) -> Response {
         });
     }
     let Some(teams) = shared.config.teams.clone().filter(|teams| teams.enabled) else {
-        return board_fail(Error::Invalid("teams notify is off".into()));
+        return board_fail(Error::Invalid("Teams sending is off.".into()));
     };
     let target = match crate::teams::parse_stored(&target) {
         Ok(target) => target,
@@ -7163,7 +7163,7 @@ mod tests {
         let card = tcp(&cfg, "GET", &format!("/i/{id}/card"), None);
         let card_html = String::from_utf8(card.body).unwrap();
         assert!(card_html.contains(&format!("action=\"/i/{id}/reply\"")));
-        assert!(card_html.contains(">send reply</button>"));
+        assert!(card_html.contains(">send to Teams</button>"));
 
         let sent = tcp(
             &cfg,
@@ -7223,7 +7223,7 @@ mod tests {
             .unwrap();
         }
         let card = tcp(&off_cfg, "GET", &format!("/i/{off_id}/card"), None);
-        assert!(String::from_utf8_lossy(&card.body).contains("teams notify is off"));
+        assert!(String::from_utf8_lossy(&card.body).contains("Teams sending is off."));
         let blocked = tcp(
             &off_cfg,
             "POST",
@@ -7231,7 +7231,7 @@ mod tests {
             Some(b"text=waiting"),
         );
         assert_eq!(blocked.status, 400);
-        assert!(String::from_utf8_lossy(&blocked.body).contains("teams notify is off"));
+        assert!(String::from_utf8_lossy(&blocked.body).contains("Teams sending is off."));
         {
             let conn = open(&off_cfg.db_path).unwrap();
             let sent: Option<String> = conn
