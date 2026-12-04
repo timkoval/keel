@@ -52,6 +52,10 @@ pub struct Config {
     /// Used by `keel add` when the flag and the source block are both unset.
     /// `None` leaves the column on Grok.
     pub default_adapter: Option<String>,
+    /// One action on a card, when it should not use that card's worker.
+    /// Keys are `file`, `plan`, `revise`, `implement`, `review`, `resolve`,
+    /// `resolve_review`, `prepare`, and `apply`.
+    pub adapters: BTreeMap<String, String>,
     /// Set only when `[notify.teams]` is enabled and names an outbox.
     pub teams: Option<TeamsNotify>,
 }
@@ -101,6 +105,14 @@ impl Config {
         }
         Ok(self.default_adapter.clone())
     }
+
+    /// The card's worker, unless `[adapters]` names this action.
+    pub fn action_adapter<'a>(&'a self, card: &'a str, action: &str) -> &'a str {
+        self.adapters
+            .get(action)
+            .map(String::as_str)
+            .unwrap_or(card)
+    }
 }
 
 /// Values that override `config.toml`. Empty optional fields mean "not set".
@@ -143,6 +155,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut source_adapters = BTreeMap::new();
     let mut auto_plan = BTreeSet::new();
     let mut default_adapter = None;
+    let mut adapters = BTreeMap::new();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -169,6 +182,7 @@ fn resolve(spec: Spec) -> Result<Config> {
                 intakes = parsed.intakes;
                 source_adapters = parsed.source_adapters;
                 auto_plan = parsed.auto_plan;
+                adapters = parsed.adapters;
                 teams_raw = parsed.teams;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
@@ -226,6 +240,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         source_adapters,
         auto_plan,
         default_adapter,
+        adapters,
         teams,
     })
 }
@@ -331,6 +346,7 @@ struct ParsedConfig {
     auto_plan: BTreeSet<String>,
     /// `enabled`, then the outbox string. Absent when the table is absent.
     teams: Option<(bool, String)>,
+    adapters: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -338,6 +354,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut keys = BTreeMap::new();
     let mut intakes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut teams: BTreeMap<String, String> = BTreeMap::new();
+    let mut adapters: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -374,6 +391,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
             Section::NotifyTeams => {
                 teams.insert(key.to_string(), value);
+            }
+            Section::Adapters => {
+                adapters.insert(key.to_string(), value);
             }
         }
     }
@@ -455,13 +475,40 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         };
         Some((enabled, outbox))
     };
+    let adapters = parse_action_adapters(adapters)?;
     Ok(ParsedConfig {
         keys,
         intakes: parsed,
         source_adapters,
         auto_plan,
         teams,
+        adapters,
     })
+}
+
+const ACTION_ADAPTERS: &[&str] = &[
+    "file",
+    "plan",
+    "revise",
+    "implement",
+    "review",
+    "resolve",
+    "resolve_review",
+    "prepare",
+    "apply",
+];
+
+fn parse_action_adapters(raw: BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut adapters = BTreeMap::new();
+    for (action, value) in raw {
+        if !ACTION_ADAPTERS.contains(&action.as_str()) {
+            return Err(Error::Invalid(format!("unknown adapters.{action}")));
+        }
+        let worker = parse_worker_adapter(&value)
+            .map_err(|err| Error::Invalid(format!("adapters.{action}: {err}")))?;
+        adapters.insert(action, worker);
+    }
+    Ok(adapters)
 }
 
 fn parse_worker_adapter(value: &str) -> Result<String> {
@@ -478,6 +525,7 @@ enum Section {
     Root,
     Intake(String),
     NotifyTeams,
+    Adapters,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -490,6 +538,9 @@ fn parse_section(line: &str) -> Result<Section> {
     let name = line[1..line.len() - 1].trim();
     if name == "notify.teams" {
         return Ok(Section::NotifyTeams);
+    }
+    if name == "adapters" {
+        return Ok(Section::Adapters);
     }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
@@ -583,6 +634,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         source_adapters: BTreeMap::new(),
         auto_plan: BTreeSet::new(),
         default_adapter: None,
+        adapters: BTreeMap::new(),
         teams: None,
     }
 }
@@ -798,6 +850,8 @@ enabled = false
             cfg.item_adapter("other", None).unwrap().as_deref(),
             Some("grok")
         );
+        assert_eq!(cfg.action_adapter("grok", "file"), "grok");
+        assert_eq!(cfg.action_adapter("claude", "implement"), "claude");
         assert!(cfg.item_adapter("teams", Some("codex")).is_err());
         assert!(parse_config("[intake.paused]\nenabled = false\nadapter = \"codex\"\n").is_err());
         assert!(parse_config("[intake.paused]\nenabled = false\nauto_plan = \"yes\"\n").is_err());
@@ -810,6 +864,24 @@ enabled = false
         let mut bad = spec("/home/op");
         bad.xdg_config_home = Some(dir.join("cfg"));
         assert!(resolve(bad).is_err());
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "\
+[adapters]
+file = \"grok\"
+implement = \"claude\"
+",
+        )
+        .unwrap();
+        let mut split = spec("/home/op");
+        split.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(split).unwrap();
+        assert_eq!(cfg.action_adapter("claude", "file"), "grok");
+        assert_eq!(cfg.action_adapter("grok", "implement"), "claude");
+        assert_eq!(cfg.action_adapter("grok", "plan"), "grok");
+        assert!(parse_config("[adapters]\nfile = \"codex\"\n").is_err());
+        assert!(parse_config("[adapters]\nship = \"grok\"\n").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

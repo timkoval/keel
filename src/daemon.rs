@@ -2389,7 +2389,10 @@ fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role)
         state::worker_adapter(&conn, target == Target::Job, id)
     };
     let adapter = match adapter {
-        Ok(adapter) => adapter,
+        Ok(card) => shared
+            .config
+            .action_adapter(&card, role.as_str())
+            .to_string(),
         Err(err) => {
             record_handoff_failure(shared, target, id, role, &err);
             return;
