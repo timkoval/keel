@@ -97,6 +97,12 @@ pub(crate) fn ensure_grok_on_path() -> Result<PathBuf> {
     ensure_grok(&std::env::var("PATH").unwrap_or_default())
 }
 
+/// Grok permission mode for a claim. Plan included: the human approves the
+/// finished plan, not each shell command.
+pub(crate) fn permission_mode(_role: Role) -> &'static str {
+    "auto"
+}
+
 pub(crate) fn serve_args(port: u16, secret: &str, mode: &str) -> Result<Vec<String>> {
     if port == 0 || port == FORBIDDEN_PORT {
         return Err(Error::Invalid(
@@ -106,9 +112,9 @@ pub(crate) fn serve_args(port: u16, secret: &str, mode: &str) -> Result<Vec<Stri
     if secret.is_empty() || secret.contains([' ', '\n', '\r']) {
         return Err(Error::Invalid("grok secret is empty".into()));
     }
-    // Implement, review, and revise use `auto`. Plan stays `default`, which
-    // turns a config `always-approve` or `auto` off for this launch. The flag
-    // has to sit before `agent`; `serve` itself rejects `--permission-mode`.
+    // Every role, including plan, uses `auto`. Approving the plan is still a
+    // separate step. The flag has to sit before `agent`; `serve` itself
+    // rejects `--permission-mode`.
     if mode != "default" && mode != "auto" {
         return Err(Error::Invalid(format!("refusing permission mode {mode}")));
     }
@@ -154,20 +160,10 @@ pub(crate) fn execute(
         &log_dir.join(format!("{}.secret", launch.id)),
         secret.as_bytes(),
     )?;
-    let mode = match launch.role {
-        Role::Implement
-        | Role::Review
-        | Role::Revise
-        | Role::Resolve
-        | Role::ResolveReview
-        | Role::Prepare
-        | Role::Apply => "auto",
-        Role::Plan => "default",
-    };
+    let mode = permission_mode(launch.role);
     if launch.target == Target::Job {
         let mut conn = lock_db(db)?;
-        let recorded = if mode == "auto" { "auto" } else { "ask" };
-        state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, recorded)?;
+        state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, mode)?;
         drop(conn);
     }
     let cwd = launch
@@ -1335,6 +1331,22 @@ mod tests {
         assert_eq!(url, "ws://127.0.0.1:4321/ws");
         assert!(!url.contains('?'));
         assert!(!url.contains(secret));
+    }
+
+    #[test]
+    fn plan_uses_auto_like_every_other_role() {
+        for role in [
+            Role::Plan,
+            Role::Revise,
+            Role::Implement,
+            Role::Review,
+            Role::Resolve,
+            Role::ResolveReview,
+            Role::Prepare,
+            Role::Apply,
+        ] {
+            assert_eq!(permission_mode(role), "auto");
+        }
     }
 
     #[test]

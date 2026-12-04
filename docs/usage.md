@@ -86,7 +86,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
    keel run ID --role plan --adapter grok
    ```
 
-   `--adapter` is required for a real agent. The default is `fake`, which is a test child, not a model. `grok` keeps this terminal and asks here when it wants permission. If a tool asks and this terminal is not a tty, run `keel permit ID` in another terminal. `y` allows once, `n` denies, `A` allows the rest of this claim. `--once`, `--deny`, and `--always` are the same answers without a prompt.
+   `--adapter` is required for a real agent. The default is `fake`, which is a test child, not a model. `grok` starts the plan in `auto` permission mode and keeps this terminal. A call that mode will not allow still asks here. If this terminal is not a tty, run `keel permit ID` in another terminal. `y` allows once, `n` denies, `A` allows the rest of this claim. `--once`, `--deny`, and `--always` are the same answers without a prompt.
 
    `claude` starts the interactive session in the Herdr workspace named `keel`. It does not focus that workspace. A session that is already running can still `keel claim` and `keel submit` itself.
 
@@ -161,7 +161,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 ## Where the commits land
 
-One card has one feature branch: the `--branch` passed to `keel add`. Every job on that card lands there. Another card lands on its own feature branch, unless you filed it onto this same branch.
+One card has one feature branch: the `--branch` passed to `keel add`. If that branch is not in the repo yet, plan creates it at `main` (or `master`, or `HEAD`) and leaves your checkout where it is. Every job on that card lands there. Another card lands on its own feature branch, unless you filed it onto this same branch.
 
 Each implementing job has its own local branch, `keel/<item>/<job>`, in its own worktree. Your checkout does not move. A container is a label and has no branch.
 
@@ -176,7 +176,7 @@ Item states, in the order the board shows them:
 | State | What you do |
 |---|---|
 | `inbox` | Run `plan`, or wait. `auto_plan` claims it and moves it to `planning` |
-| `planning` | Wait, or answer `keel permit` |
+| `planning` | Wait. A call `auto` will not allow still needs `keel permit` |
 | `awaiting_plan_review` | Note, waive, or approve |
 | `revision_requested` | Run `revise`, or waive the last point |
 | `revising` | Wait, or answer `keel permit` |
