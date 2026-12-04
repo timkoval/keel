@@ -108,6 +108,27 @@ pub(crate) fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
     }
 }
 
+/// Create `branch` at the default tip when that local branch is missing.
+/// An existing branch is not moved, and the primary checkout is not changed.
+/// The tip is `main`, else `master`, else `HEAD`.
+pub(crate) fn ensure_local_branch(repo: &Path, branch: &str) -> Result<()> {
+    if branch_exists(repo, branch)? {
+        return Ok(());
+    }
+    let tip = default_tip(repo)?;
+    git_ok(repo, &["branch", branch, &tip])?;
+    Ok(())
+}
+
+fn default_tip(repo: &Path) -> Result<String> {
+    for name in ["main", "master"] {
+        if branch_exists(repo, name)? {
+            return rev_parse(repo, name);
+        }
+    }
+    rev_parse(repo, "HEAD")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LinkedCheckout {
     pub head: String,

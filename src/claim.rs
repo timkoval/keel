@@ -1267,6 +1267,9 @@ fn prepare_workspace(
                 .as_deref()
                 .filter(|branch| !branch.is_empty())
                 .ok_or_else(|| Error::Invalid("target_branch is unset".into()))?;
+            // Filing names a new feature branch. Create the ref here so plan
+            // can detach at it. Do not move a branch that already exists.
+            git::ensure_local_branch(&repo, branch)?;
             let head = git::rev_parse(&repo, branch)?;
             place_worktree(&mut partial, &repo, &worktree, facts.role, "", &head)?;
         }
@@ -2254,6 +2257,60 @@ mod tests {
                 .branch,
             "HEAD"
         );
+    }
+
+    #[test]
+    fn plan_creates_a_missing_branch_at_main_and_does_not_move_an_existing_one() {
+        let root = scratch_dir();
+        let repo = root.join("repo");
+        let head = git::init_repo(&repo);
+        let status = std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "branch", "feat/kept", &head])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let later = git::commit_file(&repo, "second.txt", b"two\n");
+        assert_ne!(later, head);
+
+        let db = Mutex::new(open_in_memory().unwrap());
+        let mut raw = intake();
+        raw.repo = Some(repo.clone());
+        raw.target_branch = Some("feat/kept".into());
+        let id = {
+            let mut conn = db.lock().unwrap();
+            state::create_item(&mut conn, raw).unwrap()
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &plan_input(), &root).unwrap();
+        assert_eq!(git::rev_parse(&repo, "feat/kept").unwrap(), head);
+        assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), later);
+        assert_eq!(git::snapshot(&repo).unwrap().branch, "main");
+        let worktree = prepared.worktree.expect("worktree");
+        let tree = git::snapshot(&worktree).unwrap();
+        assert_eq!(tree.branch, "HEAD");
+        assert_eq!(tree.head, head);
+        release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE items SET target_branch = 'feat/single-esp-http-sim' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        assert!(!git::branch_exists(&repo, "feat/single-esp-http-sim").unwrap());
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &plan_input(), &root).unwrap();
+        assert_eq!(
+            git::rev_parse(&repo, "feat/single-esp-http-sim").unwrap(),
+            later
+        );
+        assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), later);
+        assert_eq!(git::snapshot(&repo).unwrap().branch, "main");
+        let worktree = prepared.worktree.expect("worktree");
+        let tree = git::snapshot(&worktree).unwrap();
+        assert_eq!(tree.branch, "HEAD");
+        assert_eq!(tree.head, later);
+        release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
