@@ -396,7 +396,7 @@ fn ops_forms(card: &CardView) -> String {
 fn reply_form(card: &CardView) -> String {
     if let Some(sent) = &card.reply_sent {
         return format!(
-            "<p class=\"mono dim\">reply sent</p>\n<pre class=\"body\">{}</pre>\n",
+            "<p class=\"mono dim\">Sent to Teams</p>\n<pre class=\"body\">{}</pre>\n",
             escape(sent)
         );
     }
@@ -405,12 +405,12 @@ fn reply_form(card: &CardView) -> String {
     };
     if !card.reply_can_send {
         return format!(
-            "<p class=\"mono dim\">teams notify is off</p>\n<pre class=\"body\">{}</pre>\n",
+            "<p class=\"mono dim\">Teams sending is off.</p>\n<pre class=\"body\">{}</pre>\n",
             escape(draft)
         );
     }
     format!(
-        "<form class=\"act\" method=\"post\" action=\"/i/{id}/reply\">\n<label>reply<textarea name=\"text\" maxlength=\"4000\" required>{draft}</textarea></label>\n<p class=\"mono dim\">Send adds 🤖 once and writes one outbox file.</p>\n<button type=\"submit\">send reply</button>\n</form>\n",
+        "<form class=\"act\" method=\"post\" action=\"/i/{id}/reply\">\n<label>reply<textarea name=\"text\" maxlength=\"4000\" required>{draft}</textarea></label>\n<p class=\"mono dim\">Send posts this in Teams once. It starts with 🤖.</p>\n<button type=\"submit\">send to Teams</button>\n</form>\n",
         id = escape(&card.id),
         draft = escape(draft),
     )
@@ -816,14 +816,14 @@ fn inbox_form_html(form: &InboxForm) -> String {
         out.push_str(&escape(error));
         out.push_str("</p>\n");
     }
-    out.push_str("<div class=\"compose-row\">\n<input type=\"text\" name=\"title\" maxlength=\"120\" required value=\"");
+    out.push_str("<div class=\"compose-row\">\n<input type=\"text\" name=\"title\" maxlength=\"120\" required placeholder=\"title\" value=\"");
     out.push_str(&escape(&form.title));
     out.push_str("\">\n<button type=\"submit\">add</button>\n</div>\n<details");
     if open {
         out.push_str(" open");
     }
     out.push_str(
-        ">\n<summary>more</summary>\n<label>body\n<textarea name=\"body\" maxlength=\"32768\">",
+        ">\n<summary>details</summary>\n<label>body\n<textarea name=\"body\" maxlength=\"32768\">",
     );
     out.push_str(&escape(&form.body));
     out.push_str(
@@ -852,7 +852,7 @@ fn inbox_form_html(form: &InboxForm) -> String {
     if form.adapter == "claude" {
         out.push_str(" selected");
     }
-    out.push_str(">claude</option>\n</select>\n</label>\n<p class=\"note\">A code card with no repo can be planned. Implement and review need a repo.</p>\n</details>\n</form>\n");
+    out.push_str(">claude</option>\n</select>\n</label>\n<p class=\"note\">No repo: plan only. A repo is required to implement or review.</p>\n</details>\n</form>\n");
     out
 }
 
@@ -951,13 +951,11 @@ fn board_item_html(item: &BoardItemView) -> String {
         more.push_str("</p>\n");
     }
     if !more.is_empty() {
-        let summary = if item.jobs.len() == 1 {
-            "1 job".to_string()
-        } else if item.jobs.len() > 1 {
-            format!("{} jobs", item.jobs.len())
-        } else {
-            "more".to_string()
-        };
+        let summary = disclosure_summary(
+            item.jobs.len(),
+            item.latest.is_some(),
+            item.integrate_worktree.is_some(),
+        );
         out.push_str("<details class=\"more\">\n<summary>");
         out.push_str(&escape(&summary));
         out.push_str("</summary>\n");
@@ -966,6 +964,21 @@ fn board_item_html(item: &BoardItemView) -> String {
     }
     out.push_str("</article>\n");
     out
+}
+
+fn disclosure_summary(jobs: usize, has_note: bool, has_worktree: bool) -> String {
+    if jobs == 1 {
+        return "1 job".to_string();
+    }
+    if jobs > 1 {
+        return format!("{jobs} jobs");
+    }
+    match (has_note, has_worktree) {
+        (true, true) => "note and worktree".to_string(),
+        (true, false) => "note".to_string(),
+        (false, true) => "worktree".to_string(),
+        (false, false) => String::new(),
+    }
 }
 
 fn board_job_html(job: &BoardJobView) -> String {
@@ -1434,21 +1447,21 @@ mod tests {
         card.reply_can_send = true;
         let html = card_page(&card);
         assert!(html.contains("action=\"/i/k_abc/reply\""));
-        assert!(html.contains(">send reply</button>"));
+        assert!(html.contains(">send to Teams</button>"));
         assert!(html.contains("Opened &lt;https://github.com/example/repo/pull/9&gt;"));
-        assert!(html.contains("Send adds 🤖 once"));
+        assert!(html.contains("Send posts this in Teams once"));
         assert!(!html.contains("Opened <https://"));
 
         card.reply_can_send = false;
         let html = card_page(&card);
-        assert!(html.contains("teams notify is off"));
+        assert!(html.contains("Teams sending is off."));
         assert!(!html.contains("action=\"/i/k_abc/reply\""));
 
         card.reply_sent = Some("🤖 Opened <url>".into());
         let html = card_page(&card);
-        assert!(html.contains("reply sent"));
+        assert!(html.contains("Sent to Teams"));
         assert!(html.contains("🤖 Opened &lt;url&gt;"));
-        assert!(!html.contains(">send reply</button>"));
+        assert!(!html.contains(">send to Teams</button>"));
     }
 
     #[test]
@@ -1565,7 +1578,9 @@ mod tests {
         assert!(inbox_at < form_at && form_at < planning_at, "{html}");
         assert_eq!(html.matches("action=\"/board/inbox\"").count(), 1, "{html}");
         assert!(html.contains("name=\"title\""), "{html}");
-        assert!(html.contains("<summary>more</summary>"), "{html}");
+        assert!(html.contains("<summary>details</summary>"), "{html}");
+        assert!(html.contains("placeholder=\"title\""), "{html}");
+        assert!(html.contains("No repo: plan only."), "{html}");
         assert!(html.contains("default (grok)"), "{html}");
         assert!(html.contains("<details>"), "{html}");
         assert!(!html.contains("<details open>"), "{html}");
@@ -1831,7 +1846,8 @@ mod tests {
         assert!(html.contains("padding-left: 1.25rem"));
         assert!(html.contains("/tmp/keel/worktrees/k_merge/integrate"));
         assert!(html.contains("<summary>3 jobs</summary>"));
-        assert!(html.contains("<summary>more</summary>"));
+        assert!(html.contains("<summary>worktree</summary>"));
+        assert!(!html.contains("<summary>more</summary>"));
         assert!(html.contains("href=\"https://github.com/example/repo/pull/9\">pr</a>"));
         assert!(!html.contains("href=\"/example/repo/pull/9\""));
         assert!(html.contains("<p class=\"mono dim passes\">fixer 2 of 3</p>"));
