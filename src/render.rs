@@ -43,6 +43,10 @@ pub struct CardView {
     pub kind: String,
     /// Ops dry-run. Empty for a code item.
     pub diff: Option<String>,
+    /// False hides approve while the item is `awaiting_approval`.
+    pub ops_ready: bool,
+    /// Why the dry run is not ready, or why apply did not land.
+    pub ops_note: Option<String>,
     pub link: Option<String>,
     pub drop_reason: Option<String>,
 }
@@ -140,6 +144,10 @@ pub struct BoardItemView {
     pub fixer: Option<FixerCount>,
     /// Ops dry-run shown while the item is `awaiting_approval`.
     pub diff: Option<String>,
+    /// False hides approve. A missing dry-run flag is not ready.
+    pub ops_ready: bool,
+    /// Shown with the dry run: not ready, or apply did not land.
+    pub ops_note: Option<String>,
     pub link: Option<String>,
     pub reason: Option<String>,
 }
@@ -331,10 +339,25 @@ fn ops_forms(card: &CardView) -> String {
     if card.state != "awaiting_approval" {
         return String::new();
     }
-    format!(
-        "<form class=\"act\" method=\"post\" action=\"/i/{id}/apply\">\n<button class=\"approve\" type=\"submit\">approve</button>\n</form>\n<form class=\"act\" method=\"post\" action=\"/i/{id}/reject\">\n<label>reject<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">reject</button>\n</form>\n",
-        id = escape(&card.id)
-    )
+    let mut out = String::new();
+    if let Some(note) = &card.ops_note {
+        out.push_str("<p class=\"mono dim\">");
+        out.push_str(&escape(note));
+        out.push_str("</p>\n");
+    }
+    if card.ops_ready {
+        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+        out.push_str(&escape(&card.id));
+        out.push_str(
+            "/apply\">\n<button class=\"approve\" type=\"submit\">approve</button>\n</form>\n",
+        );
+    }
+    out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+    out.push_str(&escape(&card.id));
+    out.push_str(
+        "/reject\">\n<label>reject<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">reject</button>\n</form>\n",
+    );
+    out
 }
 
 fn comment_form(card: &CardView) -> String {
@@ -768,11 +791,18 @@ fn board_item_html(item: &BoardItemView) -> String {
             out.push_str(&escape(&shown));
             out.push_str("</pre>\n");
         }
-        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
-        out.push_str(&escape(&item.id));
-        out.push_str(
-            "/apply\">\n<button class=\"approve\" type=\"submit\">approve</button>\n</form>\n",
-        );
+        if let Some(note) = &item.ops_note {
+            out.push_str("<p class=\"mono dim\">");
+            out.push_str(&escape(note));
+            out.push_str("</p>\n");
+        }
+        if item.ops_ready {
+            out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+            out.push_str(&escape(&item.id));
+            out.push_str(
+                "/apply\">\n<button class=\"approve\" type=\"submit\">approve</button>\n</form>\n",
+            );
+        }
         out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
         out.push_str(&escape(&item.id));
         out.push_str(
@@ -1252,9 +1282,25 @@ mod tests {
             failures: vec![("Leaf".into(), "herdr <agent> failed".into())],
             kind: "code".into(),
             diff: None,
+            ops_ready: true,
+            ops_note: None,
             link: None,
             drop_reason: None,
         }
+    }
+
+    #[test]
+    fn a_dry_run_that_is_not_ready_has_reject_and_no_approve() {
+        let mut card = sample_card();
+        card.state = "awaiting_approval".into();
+        card.ops_ready = false;
+        card.ops_note = Some("not ready: prod <change>".into());
+        card.diff = Some("NOT READY".into());
+        let html = card_page(&card);
+        assert!(!html.contains("action=\"/i/k_abc/apply\""));
+        assert!(html.contains("action=\"/i/k_abc/reject\""));
+        assert!(html.contains("not ready: prod &lt;change&gt;"));
+        assert!(!html.contains("prod <change>"));
     }
 
     #[test]
@@ -1429,6 +1475,8 @@ mod tests {
                         },
                     ],
                     diff: None,
+                    ops_ready: true,
+                    ops_note: None,
                     link: None,
                     reason: None,
                 },
@@ -1444,6 +1492,8 @@ mod tests {
                     fixer: Some(FixerCount { passes: 2, cap: 3 }),
                     jobs: vec![],
                     diff: None,
+                    ops_ready: true,
+                    ops_note: None,
                     link: None,
                     reason: None,
                 },
@@ -1459,6 +1509,8 @@ mod tests {
                     fixer: None,
                     jobs: vec![],
                     diff: None,
+                    ops_ready: true,
+                    ops_note: None,
                     link: None,
                     reason: None,
                 },
@@ -1474,6 +1526,8 @@ mod tests {
                     fixer: None,
                     jobs: vec![],
                     diff: None,
+                    ops_ready: true,
+                    ops_note: None,
                     link: None,
                     reason: None,
                 },
@@ -1489,6 +1543,8 @@ mod tests {
                     fixer: None,
                     jobs: vec![],
                     diff: Some("cms <diff>".into()),
+                    ops_ready: true,
+                    ops_note: None,
                     link: Some("https://teams.example/m/1".into()),
                     reason: None,
                 },
@@ -1504,8 +1560,44 @@ mod tests {
                     fixer: None,
                     jobs: vec![],
                     diff: None,
+                    ops_ready: true,
+                    ops_note: None,
                     link: None,
                     reason: Some("chatter".into()),
+                },
+                BoardItemView {
+                    id: "k_hold".into(),
+                    title: "Hold".into(),
+                    state: "awaiting_approval".into(),
+                    card_url: "http://127.0.0.1:7431/i/k_hold/card".into(),
+                    plan_url: None,
+                    pr_url: None,
+                    latest: None,
+                    integrate_worktree: None,
+                    fixer: None,
+                    jobs: vec![],
+                    diff: Some("NOT READY".into()),
+                    ops_ready: false,
+                    ops_note: Some("not ready: prod <would> change".into()),
+                    link: None,
+                    reason: None,
+                },
+                BoardItemView {
+                    id: "k_fail".into(),
+                    title: "Retry".into(),
+                    state: "awaiting_approval".into(),
+                    card_url: "http://127.0.0.1:7431/i/k_fail/card".into(),
+                    plan_url: None,
+                    pr_url: None,
+                    latest: None,
+                    integrate_worktree: None,
+                    fixer: None,
+                    jobs: vec![],
+                    diff: Some("old=0 new=1".into()),
+                    ops_ready: true,
+                    ops_note: Some("not applied: the flag stayed 0".into()),
+                    link: None,
+                    reason: None,
                 },
             ],
         });
@@ -1561,6 +1653,12 @@ mod tests {
         assert_eq!(doc["columns"][14], "dropped");
         assert!(html.contains("action=\"/i/k_ops/apply\""));
         assert!(html.contains("action=\"/i/k_ops/reject\""));
+        assert!(!html.contains("action=\"/i/k_hold/apply\""));
+        assert!(html.contains("action=\"/i/k_hold/reject\""));
+        assert!(html.contains("not ready: prod &lt;would&gt; change"));
+        assert!(!html.contains("prod <would>"));
+        assert!(html.contains("action=\"/i/k_fail/apply\""));
+        assert!(html.contains("not applied: the flag stayed 0"));
         assert!(html.contains("cms &lt;diff&gt;"));
         assert!(!html.contains("cms <diff>"));
         assert!(html.contains("href=\"https://teams.example/m/1\""));

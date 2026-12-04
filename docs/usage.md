@@ -147,6 +147,8 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 `keel drop ID` leaves the queue. `--force` is required while an agent is holding the item, and it stops a Keel-spawned process group. It does not signal an external claim.
 
+`keel reopen ID` returns a done ops item to `preparing`. The daemon then starts prepare, the same way a rejected dry run does. It does not apply the change.
+
 `keel release ID` drops a claim you no longer want. A plan or revise worktree is removed. An implement worktree stays, so the next implement run reuses it.
 
 ## Where the commits land
@@ -176,9 +178,9 @@ Item states, in the order the board shows them:
 | `merge_conflict` | Wait for the resolution review, or fix the integrate worktree yourself |
 | `merged` | The job branches are on the feature branch. The pull request into `main` is still open until you merge it |
 | `preparing` | An ops item. The prepare run is showing the change and has not applied it |
-| `awaiting_approval` | Read the dry-run on the board. Approve applies it. Reject, with a note, prepares again |
+| `awaiting_approval` | Read the dry-run on the board. Approve applies it only when `ready` is true. `ready: false` shows the reason and only reject. An apply with `applied: false` returns here with the reason |
 | `applying` | The apply run is making that change. It does not commit or push |
-| `done` | The ops change was applied. This is not a git merge |
+| `done` | The ops change was applied (`applied` is true). This is not a git merge. `keel reopen ID` returns it to `preparing` |
 | `dropped` | Left the queue. A triage skip lands here with the reason |
 
 A job moves `queued` → `implementing` → `ready_for_review` → `in_review` → `feedback_pending`. From `feedback_pending`, accept finishes it and reject returns it to `queued`.
@@ -197,7 +199,7 @@ On the host:
 | Card | printed by `keel add` and `keel url ID` |
 | Health | `http://127.0.0.1:7431/health` |
 
-While an item is `merge_conflict`, the card, the board, and any job review page show how many fixer passes this conflict has used (`fixer 2 of 3`, or `fixer stopped, 3 of 3` once the cap is reached). The board and the card each reload every 30 seconds and keep the scroll position. A comment that is focused or already typed waits. The comment box is on the card, not the board. That comment is an open point, the same as `keel note`. The card lists every remark and, under the ones a revision answered, that revision's summary. The board shows only the latest remark, linking to the card. A plan in review has an approve button on the board. Approve pins the current tip of the item's target branch and does not merge. An ops item has no jobs. That approve starts prepare instead. While the item is `awaiting_approval` the board shows the dry-run, an approve button, and a reject box. Approve starts apply. Reject starts prepare again. A prepare or apply that dies stays where it is. `keel run ID --role prepare` or `--role apply` starts it again. Plan, revise, prepare, and apply of an item with no repo use a scratch directory, not a git worktree. A Claude prepare or apply session is limited to the tools named in the plan. A clean approved review has a review link, a fix button, and an approve button on that job. A residual risk is sent back without the approve button. Fix sends the leaf back to the implementer. Approve accepts the leaf and does not merge. A browser will only submit those forms from the page itself. `POST /board` and every other document path are still rejected. The daemon merges an accepted item when the checkout is ready. The merge command stays on the CLI as well.
+While an item is `merge_conflict`, the card, the board, and any job review page show how many fixer passes this conflict has used (`fixer 2 of 3`, or `fixer stopped, 3 of 3` once the cap is reached). The board and the card each reload every 30 seconds and keep the scroll position. A comment that is focused or already typed waits. The comment box is on the card, not the board. That comment is an open point, the same as `keel note`. The card lists every remark and, under the ones a revision answered, that revision's summary. The board shows only the latest remark, linking to the card. A plan in review has an approve button on the board. Approve pins the current tip of the item's target branch and does not merge. An ops item has no jobs. That approve starts prepare instead. While the item is `awaiting_approval` the board shows the dry-run. Approve is there only when the prepare result says `ready` is true, and it starts apply. A dry run with `ready` false shows the reason and only the reject box, so it cannot be approved. Reject, with a note, starts prepare again. An apply result with `applied` false returns the card here and shows that reason. Only `applied` true moves it to `done`. `keel reopen ID` brings a done ops item back to `preparing`. A prepare or apply that dies stays where it is. `keel run ID --role prepare` or `--role apply` starts it again. Plan, revise, prepare, and apply of an item with no repo use a scratch directory, not a git worktree. A Claude prepare or apply session is limited to the tools named in the plan. A clean approved review has a review link, a fix button, and an approve button on that job. A residual risk is sent back without the approve button. Fix sends the leaf back to the implementer. Approve accepts the leaf and does not merge. A browser will only submit those forms from the page itself. `POST /board` and every other document path are still rejected. The daemon merges an accepted item when the checkout is ready. The merge command stays on the CLI as well.
 
 ## Intake
 
