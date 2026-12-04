@@ -4,12 +4,22 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::db::{Error, Result};
 
 const WORKSPACE: &str = "keel";
+/// How long a session may keep writing the previous turn before the next
+/// prompt gives up and starts a new pane.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// After the prompt is sent, the session must leave idle. A prompt typed
+/// while Claude is still drawing its last message is accepted by Herdr and
+/// then lost.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
+const ACCEPT_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) fn ensure_herdr_on_path() -> Result<PathBuf> {
     ensure_herdr(&std::env::var("PATH").unwrap_or_default())
@@ -73,9 +83,30 @@ pub(crate) fn prompt_claude(
         .to_str()
         .filter(|text| !text.is_empty())
         .ok_or_else(|| Error::Invalid("worktree path is not utf-8".into()))?;
+    // A session that is still finishing the previous turn will not take a
+    // prompt. Wait until it is idle. If it never is, or the prompt does not
+    // start a turn, close it and start another pane.
     if agent_listed(bin, agent)? {
-        prompt_agent(bin, cwd, agent, prompt)?;
-        return Ok(());
+        match turn(bin, agent)? {
+            Turn::Unknown => {
+                prompt_agent(bin, cwd, agent, prompt)?;
+                return Ok(());
+            }
+            Turn::Absent => {}
+            Turn::Running => {
+                let ready = matches!(wait_settled(bin, agent)?, Settled::Ready);
+                if ready && deliver(bin, cwd, agent, prompt)? {
+                    return Ok(());
+                }
+                close_agent(bin, agent)?;
+            }
+            Turn::Settled => {
+                if deliver(bin, cwd, agent, prompt)? {
+                    return Ok(());
+                }
+                close_agent(bin, agent)?;
+            }
+        }
     }
     let workspace = ensure_workspace(bin, cwd_text)?;
     let pane = free_pane(bin, &workspace, cwd)?;
@@ -106,6 +137,103 @@ pub(crate) fn agent_alive(bin: &Path, agent: &str) -> Result<bool> {
         agent_presence(bin, agent)?,
         AgentPresence::Absent
     ))
+}
+
+/// `done` and `idle` are a finished turn. `working` and `blocked` are not.
+/// An unknown status stays `Busy` so a session is not closed by mistake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Absent,
+    /// `idle` or `done`. The composer can take a prompt.
+    Settled,
+    /// `working` or `blocked`. A prompt sent now is lost.
+    Running,
+    /// No status field. The caller cannot tell, so it prompts as before.
+    Unknown,
+}
+
+enum Settled {
+    Ready,
+    GiveUp,
+}
+
+fn turn(bin: &Path, agent: &str) -> Result<Turn> {
+    check_name(agent)?;
+    let value = herdr_value(
+        bin,
+        Path::new("."),
+        &["agent".into(), "get".into(), agent.into()],
+    );
+    match value {
+        Err(err) if err.to_string().contains("agent_not_found") => Ok(Turn::Absent),
+        Err(err) => Err(err),
+        Ok(value) => {
+            let status = value
+                .get("result")
+                .and_then(|result| result.get("agent"))
+                .and_then(|agent| agent.get("agent_status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Ok(match status {
+                "idle" | "done" => Turn::Settled,
+                "working" | "blocked" => Turn::Running,
+                _ => Turn::Unknown,
+            })
+        }
+    }
+}
+
+fn wait_settled(bin: &Path, agent: &str) -> Result<Settled> {
+    let timeout = SETTLE_TIMEOUT.as_millis().to_string();
+    match herdr(
+        bin,
+        Path::new("."),
+        &[
+            "agent".into(),
+            "wait".into(),
+            agent.into(),
+            "--until".into(),
+            "idle".into(),
+            "--until".into(),
+            "done".into(),
+            "--timeout".into(),
+            timeout,
+        ],
+    ) {
+        Ok(_) => Ok(Settled::Ready),
+        Err(err) if err.to_string().contains("agent_not_found") => Ok(Settled::GiveUp),
+        Err(err)
+            if err
+                .to_string()
+                .contains("timed out waiting for agent status") =>
+        {
+            Ok(Settled::GiveUp)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Send the prompt, then require the session to leave idle. `false` means
+/// the text did not start a turn.
+fn deliver(bin: &Path, cwd: &Path, agent: &str, prompt: &str) -> Result<bool> {
+    match prompt_agent(bin, cwd, agent, prompt) {
+        Ok(()) => {}
+        Err(err) if err.to_string().contains("agent_not_found") => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    let deadline = Instant::now() + ACCEPT_TIMEOUT;
+    loop {
+        match turn(bin, agent)? {
+            Turn::Running | Turn::Unknown => return Ok(true),
+            Turn::Absent => return Ok(false),
+            Turn::Settled => {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                thread::sleep(ACCEPT_POLL);
+            }
+        }
+    }
 }
 
 /// `done` and `idle` are a finished turn. `working` and `blocked` are not.
@@ -502,6 +630,14 @@ case "$1 $2" in
   'agent prompt')
     printf '%s\n' '{{"result":{{"type":"agent_prompted"}}}}'
     ;;
+  'agent get')
+    if [ -f "$state/agent" ]; then
+      printf '%s\n' '{{"result":{{"agent":{{"agent_status":"unknown","pane_id":"wKeel:p1","workspace_id":"wKeel"}}}}}}'
+    else
+      echo 'agent_not_found' >&2
+      exit 1
+    fi
+    ;;
   *)
     echo "unexpected $*" >&2
     exit 2
@@ -529,6 +665,144 @@ esac
         assert_eq!(log.matches("agent prompt").count(), 3, "{log}");
         assert!(log.contains("pane split"), "{log}");
         assert_eq!(agent_name("k_ABC", "plan"), "kabc-plan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn status_herdr(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let bin = dir.join("herdr");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+set -eu
+state={state}
+mkdir -p "$state"
+printf '%s\n' "$*" >> "$state/log"
+case "$1 $2" in
+  'workspace list')
+    if [ -f "$state/id" ]; then
+      printf '%s\n' '{{"result":{{"workspaces":[{{"workspace_id":"wKeel","label":"keel"}}]}}}}'
+    else
+      printf '%s\n' '{{"result":{{"workspaces":[]}}}}'
+    fi
+    ;;
+  'workspace create')
+    printf '%s\n' wKeel > "$state/id"
+    printf '%s\n' "$6" > "$state/cwd"
+    printf '%s\n' '{{"result":{{"workspace":{{"workspace_id":"wKeel"}},"root_pane":{{"pane_id":"wKeel:p1"}}}}}}'
+    ;;
+  'pane list')
+    cwd=$(cat "$state/cwd")
+    printf '%s\n' '{{"result":{{"panes":[{{"pane_id":"wKeel:p1","cwd":"'"$cwd"'"}}]}}}}'
+    ;;
+  'pane split')
+    printf '%s\n' '{{"result":{{"pane":{{"pane_id":"wKeel:p2"}}}}}}'
+    ;;
+  'pane close')
+    rm -f "$state/agent"
+    printf '%s\n' '{{"result":{{"type":"pane_closed"}}}}'
+    ;;
+  'agent list')
+    if [ -f "$state/agent" ]; then
+      name=$(cat "$state/agent")
+      printf '%s\n' '{{"result":{{"agents":[{{"name":"'"$name"'","pane_id":"wKeel:p1"}}]}}}}'
+    else
+      printf '%s\n' '{{"result":{{"agents":[]}}}}'
+    fi
+    ;;
+  'agent start')
+    printf '%s\n' "$3" > "$state/agent"
+    if [ ! -f "$state/status" ]; then
+      printf '%s\n' working > "$state/status"
+    fi
+    printf '%s\n' '{{"result":{{"type":"agent_started"}}}}'
+    ;;
+  'agent get')
+    if [ ! -f "$state/agent" ]; then
+      echo 'agent_not_found' >&2
+      exit 1
+    fi
+    status=$(cat "$state/status")
+    printf '%s\n' '{{"result":{{"agent":{{"agent_status":"'"$status"'","pane_id":"wKeel:p1","workspace_id":"wKeel"}}}}}}'
+    ;;
+  'agent wait')
+    if [ -f "$state/wait-timeout" ]; then
+      echo 'timed out waiting for agent status' >&2
+      exit 1
+    fi
+    printf '%s\n' idle > "$state/status"
+    printf '%s\n' '{{"result":{{"agent":{{"agent_status":"idle"}}}}}}'
+    ;;
+  'agent prompt')
+    if [ ! -f "$state/ignore-prompt" ]; then
+      printf '%s\n' working > "$state/status"
+    fi
+    printf '%s\n' '{{"result":{{"type":"agent_prompted"}}}}'
+    ;;
+  *)
+    echo "unexpected $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+                state = state.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        (bin, work)
+    }
+
+    #[test]
+    fn a_busy_session_is_prompted_only_after_it_is_idle() {
+        let dir = scratch();
+        let (bin, work) = status_herdr(&dir);
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "second", &[]).unwrap();
+        let log = std::fs::read_to_string(dir.join("state").join("log")).unwrap();
+        let wait_at = log.find("agent wait").expect(&log);
+        let second_prompt = log.rfind("agent prompt").expect(&log);
+        assert!(wait_at < second_prompt, "{log}");
+        assert_eq!(log.matches("agent start").count(), 1, "{log}");
+        assert!(!log.contains("pane close"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_prompt_that_does_not_start_the_turn_is_replaced() {
+        let dir = scratch();
+        let (bin, work) = status_herdr(&dir);
+        std::fs::write(dir.join("state").join("status"), "idle\n").unwrap();
+        std::fs::write(dir.join("state").join("ignore-prompt"), "1\n").unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "second", &[]).unwrap();
+        let log = std::fs::read_to_string(dir.join("state").join("log")).unwrap();
+        assert_eq!(log.matches("pane close").count(), 1, "{log}");
+        assert_eq!(log.matches("agent start").count(), 2, "{log}");
+        assert_eq!(log.matches("agent prompt").count(), 3, "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_that_stays_busy_is_replaced() {
+        let dir = scratch();
+        let (bin, work) = status_herdr(&dir);
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
+        std::fs::write(dir.join("state").join("wait-timeout"), "1\n").unwrap();
+        std::fs::write(dir.join("state").join("status"), "working\n").unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "second", &[]).unwrap();
+        let log = std::fs::read_to_string(dir.join("state").join("log")).unwrap();
+        assert!(log.contains("agent wait"), "{log}");
+        assert_eq!(log.matches("pane close").count(), 1, "{log}");
+        assert_eq!(log.matches("agent start").count(), 2, "{log}");
+        assert_eq!(log.matches("agent prompt").count(), 2, "{log}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
