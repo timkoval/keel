@@ -76,6 +76,8 @@ struct Session<'a> {
     token: String,
     log_path: PathBuf,
     secret: String,
+    /// False returns an error instead of waiting for a person.
+    ask: bool,
 }
 
 pub(crate) fn ensure_grok(path: &str) -> Result<PathBuf> {
@@ -252,6 +254,7 @@ pub(crate) fn execute(
                         token: launch.token.clone(),
                         log_path: log_path.clone(),
                         secret: secret.clone(),
+                        ask: true,
                     };
                     let result = speak(
                         &cwd,
@@ -286,6 +289,80 @@ pub(crate) fn execute(
                         previous_pid = Some(pid);
                         continue;
                     }
+                    Ok(()) => return Err(last_err),
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// One Grok turn that does not claim a card. It writes `output` and exits.
+/// A permission question is a failure, not a wait.
+pub(crate) fn run_oneshot(
+    db: &Mutex<rusqlite::Connection>,
+    data_dir: &Path,
+    id: &str,
+    cwd: &Path,
+    prompt: &str,
+    output: &Path,
+) -> Result<String> {
+    if !crate::render::safe_id(id) {
+        return Err(Error::Invalid("id is not a path segment".into()));
+    }
+    let bin = ensure_grok_on_path()?;
+    let secret = new_secret()?;
+    let log_dir = data_dir.join("logs");
+    ensure_private_dir(&log_dir)?;
+    let log_path = log_dir.join(format!("{id}.log"));
+    write_private(&log_dir.join(format!("{id}.secret")), secret.as_bytes())?;
+    let mut slot = Slot::default();
+    let mut last_err = Error::Invalid("grok serve did not start".into());
+    for attempt in 0..2 {
+        let port = pick_port()?;
+        let args = serve_args(port, &secret, "auto")?;
+        let spawned = spawn_grouped(&bin, &args, &log_path)?;
+        let pid = spawned.pid;
+        let mut held = ChildGuard {
+            child: Some(spawned.child),
+            pid,
+            pgid: spawned.pgid,
+            settled: false,
+        };
+        if leader_dead(pid) {
+            last_err = Error::Invalid(format!(
+                "grok serve exited {}",
+                log_tail(&log_path, &secret)
+            ));
+            match held.reap() {
+                Err(live) => return Err(live),
+                Ok(()) if attempt == 0 => continue,
+                Ok(()) => return Err(last_err),
+            }
+        }
+        match slot.connect_once(|| dial(port, &secret, pid)) {
+            Ok(socket) => {
+                let session = Session {
+                    db,
+                    target: Target::Item,
+                    id: id.to_string(),
+                    token: String::new(),
+                    log_path: log_path.clone(),
+                    secret: secret.clone(),
+                    ask: false,
+                };
+                let spoken = speak(cwd, prompt, socket, &session, None, "auto");
+                held.reap()?;
+                spoken?;
+                return read_output(output)?
+                    .ok_or_else(|| Error::Invalid("board file wrote no result".into()));
+            }
+            Err(err) => {
+                let dead = leader_dead(pid);
+                last_err = Error::Invalid(format!("{err} {}", log_tail(&log_path, &secret)));
+                match held.reap() {
+                    Err(live) => return Err(live),
+                    Ok(()) if attempt == 0 && dead => continue,
                     Ok(()) => return Err(last_err),
                 }
             }
@@ -503,6 +580,11 @@ fn handle_server(socket: &mut Socket, session: &Session, req: ServerReq) -> Resu
 }
 
 fn wait_for_permit(session: &Session, view: &Value) -> Result<Value> {
+    if !session.ask {
+        return Err(Error::Invalid(
+            "this run does not take a permission question".into(),
+        ));
+    }
     let (tx, rx) = mpsc::channel();
     install_waiter(&session.id, tx);
     if session.target == Target::Job {
@@ -1466,6 +1548,7 @@ mod tests {
             token: "token".into(),
             log_path: log.clone(),
             secret: secret.into(),
+            ask: true,
         };
         let result = thread::scope(|scope| {
             let handle = scope.spawn(|| drive_fake(port, secret, &session));
@@ -1605,6 +1688,7 @@ mod tests {
             token: "token".into(),
             log_path: log.clone(),
             secret: secret.into(),
+            ask: true,
         };
         let mut slot = Slot::default();
         let mut socket = slot.connect_once(|| dial_once(port, secret)).unwrap();

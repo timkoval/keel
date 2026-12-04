@@ -907,6 +907,7 @@ mod tests {
             source_adapters: std::collections::BTreeMap::new(),
             auto_plan: std::collections::BTreeSet::new(),
             default_adapter: None,
+            adapters: std::collections::BTreeMap::new(),
             teams: None,
         };
         let err = run(&config).unwrap_err();
