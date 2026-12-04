@@ -471,6 +471,12 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
         .map(str::trim)
         .filter(|branch| !branch.is_empty())
         .map(str::to_string);
+    // A board card with no repo still needs a filing run. Everything else is filed.
+    let filed = if raw.source == "board" && repo.is_none() && drop_reason.is_none() {
+        0
+    } else {
+        1
+    };
     with_tx(conn, |tx| {
         if let Some(external_id) = &raw.external_id {
             if let Some(existing) = find_external(tx, &raw.source, external_id)? {
@@ -482,9 +488,9 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
         tx.execute(
             "INSERT INTO items (
                 id, title, body, source, external_id, repo, target_branch,
-                state, kind, drop_reason, link, adapter, reply_target,
+                state, kind, drop_reason, link, adapter, reply_target, filed,
                 plan_rev, summary, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, '', ?14, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, '', ?15, ?15)",
             params![
                 id,
                 title,
@@ -499,6 +505,7 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
                 raw.link,
                 adapter,
                 raw.reply_target,
+                filed,
                 now
             ],
         )?;
@@ -515,6 +522,216 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
         )?;
         Ok(id)
     })
+}
+
+/// One board card still waiting for its repo and branch.
+#[derive(Debug, Clone)]
+pub struct BoardDraft {
+    pub id: String,
+    pub body: String,
+}
+
+/// Take the oldest unfiled board card. A card left in progress by a dead run is taken again.
+pub fn take_board_file(conn: &mut Connection) -> Result<Option<BoardDraft>> {
+    with_tx(conn, |tx| {
+        tx.execute(
+            "UPDATE items SET filed = 0
+             WHERE filed = 2 AND source = 'board' AND state = 'inbox' AND claim_token IS NULL",
+            [],
+        )?;
+        let found: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, body FROM items
+                 WHERE source = 'board' AND filed = 0 AND state = 'inbox' AND claim_token IS NULL
+                 ORDER BY created_at, id LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, body)) = found else {
+            return Ok(None);
+        };
+        let now = sql_now(tx)?;
+        let updated = tx.execute(
+            "UPDATE items SET filed = 2, summary = 'Filling the card.', updated_at = ?1
+             WHERE id = ?2 AND filed = 0",
+            params![now, id],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        Ok(Some(BoardDraft { id, body }))
+    })
+}
+
+/// `Ok(true)` when the card is ready to plan. `Ok(false)` leaves it in the inbox.
+pub fn apply_board_file(conn: &mut Connection, item_id: &str, document: &str) -> Result<bool> {
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|err| Error::Invalid(format!("board file is not JSON: {err}")))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::Invalid("board file must be an object".into()))?;
+    let title = normalize_title(json_str(object, "title")?)?;
+    let kind = json_str(object, "kind")?.trim().to_string();
+    if !matches!(kind.as_str(), "code" | "ops") {
+        return Err(Error::Invalid("kind must be code or ops".into()));
+    }
+    let repo = optional_json_str(object, "repo")?;
+    let branch = optional_json_str(object, "branch")?;
+    let note = optional_json_str(object, "note")?.unwrap_or_default();
+    let repo_ok = match repo.as_deref() {
+        None => None,
+        Some(path) => Some(checked_repo(path)?),
+    };
+    let branch = match branch.as_deref() {
+        None => None,
+        Some(branch) => Some(checked_branch(branch)?),
+    };
+    let ready = match (kind.as_str(), repo_ok.as_ref(), branch.as_ref()) {
+        ("ops", None, None) => true,
+        (_, Some(_), Some(_)) => true,
+        _ => false,
+    };
+    let summary = if ready {
+        String::new()
+    } else if !note.is_empty() {
+        note.clone()
+    } else {
+        "No repo matched. This stays in the inbox.".into()
+    };
+    with_tx(conn, |tx| {
+        let (state_name, filed): (String, i64) = tx
+            .query_row(
+                "SELECT state, filed FROM items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(item_id.to_string()))?;
+        if state_name != "inbox" || filed != 2 {
+            return Err(conflict(
+                state_name.as_str(),
+                "board file is not in progress",
+            ));
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items
+             SET title = ?1, kind = ?2, repo = ?3, target_branch = ?4,
+                 summary = ?5, filed = 1, updated_at = ?6
+             WHERE id = ?7",
+            params![title, kind, repo_ok, branch, summary, now, item_id],
+        )?;
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(item_id),
+            None,
+            "file",
+            Some("inbox"),
+            Some("inbox"),
+            Some(if ready { "plan" } else { "stay" }),
+        )?;
+        Ok(ready)
+    })
+}
+
+/// Record one failed filing run. `Ok(true)` means it has given up and the card stays.
+pub fn note_board_file_failure(
+    conn: &mut Connection,
+    item_id: &str,
+    message: &str,
+) -> Result<bool> {
+    let message: String = message.trim().chars().take(500).collect();
+    if message.is_empty() {
+        return Ok(false);
+    }
+    with_tx(conn, |tx| {
+        let prior: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE item_id = ?1 AND kind = 'file_fail'",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let give_up = prior >= 1;
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items
+             SET filed = ?1, summary = ?2, updated_at = ?3
+             WHERE id = ?4 AND source = 'board' AND state = 'inbox'",
+            params![if give_up { 1 } else { 0 }, message, now, item_id],
+        )?;
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(item_id),
+            None,
+            "file_fail",
+            Some("inbox"),
+            Some("inbox"),
+            Some(&message),
+        )?;
+        Ok(give_up)
+    })
+}
+
+fn json_str<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<&'a str> {
+    match object.get(key) {
+        Some(serde_json::Value::String(value)) if !value.trim().is_empty() => Ok(value),
+        Some(_) => Err(Error::Invalid(format!("board file {key} must be a string"))),
+        None => Err(Error::Invalid(format!("board file {key} is missing"))),
+    }
+}
+
+fn optional_json_str(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => {
+            let value = value.trim();
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(value.to_string()))
+            }
+        }
+        Some(_) => Err(Error::Invalid(format!("board file {key} must be a string"))),
+    }
+}
+
+fn checked_repo(path: &str) -> Result<String> {
+    let repo = Path::new(path);
+    if !repo.is_absolute() || !repo.join(".git").exists() {
+        return Err(Error::Invalid(format!(
+            "repo is not a git checkout: {path}"
+        )));
+    }
+    path_to_utf8(repo)
+}
+
+fn checked_branch(branch: &str) -> Result<String> {
+    let ok = !branch.is_empty()
+        && branch.len() <= 100
+        && !branch.starts_with('-')
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.contains("..")
+        && branch
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "/._-".contains(ch));
+    if !ok {
+        return Err(Error::Invalid(format!("branch is invalid: {branch}")));
+    }
+    Ok(branch.to_string())
 }
 
 pub fn claim_item(conn: &mut Connection, item_id: &str, spec: ClaimSpec) -> Result<Claim> {
@@ -3869,6 +4086,198 @@ mod tests {
             create_item(&mut conn, bad),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn board_file_stores_a_repo_and_leaves_a_miss_in_the_inbox() {
+        let mut conn = mem();
+        let mut cli = intake(false);
+        cli.source = "cli".into();
+        let cli_id = create_item(&mut conn, cli).unwrap();
+        let filed: i64 = conn
+            .query_row(
+                "SELECT filed FROM items WHERE id = ?1",
+                params![cli_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(filed, 1);
+
+        let root = std::env::temp_dir().join(format!(
+            "keel-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_text = repo.to_str().unwrap();
+
+        let mut board = intake(false);
+        board.source = "board".into();
+        board.title = "Wait".into();
+        board.body = "plain request".into();
+        let id = create_item(&mut conn, board).unwrap();
+        let draft = take_board_file(&mut conn).unwrap().unwrap();
+        assert_eq!(draft.id, id);
+        assert_eq!(draft.body, "plain request");
+        let again = take_board_file(&mut conn).unwrap().unwrap();
+        assert_eq!(again.id, id);
+        let document = format!(
+            r#"{{"title":"Flex the board","kind":"code","repo":"{repo}","branch":"feat/esp-flex","note":"eps"}}"#,
+            repo = repo_text.replace('\\', "\\\\")
+        );
+        assert!(apply_board_file(&mut conn, &id, &document).unwrap());
+        let (title, kind, stored_repo, branch, summary, filed, state_name): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT title, kind, repo, target_branch, summary, filed, state FROM items WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(title, "Flex the board");
+        assert_eq!(kind, "code");
+        assert_eq!(stored_repo, repo_text);
+        assert_eq!(branch, "feat/esp-flex");
+        assert_eq!(summary, "");
+        assert_eq!(filed, 1);
+        assert_eq!(state_name, "inbox");
+
+        let mut miss = intake(false);
+        miss.source = "board".into();
+        miss.title = "Miss".into();
+        let miss_id = create_item(&mut conn, miss).unwrap();
+        assert!(take_board_file(&mut conn).unwrap().is_some());
+        assert!(!apply_board_file(
+            &mut conn,
+            &miss_id,
+            r#"{"title":"Stay","kind":"code","repo":"","branch":"","note":"nothing matched"}"#,
+        )
+        .unwrap());
+        let (summary, filed, state_name): (String, i64, String) = conn
+            .query_row(
+                "SELECT summary, filed, state FROM items WHERE id = ?1",
+                params![miss_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(summary, "nothing matched");
+        assert_eq!(filed, 1);
+        assert_eq!(state_name, "inbox");
+
+        let mut quiet = intake(false);
+        quiet.source = "board".into();
+        quiet.title = "Quiet".into();
+        let quiet_id = create_item(&mut conn, quiet).unwrap();
+        take_board_file(&mut conn).unwrap().unwrap();
+        assert!(!apply_board_file(
+            &mut conn,
+            &quiet_id,
+            r#"{"title":"Quiet","kind":"code","repo":"","branch":""}"#,
+        )
+        .unwrap());
+        let summary: String = conn
+            .query_row(
+                "SELECT summary FROM items WHERE id = ?1",
+                params![quiet_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(summary, "No repo matched. This stays in the inbox.");
+
+        let mut ops = intake(false);
+        ops.source = "board".into();
+        ops.title = "Ops".into();
+        ops.kind = "ops".into();
+        let ops_id = create_item(&mut conn, ops).unwrap();
+        take_board_file(&mut conn).unwrap().unwrap();
+        assert!(apply_board_file(
+            &mut conn,
+            &ops_id,
+            r#"{"title":"Rotate","kind":"ops","repo":"","branch":"","note":"outside git"}"#,
+        )
+        .unwrap());
+        let (summary, kind): (String, String) = conn
+            .query_row(
+                "SELECT summary, kind FROM items WHERE id = ?1",
+                params![ops_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "ops");
+        assert_eq!(summary, "");
+
+        let mut bad = intake(false);
+        bad.source = "board".into();
+        bad.title = "Bad".into();
+        let bad_id = create_item(&mut conn, bad).unwrap();
+        take_board_file(&mut conn).unwrap().unwrap();
+        let err = apply_board_file(
+            &mut conn,
+            &bad_id,
+            r#"{"title":"Bad","kind":"code","repo":"relative","branch":"feat/x"}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not a git checkout"), "{err}");
+        let err = apply_board_file(
+            &mut conn,
+            &bad_id,
+            &format!(
+                r#"{{"title":"Bad","kind":"code","repo":"{repo}","branch":"feat/../x"}}"#,
+                repo = repo_text
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("branch is invalid"), "{err}");
+        let filed: i64 = conn
+            .query_row(
+                "SELECT filed FROM items WHERE id = ?1",
+                params![bad_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(filed, 2);
+        assert!(!note_board_file_failure(&mut conn, &bad_id, "  ").unwrap());
+        assert!(!note_board_file_failure(&mut conn, &bad_id, "herdr down").unwrap());
+        let filed: i64 = conn
+            .query_row(
+                "SELECT filed FROM items WHERE id = ?1",
+                params![bad_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(filed, 0);
+        assert!(note_board_file_failure(&mut conn, &bad_id, "herdr down again").unwrap());
+        let (filed, summary): (i64, String) = conn
+            .query_row(
+                "SELECT filed, summary FROM items WHERE id = ?1",
+                params![bad_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(filed, 1);
+        assert_eq!(summary, "herdr down again");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

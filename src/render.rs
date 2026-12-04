@@ -156,6 +156,8 @@ pub struct BoardItemView {
     pub ops_note: Option<String>,
     pub link: Option<String>,
     pub reason: Option<String>,
+    /// Why a board card is still in the inbox, while it is being filled or has no repo.
+    pub note: Option<String>,
 }
 
 /// Fixer launches since the latest merge attempt, and the cap that stops the loop.
@@ -180,28 +182,18 @@ pub struct BoardView {
     pub items: Vec<BoardItemView>,
 }
 
-/// The inbox column's composer. An empty adapter means the configured default.
+/// The inbox column's composer. One description; a filing run fills the card.
 #[derive(Debug, Clone)]
 pub struct InboxForm {
     pub error: Option<String>,
-    pub title: String,
-    pub body: String,
-    pub kind: String,
-    pub repo: String,
-    pub adapter: String,
-    pub default_adapter: String,
+    pub text: String,
 }
 
 impl InboxForm {
-    pub fn fresh(default_adapter: &str) -> Self {
+    pub fn fresh() -> Self {
         Self {
             error: None,
-            title: String::new(),
-            body: String::new(),
-            kind: "code".into(),
-            repo: String::new(),
-            adapter: String::new(),
-            default_adapter: default_adapter.to_string(),
+            text: String::new(),
         }
     }
 }
@@ -241,6 +233,7 @@ pub fn card_page(card: &CardView) -> String {
             ("kind", &kind_row(&card.kind)),
             ("link", &link_row(&card.link)),
             ("reason", &reason_row(&card.drop_reason)),
+            ("file_note", &file_note(card)),
             ("diff", &diff_block(&card.diff)),
             ("ops", &ops_forms(card)),
             ("body", &escape(&card.body)),
@@ -352,6 +345,13 @@ fn link_row(url: &Option<String>) -> String {
         "<dt>link</dt><dd><a href=\"{url}\">{url}</a></dd>",
         url = escape(url)
     )
+}
+
+fn file_note(card: &CardView) -> String {
+    if card.state != "inbox" || card.summary.is_empty() {
+        return String::new();
+    }
+    format!("<p class=\"mono dim\">{}</p>\n", escape(&card.summary))
 }
 
 fn reason_row(reason: &Option<String>) -> String {
@@ -702,7 +702,7 @@ pub fn queue_page(queue: &QueueView) -> String {
 }
 
 pub fn board_page(board: &BoardView) -> String {
-    board_page_with(board, &InboxForm::fresh("grok"))
+    board_page_with(board, &InboxForm::fresh())
 }
 
 pub fn board_page_with(board: &BoardView, form: &InboxForm) -> String {
@@ -805,10 +805,6 @@ fn link_path(url: &str) -> &str {
 }
 
 fn inbox_form_html(form: &InboxForm) -> String {
-    let open = !form.body.is_empty()
-        || !form.repo.is_empty()
-        || !form.adapter.is_empty()
-        || (form.kind != "code" && !form.kind.is_empty());
     let mut out =
         String::from("<form class=\"compose\" method=\"post\" action=\"/board/inbox\">\n");
     if let Some(error) = &form.error {
@@ -816,43 +812,11 @@ fn inbox_form_html(form: &InboxForm) -> String {
         out.push_str(&escape(error));
         out.push_str("</p>\n");
     }
-    out.push_str("<div class=\"compose-row\">\n<input type=\"text\" name=\"title\" maxlength=\"120\" required placeholder=\"title\" value=\"");
-    out.push_str(&escape(&form.title));
-    out.push_str("\">\n<button type=\"submit\">add</button>\n</div>\n<details");
-    if open {
-        out.push_str(" open");
-    }
     out.push_str(
-        ">\n<summary>details</summary>\n<label>body\n<textarea name=\"body\" maxlength=\"32768\">",
+        "<textarea name=\"text\" maxlength=\"32768\" required placeholder=\"what should change\">",
     );
-    out.push_str(&escape(&form.body));
-    out.push_str(
-        "</textarea>\n</label>\n<label>kind\n<select name=\"kind\">\n<option value=\"code\"",
-    );
-    if form.kind != "ops" {
-        out.push_str(" selected");
-    }
-    out.push_str(">code</option>\n<option value=\"ops\"");
-    if form.kind == "ops" {
-        out.push_str(" selected");
-    }
-    out.push_str(">ops</option>\n</select>\n</label>\n<label>repo\n<input type=\"text\" name=\"repo\" value=\"");
-    out.push_str(&escape(&form.repo));
-    out.push_str("\">\n</label>\n<label>adapter\n<select name=\"adapter\">\n<option value=\"\"");
-    if form.adapter.is_empty() {
-        out.push_str(" selected");
-    }
-    out.push_str(">default (");
-    out.push_str(&escape(&form.default_adapter));
-    out.push_str(")</option>\n<option value=\"grok\"");
-    if form.adapter == "grok" {
-        out.push_str(" selected");
-    }
-    out.push_str(">grok</option>\n<option value=\"claude\"");
-    if form.adapter == "claude" {
-        out.push_str(" selected");
-    }
-    out.push_str(">claude</option>\n</select>\n</label>\n<p class=\"note\">No repo: plan only. A repo is required to implement or review.</p>\n</details>\n</form>\n");
+    out.push_str(&escape(&form.text));
+    out.push_str("</textarea>\n<p class=\"note\">A short run fills the repo and branch, then planning starts. No matching repo stays here.</p>\n<button type=\"submit\">add</button>\n</form>\n");
     out
 }
 
@@ -872,6 +836,11 @@ fn board_item_html(item: &BoardItemView) -> String {
     out.push_str("\">");
     out.push_str(&escape(&item.title));
     out.push_str("</a></h3>\n");
+    if let Some(note) = &item.note {
+        out.push_str("<p class=\"mono dim\">");
+        out.push_str(&escape(note));
+        out.push_str("</p>\n");
+    }
     if let Some(plan) = &item.plan_url {
         out.push_str("<a class=\"plan\" href=\"");
         out.push_str(&escape(link_path(plan)));
@@ -1577,14 +1546,15 @@ mod tests {
         let planning_at = html.find("data-state=\"planning\"").unwrap();
         assert!(inbox_at < form_at && form_at < planning_at, "{html}");
         assert_eq!(html.matches("action=\"/board/inbox\"").count(), 1, "{html}");
-        assert!(html.contains("name=\"title\""), "{html}");
-        assert!(html.contains("<summary>details</summary>"), "{html}");
-        assert!(html.contains("placeholder=\"title\""), "{html}");
-        assert!(html.contains("No repo: plan only."), "{html}");
-        assert!(html.contains("default (grok)"), "{html}");
-        assert!(html.contains("<details>"), "{html}");
-        assert!(!html.contains("<details open>"), "{html}");
-        assert!(html.contains("<option value=\"code\" selected>"), "{html}");
+        assert!(html.contains("name=\"text\""), "{html}");
+        assert!(
+            html.contains("placeholder=\"what should change\""),
+            "{html}"
+        );
+        assert!(html.contains("No matching repo stays here."), "{html}");
+        assert!(!html.contains("name=\"title\""), "{html}");
+        assert!(!html.contains("<summary>details</summary>"), "{html}");
+        assert!(!html.contains("default (grok)"), "{html}");
         assert!(html.contains("class=\"colstick\""), "{html}");
 
         let bad = board_page_with(
@@ -1593,23 +1563,13 @@ mod tests {
                 items: vec![],
             },
             &InboxForm {
-                error: Some("title is empty".into()),
-                title: " <x> ".into(),
-                body: "see <b>".into(),
-                kind: "ops".into(),
-                repo: "/tmp/a&b".into(),
-                adapter: "claude".into(),
-                default_adapter: "grok".into(),
+                error: Some("text is empty".into()),
+                text: "see <b>".into(),
             },
         );
-        assert!(bad.contains("title is empty"), "{bad}");
-        assert!(bad.contains("<details open>"), "{bad}");
-        assert!(bad.contains("value=\" &lt;x&gt; \""), "{bad}");
+        assert!(bad.contains("text is empty"), "{bad}");
         assert!(bad.contains("see &lt;b&gt;"), "{bad}");
-        assert!(bad.contains("value=\"/tmp/a&amp;b\""), "{bad}");
-        assert!(bad.contains("<option value=\"ops\" selected>"), "{bad}");
-        assert!(bad.contains("<option value=\"claude\" selected>"), "{bad}");
-        assert!(!bad.contains("value=\"\" selected"), "{bad}");
+        assert!(!bad.contains("<details"), "{bad}");
     }
 
     #[test]
@@ -1686,6 +1646,7 @@ mod tests {
                     ops_note: None,
                     link: None,
                     reason: None,
+                    note: None,
                 },
                 BoardItemView {
                     id: "k_merge".into(),
@@ -1703,6 +1664,7 @@ mod tests {
                     ops_note: None,
                     link: None,
                     reason: None,
+                    note: None,
                 },
                 BoardItemView {
                     id: "k_plan".into(),
@@ -1720,6 +1682,7 @@ mod tests {
                     ops_note: None,
                     link: None,
                     reason: None,
+                    note: None,
                 },
                 BoardItemView {
                     id: "k_done".into(),
@@ -1737,6 +1700,7 @@ mod tests {
                     ops_note: None,
                     link: None,
                     reason: None,
+                    note: None,
                 },
                 BoardItemView {
                     id: "k_ops".into(),
@@ -1754,6 +1718,7 @@ mod tests {
                     ops_note: None,
                     link: Some("https://teams.example/m/1".into()),
                     reason: None,
+                    note: None,
                 },
                 BoardItemView {
                     id: "k_skip".into(),
@@ -1771,6 +1736,7 @@ mod tests {
                     ops_note: None,
                     link: None,
                     reason: Some("chatter".into()),
+                    note: None,
                 },
                 BoardItemView {
                     id: "k_hold".into(),
@@ -1788,6 +1754,7 @@ mod tests {
                     ops_note: Some("not ready: prod <would> change".into()),
                     link: None,
                     reason: None,
+                    note: None,
                 },
                 BoardItemView {
                     id: "k_fail".into(),
@@ -1805,6 +1772,7 @@ mod tests {
                     ops_note: Some("not applied: the flag stayed 0".into()),
                     link: None,
                     reason: None,
+                    note: None,
                 },
             ],
         });

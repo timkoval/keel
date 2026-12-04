@@ -158,6 +158,8 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
         &shared.config.work_root,
         true,
     );
+    // Do not wait for the first reap. A card left in the inbox is filed now.
+    spawn_board_file(&shared);
     let mut next_reap = Instant::now() + Duration::from_secs(30);
     // Polled accept so a test can stop the thread without a signal.
     while !shutdown.load(Ordering::SeqCst) {
@@ -205,6 +207,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_auto_merge(&shared);
                 sweep_feature_prs(&shared);
                 spawn_intake(&shared);
+                spawn_board_file(&shared);
             });
         }
         if idle {
@@ -703,68 +706,31 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
     }
 }
 
-/// File one inbox card. This does not claim it and does not start a plan.
-fn board_inbox(shared: &Shared, req: &Request) -> Response {
-    let title = match form_optional(&req.body, "title") {
+/// File one inbox card from a description. The row stays in inbox until a filing run sets the repo.
+fn board_inbox(shared: &Arc<Shared>, req: &Request) -> Response {
+    let text = match form_optional(&req.body, "text") {
         Ok(value) => value,
         Err(err) => return board_fail(err),
     };
-    let body = match form_optional(&req.body, "body") {
-        Ok(value) => value,
-        Err(err) => return board_fail(err),
-    };
-    let kind_raw = match form_optional(&req.body, "kind") {
-        Ok(value) => value,
-        Err(err) => return board_fail(err),
-    };
-    let repo = match form_optional(&req.body, "repo") {
-        Ok(value) => value,
-        Err(err) => return board_fail(err),
-    };
-    let adapter_raw = match form_optional(&req.body, "adapter") {
-        Ok(value) => value,
-        Err(err) => return board_fail(err),
-    };
-    let kind = {
-        let trimmed = kind_raw.trim();
-        if trimmed.is_empty() {
-            "code".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    };
-    let adapter = adapter_raw.trim().to_string();
-    let repo_text = repo.trim().to_string();
     let form = render::InboxForm {
         error: None,
-        title,
-        body,
-        kind: kind.clone(),
-        repo: repo_text.clone(),
-        adapter: adapter.clone(),
-        default_adapter: board_default_adapter(&shared.config),
+        text: text.clone(),
     };
-    let explicit = if adapter.is_empty() {
-        None
-    } else {
-        Some(adapter.as_str())
-    };
-    let resolved = match shared.config.item_adapter("board", explicit) {
+    if text.trim().is_empty() {
+        return inbox_invalid(shared, &form, Error::Invalid("text is empty".into()));
+    }
+    let resolved = match shared.config.item_adapter("board", None) {
         Ok(value) => value,
         Err(err) => return inbox_invalid(shared, &form, err),
     };
     let raw = state::RawIntake {
         source: "board".into(),
         external_id: None,
-        title: form.title.clone(),
-        body: form.body.clone(),
-        repo: if repo_text.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(&repo_text))
-        },
+        title: board_placeholder_title(&text),
+        body: text,
+        repo: None,
         target_branch: None,
-        kind,
+        kind: "code".into(),
         drop_reason: None,
         link: None,
         adapter: resolved,
@@ -783,14 +749,18 @@ fn board_inbox(shared: &Shared, req: &Request) -> Response {
     };
     // The row is committed. A failed card write is repaired on the next read.
     let _ = publish_card(shared, &id);
+    spawn_board_file(shared);
     see_other("/board")
 }
 
-fn board_default_adapter(config: &Config) -> String {
-    match config.item_adapter("board", None) {
-        Ok(Some(adapter)) => adapter,
-        _ => "grok".into(),
-    }
+/// First non-empty line, at most 120 characters. The filing run replaces it.
+fn board_placeholder_title(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    line.chars().take(120).collect()
 }
 
 fn inbox_invalid(shared: &Shared, form: &render::InboxForm, err: Error) -> Response {
@@ -1122,21 +1092,23 @@ fn maybe_auto_plan(shared: &Arc<Shared>, id: &str) {
 fn wants_auto_plan(conn: &Connection, id: &str, sources: &BTreeSet<String>) -> Result<bool> {
     let found = conn
         .query_row(
-            "SELECT state, claim_token IS NOT NULL, source FROM items WHERE id = ?1",
+            "SELECT state, claim_token IS NOT NULL, source, filed FROM items WHERE id = ?1",
             params![id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, bool>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((state_name, claimed, source)) = found else {
+    let Some((state_name, claimed, source, filed)) = found else {
         return Ok(false);
     };
-    if state_name != "inbox" || claimed || !sources.contains(&source) {
+    // A board card is filed before it can be planned. filed = 2 is that run.
+    if state_name != "inbox" || claimed || filed != 1 || !sources.contains(&source) {
         return Ok(false);
     }
     // A claim released in the same second never started. Any later plan claim,
@@ -1289,6 +1261,25 @@ fn spawn_intake(shared: &Arc<Shared>) {
             }
         });
     }
+}
+
+/// One filing run at a time. Planning starts only after that run sets a repo and a branch.
+fn spawn_board_file(shared: &Arc<Shared>) {
+    if !shared.auto_revise {
+        return;
+    }
+    let shared = Arc::clone(shared);
+    thread::spawn(
+        move || match crate::intake::file_one_board_item(&shared.db, &shared.config) {
+            Ok(Some(id)) => start_auto(&shared, Target::Item, &id, state::Role::Plan),
+            Ok(None) => {}
+            Err(err) => note_log(
+                &shared.config.data_dir,
+                "daemon",
+                &format!("board file: {err}"),
+            ),
+        },
+    );
 }
 
 /// Plan approval, or a rejected diff, starts prepare. A released prepare is not started again.
@@ -3581,13 +3572,14 @@ fn board_response(shared: &Shared) -> Response {
             Err(err) => return fail(err),
         }
     };
-    let form = render::InboxForm::fresh(&board_default_adapter(&shared.config));
+    let form = render::InboxForm::fresh();
     Response::html(render::board_page_with(&view, &form))
 }
 
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, state, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason
+        "SELECT id, title, state, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason,
+                summary
              FROM items ORDER BY updated_at, id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -3601,12 +3593,23 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             row.get::<_, Option<String>>(6)?,
             row.get::<_, Option<String>>(7)?,
             row.get::<_, Option<String>>(8)?,
+            row.get::<_, String>(9)?,
         ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (id, title, state_name, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason) =
-            row?;
+        let (
+            id,
+            title,
+            state_name,
+            plan_rev,
+            pr_url,
+            prepare_json,
+            apply_json,
+            link,
+            drop_reason,
+            summary,
+        ) = row?;
         if !render::safe_id(&id) {
             continue;
         }
@@ -3628,6 +3631,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
         let fixer = fixer_count(conn, &id, &state_name)?;
         let (diff, ops_ready, ops_note) =
             ops_fields(&state_name, prepare_json.as_deref(), apply_json.as_deref());
+        let note = (state_name == "inbox" && !summary.is_empty()).then_some(summary);
         items.push(BoardItemView {
             id: id.clone(),
             title,
@@ -3644,6 +3648,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             ops_note,
             link: link.filter(|url| state::https_url(url)),
             reason: drop_reason.filter(|text| !text.is_empty()),
+            note,
         });
     }
     Ok(BoardView {
@@ -5531,7 +5536,7 @@ mod tests {
             adapter: None,
             reply_target: None,
         };
-        let id = state::create_item(&mut conn, raw).unwrap();
+        let id = state::create_item(&mut conn, raw.clone()).unwrap();
         let teams = BTreeSet::from(["teams".to_string()]);
         assert!(wants_auto_plan(&conn, &id, &teams).unwrap());
         assert!(!wants_auto_plan(&conn, &id, &BTreeSet::new()).unwrap());
@@ -5556,6 +5561,15 @@ mod tests {
         )
         .unwrap();
         assert!(!wants_auto_plan(&conn, &id, &teams).unwrap());
+
+        let mut board = raw.clone();
+        board.source = "board".into();
+        let unfiled = state::create_item(&mut conn, board).unwrap();
+        assert!(!wants_auto_plan(&conn, &unfiled, &teams).unwrap());
+        conn.execute("UPDATE items SET filed = 1 WHERE id = ?1", params![unfiled])
+            .unwrap();
+        let board_sources = BTreeSet::from(["board".to_string()]);
+        assert!(wants_auto_plan(&conn, &unfiled, &board_sources).unwrap());
     }
 
     fn api(cfg: &Config, method: &str, path: &str, body: Option<&[u8]>) -> Response {
@@ -5914,49 +5928,29 @@ mod tests {
         let board = tcp(&cfg, "GET", "/board", None);
         let html = String::from_utf8(board.body).unwrap();
         assert!(html.contains("action=\"/board/inbox\""), "{html}");
-        assert!(html.contains("default (grok)"), "{html}");
+        assert!(html.contains("name=\"text\""), "{html}");
+        assert!(html.contains("No matching repo stays here."), "{html}");
+        assert!(!html.contains("default (grok)"), "{html}");
 
-        let empty = tcp(&cfg, "POST", "/board/inbox", Some(b"title="));
+        let empty = tcp(&cfg, "POST", "/board/inbox", Some(b"text="));
         assert_eq!(empty.status, 400);
         let empty_html = String::from_utf8(empty.body).unwrap();
-        assert!(empty_html.contains("title is empty"), "{empty_html}");
-        assert!(empty_html.contains("<details>"), "{empty_html}");
-        assert!(!empty_html.contains("<details open>"), "{empty_html}");
+        assert!(empty_html.contains("text is empty"), "{empty_html}");
+        assert!(empty_html.contains("name=\"text\""), "{empty_html}");
 
-        let kept = tcp(
-            &cfg,
-            "POST",
-            "/board/inbox",
-            Some(b"title=&body=see+%3Cb%3E&kind=ops"),
-        );
-        assert_eq!(kept.status, 400);
-        let kept_html = String::from_utf8(kept.body).unwrap();
-        assert!(kept_html.contains("<details open>"), "{kept_html}");
-        assert!(kept_html.contains("see &lt;b&gt;"), "{kept_html}");
-        assert!(
-            kept_html.contains("<option value=\"ops\" selected>"),
-            "{kept_html}"
-        );
-
-        let bad_kind = tcp(&cfg, "POST", "/board/inbox", Some(b"title=Nope&kind=nope"));
-        assert_eq!(bad_kind.status, 400);
-        assert!(String::from_utf8_lossy(&bad_kind.body).contains("kind must be code or ops"));
-
-        let bad_adapter = tcp(
-            &cfg,
-            "POST",
-            "/board/inbox",
-            Some(b"title=Nope&adapter=codex"),
-        );
-        assert_eq!(bad_adapter.status, 400);
-        assert!(String::from_utf8_lossy(&bad_adapter.body)
-            .contains("adapter must be grok or claude, not codex"));
+        let mut big = b"text=".to_vec();
+        big.extend(std::iter::repeat(b'a').take(32 * 1024 + 1));
+        let too_long = tcp(&cfg, "POST", "/board/inbox", Some(&big));
+        assert_eq!(too_long.status, 400);
+        let too_html = String::from_utf8(too_long.body).unwrap();
+        assert!(too_html.contains("body exceeds 32 KiB"), "{too_html}");
+        assert!(too_html.contains(&"a".repeat(120)), "{too_html}");
 
         let cross = tcp_with(
             &cfg,
             "POST",
             "/board/inbox",
-            Some(b"title=From+elsewhere"),
+            Some(b"text=From+elsewhere"),
             &[
                 ("sec-fetch-site", "cross-site"),
                 ("origin", "https://evil.example"),
@@ -5968,18 +5962,34 @@ mod tests {
             &cfg,
             "POST",
             "/board/inbox",
-            Some(
-                b"title=File+%3Cme%3E&body=do+it&kind=code&repo=%2Ftmp%2Fkeel-repo&adapter=claude",
-            ),
+            Some(b"text=File+%3Cme%3E%0Ado+it"),
         );
         assert_eq!(filed.status, 303);
+        let mut long = b"text=".to_vec();
+        long.extend(std::iter::repeat(b'b').take(150));
+        long.extend_from_slice(b"%0Asecond+line");
+        let long_filed = tcp(&cfg, "POST", "/board/inbox", Some(&long));
+        assert_eq!(long_filed.status, 303);
+        let short_id;
         {
             let conn = open(&cfg.db_path).unwrap();
             let count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(count, 1);
-            let (title, body, state_name, kind, source, adapter, repo, claimed): (
+            assert_eq!(count, 2);
+            let (
+                id,
+                title,
+                body,
+                state_name,
+                kind,
+                source,
+                adapter,
+                repo,
+                branch,
+                filed_flag,
+                claimed,
+            ): (
                 String,
                 String,
                 String,
@@ -5987,12 +5997,15 @@ mod tests {
                 String,
                 String,
                 String,
+                Option<String>,
+                Option<String>,
+                i64,
                 bool,
             ) = conn
                 .query_row(
-                    "SELECT title, body, state, kind, source, adapter, repo,
-                            claim_token IS NOT NULL
-                     FROM items",
+                    "SELECT id, title, body, state, kind, source, adapter, repo, target_branch,
+                            filed, claim_token IS NOT NULL
+                     FROM items WHERE title = 'File <me>'",
                     [],
                     |row| {
                         Ok((
@@ -6004,21 +6017,49 @@ mod tests {
                             row.get(5)?,
                             row.get(6)?,
                             row.get(7)?,
+                            row.get(8)?,
+                            row.get(9)?,
+                            row.get(10)?,
                         ))
                     },
                 )
                 .unwrap();
+            short_id = id;
             assert_eq!(title, "File <me>");
-            assert_eq!(body, "do it");
+            assert_eq!(body, "File <me>\ndo it");
             assert_eq!(state_name, "inbox");
             assert_eq!(kind, "code");
             assert_eq!(source, "board");
-            assert_eq!(adapter, "claude");
-            assert_eq!(repo, "/tmp/keel-repo");
+            assert_eq!(adapter, "grok");
+            assert_eq!(repo, None);
+            assert_eq!(branch, None);
+            assert_eq!(filed_flag, 0);
             assert!(!claimed);
+            let long_title: String = conn
+                .query_row(
+                    "SELECT title FROM items WHERE body LIKE '%second line'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(long_title, "b".repeat(120));
         }
         let shown = tcp(&cfg, "GET", "/board", None);
         assert!(String::from_utf8_lossy(&shown.body).contains("File &lt;me&gt;"));
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items SET summary = 'No repo matched. This stays in the inbox.' WHERE id = ?1",
+                params![short_id],
+            )
+            .unwrap();
+        }
+        let noted = tcp(&cfg, "GET", "/board", None);
+        assert!(String::from_utf8_lossy(&noted.body)
+            .contains("No repo matched. This stays in the inbox."));
+        let card = tcp(&cfg, "GET", &format!("/i/{short_id}/card"), None);
+        assert!(String::from_utf8_lossy(&card.body)
+            .contains("No repo matched. This stays in the inbox."));
         drop(running);
     }
 

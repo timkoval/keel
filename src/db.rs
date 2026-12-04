@@ -14,9 +14,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (6, include_str!("../migrations/006_adapter.sql")),
     (7, include_str!("../migrations/007_ops_intake.sql")),
     (8, include_str!("../migrations/008_reply.sql")),
+    (9, include_str!("../migrations/009_filed.sql")),
 ];
 
-pub(crate) const USER_VERSION: i32 = 8;
+pub(crate) const USER_VERSION: i32 = 9;
 
 const LATEST: i32 = USER_VERSION;
 
@@ -183,13 +184,13 @@ mod tests {
                 "SELECT COUNT(*) FROM pragma_table_info('items')
                  WHERE name IN (
                     'grok_session_id', 'merge_worker', 'merge_review_json', 'pr_url', 'adapter',
-                    'reply_target', 'reply_draft', 'reply_sent'
+                    'reply_target', 'reply_draft', 'reply_sent', 'filed'
                  )",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(column, 8);
+        assert_eq!(column, 9);
         let index: String = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_state'",
