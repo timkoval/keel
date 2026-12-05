@@ -1589,6 +1589,58 @@ fn write_diff(
     Ok((truncated, stat))
 }
 
+pub(crate) struct ParallelLeaf {
+    pub id: String,
+    pub title: String,
+    pub acceptance: String,
+    pub branch: String,
+    pub worktree: String,
+    pub base_sha: String,
+}
+
+/// One session, one subagent per leaf. A single leaf keeps the original prompt.
+pub(crate) fn note_parallel_leaves(path: &Path, leaves: &[ParallelLeaf]) -> Result<()> {
+    if leaves.len() < 2 {
+        return Ok(());
+    }
+    let single = "Spawn one subagent whose working directory is this job's worktree. \
+The subagent does the edit and the commit. You keep the card's context, write the result JSON, \
+and do not accept or merge.\n";
+    let mut text = fs::read_to_string(path)?;
+    let parallel = "Spawn one subagent per leaf below, in parallel, in this session. \
+Each subagent's working directory is that leaf's worktree. It edits and commits only on that \
+branch. Do not merge the leaves together. Keel merges them in order afterward and resolves a \
+conflict then. You keep the card's context and do not accept or merge.\n";
+    if !text.contains(single) {
+        return Err(Error::Invalid(
+            "implement prompt has no single-leaf subagent line".into(),
+        ));
+    }
+    text = text.replacen(single, parallel, 1);
+    text.push_str("\nLeaves:\n");
+    for leaf in leaves {
+        text.push_str(&format!(
+            "- {} {}\n  branch: {}\n  worktree: {}\n  base_sha: {}\n  acceptance: {}\n",
+            leaf.id,
+            one_line(&leaf.title),
+            leaf.branch,
+            leaf.worktree,
+            leaf.base_sha,
+            one_line(&leaf.acceptance),
+        ));
+    }
+    write_prompt(path, &text)
+}
+
+fn one_line(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        "(none)".to_string()
+    } else {
+        flat
+    }
+}
+
 fn write_prompt(path: &Path, text: &str) -> Result<()> {
     let text = cap_prompt(text);
     if let Some(parent) = path.parent() {
@@ -2523,6 +2575,41 @@ mod tests {
     }
 
     #[test]
+    fn parallel_leaves_share_one_prompt_and_one_leaf_does_not() {
+        let path = scratch_dir().join("prompt.txt");
+        let single = "Spawn one subagent whose working directory is this job's worktree. \
+The subagent does the edit and the commit. You keep the card's context, write the result JSON, \
+and do not accept or merge.\n\nBranch: keel/k/j\n";
+        fs::write(&path, single).unwrap();
+        let one = ParallelLeaf {
+            id: "j_one".into(),
+            title: "One".into(),
+            acceptance: "keeps the file".into(),
+            branch: "keel/k/j_one".into(),
+            worktree: "/tmp/one".into(),
+            base_sha: "abc".into(),
+        };
+        note_parallel_leaves(&path, std::slice::from_ref(&one)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), single);
+        let two = ParallelLeaf {
+            id: "j_two".into(),
+            title: "Two lines".into(),
+            acceptance: "adds\na note".into(),
+            branch: "keel/k/j_two".into(),
+            worktree: "/tmp/two".into(),
+            base_sha: "abc".into(),
+        };
+        note_parallel_leaves(&path, &[one, two]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("in parallel, in this session"));
+        assert!(text.contains("resolves a conflict then"));
+        assert!(!text.contains("this job's worktree"));
+        assert!(text.contains("- j_one One\n  branch: keel/k/j_one\n  worktree: /tmp/one\n"));
+        assert!(text.contains("acceptance: adds a note"));
+        assert!(text.contains("Branch: keel/k/j\n"));
+    }
+
+    #[test]
     fn implement_and_review_use_the_fixture_sha_and_do_not_move_head() {
         let root = scratch_dir();
         let repo = root.join("repo");
@@ -2587,6 +2674,7 @@ mod tests {
         assert!(prompt.contains("Do not push."));
         assert!(prompt.contains("Do not touch the primary checkout."));
         assert!(prompt.contains("Spawn one subagent"));
+        assert!(!prompt.contains("in parallel"));
         assert!(prompt.contains(&format!("docs/{item}/plan/r1.html")));
         assert!(prompt.contains("docs/rev/r1.html"));
         let stored: (String, String) = db

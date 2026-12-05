@@ -445,7 +445,8 @@ fn mutate_response(
             ) {
                 Ok(prepared) => {
                     if grok_job {
-                        launch_grok(Arc::clone(shared), &prepared);
+                        let cohort = grok_cohort(shared, &prepared);
+                        launch_grok(Arc::clone(shared), &prepared, cohort);
                     } else if claude_job {
                         launch_claude(Arc::clone(shared), &prepared);
                     } else if spawn {
@@ -1620,6 +1621,40 @@ fn sweep_auto_implement(shared: &Arc<Shared>) {
 
 /// A submitted implement starts a different worker. A review that already
 /// claimed this submit is not started again, so a dead review stays put.
+/// The next ready leaf of this card. One review starts; the rest wait because
+/// the card already has that claim.
+fn start_ready_reviews(shared: &Arc<Shared>, job_id: &str) {
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let item_id = match conn.query_row(
+            "SELECT item_id FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(item_id) => item_id,
+            Err(_) => return,
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM jobs
+             WHERE item_id = ?1 AND state = 'ready_for_review' AND claim_token IS NULL
+             ORDER BY ord, id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let rows = match stmt.query_map(params![item_id], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        rows.flatten().collect::<Vec<_>>()
+    };
+    for id in ids {
+        maybe_auto_review(shared, &id);
+    }
+}
+
 fn maybe_auto_review(shared: &Arc<Shared>, id: &str) {
     if !shared.auto_revise {
         return;
@@ -2652,7 +2687,10 @@ fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role)
         &shared.config.work_root,
     ) {
         Ok(prepared) if adapter == "claude" => launch_claude(Arc::clone(shared), &prepared),
-        Ok(prepared) => launch_grok(Arc::clone(shared), &prepared),
+        Ok(prepared) => {
+            let cohort = grok_cohort(shared, &prepared);
+            launch_grok(Arc::clone(shared), &prepared, cohort)
+        }
         Err(err) => record_handoff_failure(shared, target, id, role, &err),
     }
 }
@@ -2716,7 +2754,15 @@ fn launch_claude(shared: Arc<Shared>, prepared: &claim::Prepared) {
     });
 }
 
-fn launch_grok(shared: Arc<Shared>, prepared: &claim::Prepared) {
+fn grok_cohort(shared: &Shared, prepared: &claim::Prepared) -> Vec<HeldLeaf> {
+    if prepared.claim.role == state::Role::Implement {
+        claim_parallel_leaves(shared, prepared)
+    } else {
+        Vec::new()
+    }
+}
+
+fn launch_grok(shared: Arc<Shared>, prepared: &claim::Prepared, cohort: Vec<HeldLeaf>) {
     let resume_session = {
         let conn = lock_db(&shared.db).ok();
         conn.and_then(|conn| {
@@ -2734,13 +2780,21 @@ fn launch_grok(shared: Arc<Shared>, prepared: &claim::Prepared) {
         worktree: prepared.worktree.clone(),
         prompt_path: prepared.prompt_path.clone(),
         resume_session,
+        cohort: cohort
+            .iter()
+            .map(|leaf| grok::CohortMember {
+                id: leaf.id.clone(),
+                token: leaf.token.clone(),
+            })
+            .collect(),
     };
     thread::spawn(move || {
         let expected = launch
             .worktree
             .as_ref()
             .and_then(|path| crate::git::rev_parse(path, "HEAD").ok());
-        let held = WorkerLaunch::from_grok(&launch);
+        let mut held = WorkerLaunch::from_grok(&launch);
+        held.cohort = cohort;
         let result = grok::execute(&shared.db, &shared.config.data_dir, &launch);
         finish_worker(
             &shared,
@@ -2749,6 +2803,212 @@ fn launch_grok(shared: Arc<Shared>, prepared: &claim::Prepared) {
             result.map(|done| done.output),
         );
     });
+}
+
+/// Ready leaves of this card, claimed by the implement process that is about
+/// to start. A container is not a leaf. The lease cap stops the batch.
+fn claim_parallel_leaves(shared: &Shared, primary: &claim::Prepared) -> Vec<HeldLeaf> {
+    let Some(primary_tree) = primary.worktree.as_ref() else {
+        return Vec::new();
+    };
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return Vec::new();
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM jobs
+             WHERE item_id = ?1 AND id != ?2 AND state = 'queued' AND claim_token IS NULL
+               AND COALESCE(blocked_reason, '') = ''
+               AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = jobs.id)
+             ORDER BY ord, id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    &primary.item_id,
+                    &format!("parallel leaves: {err}"),
+                );
+                return Vec::new();
+            }
+        };
+        let rows = match stmt.query_map(params![primary.item_id, primary.id], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(rows) => rows,
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    &primary.item_id,
+                    &format!("parallel leaves: {err}"),
+                );
+                return Vec::new();
+            }
+        };
+        rows.flatten().collect::<Vec<_>>()
+    };
+    let mut held = Vec::new();
+    let input = claim::ClaimInput {
+        role: state::Role::Implement,
+        adapter: Some("grok".into()),
+        worker_id: None,
+        pid: None,
+    };
+    for id in ids {
+        match claim::claim_and_prepare_at(
+            &shared.db,
+            Target::Job,
+            &id,
+            &input,
+            &shared.config.data_dir,
+            &shared.config.work_root,
+        ) {
+            Ok(prepared) => held.push(HeldLeaf::from_prepared(prepared)),
+            Err(err) if err.to_string().contains("lease cap") => {
+                note_log(
+                    &shared.config.data_dir,
+                    &primary.item_id,
+                    &format!("parallel leaves: {err}"),
+                );
+                break;
+            }
+            Err(err) => note_log(
+                &shared.config.data_dir,
+                &id,
+                &format!("parallel leaves: {err}"),
+            ),
+        }
+    }
+    if held.is_empty() {
+        return held;
+    }
+    let listed = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            release_parallel(shared, &held);
+            return Vec::new();
+        };
+        let mut leaves = match parallel_leaf(&conn, &primary.id, primary_tree) {
+            Ok(leaf) => vec![leaf],
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    &primary.item_id,
+                    &format!("parallel leaves: {err}"),
+                );
+                release_parallel(shared, &held);
+                return Vec::new();
+            }
+        };
+        for leaf in &held {
+            let Some(path) = leaf.worktree.as_ref() else {
+                continue;
+            };
+            match parallel_leaf(&conn, &leaf.id, path) {
+                Ok(row) => leaves.push(row),
+                Err(err) => {
+                    note_log(
+                        &shared.config.data_dir,
+                        &leaf.id,
+                        &format!("parallel leaves: {err}"),
+                    );
+                    release_parallel(shared, &held);
+                    return Vec::new();
+                }
+            }
+        }
+        leaves
+    };
+    if let Err(err) = claim::note_parallel_leaves(&primary.prompt_path, &listed) {
+        note_log(
+            &shared.config.data_dir,
+            &primary.item_id,
+            &format!("parallel leaves: {err}"),
+        );
+        release_parallel(shared, &held);
+        return Vec::new();
+    }
+    held
+}
+
+fn parallel_leaf(conn: &Connection, id: &str, worktree: &Path) -> Result<claim::ParallelLeaf> {
+    let (title, acceptance, branch, base_sha) = conn.query_row(
+        "SELECT title, acceptance, branch, base_sha FROM jobs WHERE id = ?1",
+        params![id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        },
+    )?;
+    let branch = branch.unwrap_or_default();
+    let base_sha = base_sha.unwrap_or_default();
+    if branch.is_empty() || base_sha.is_empty() {
+        return Err(Error::Invalid(format!(
+            "parallel leaf {id} has no branch or base"
+        )));
+    }
+    let worktree = worktree
+        .to_str()
+        .ok_or_else(|| Error::Invalid("worktree path is not utf-8".into()))?
+        .to_string();
+    Ok(claim::ParallelLeaf {
+        id: id.to_string(),
+        title,
+        acceptance,
+        branch,
+        worktree,
+        base_sha,
+    })
+}
+
+fn release_parallel(shared: &Shared, held: &[HeldLeaf]) {
+    for leaf in held {
+        if let Err(err) = claim::release_at(
+            &shared.db,
+            Target::Job,
+            &leaf.id,
+            state::Release::human(),
+            &shared.config.data_dir,
+            &shared.config.work_root,
+        ) {
+            note_log(
+                &shared.config.data_dir,
+                &leaf.id,
+                &format!("parallel leaves: {err}"),
+            );
+        }
+    }
+}
+
+struct HeldLeaf {
+    id: String,
+    token: String,
+    worktree: Option<PathBuf>,
+}
+
+impl HeldLeaf {
+    fn from_prepared(prepared: claim::Prepared) -> Self {
+        Self {
+            id: prepared.id,
+            token: prepared.claim.token,
+            worktree: prepared.worktree,
+        }
+    }
+
+    fn as_worker(&self) -> WorkerLaunch {
+        WorkerLaunch {
+            adapter: "grok",
+            target: Target::Job,
+            id: self.id.clone(),
+            role: state::Role::Implement,
+            token: self.token.clone(),
+            worktree: self.worktree.clone(),
+            cohort: Vec::new(),
+        }
+    }
 }
 
 fn board_reply(shared: &Shared, id: &str, req: &Request) -> Response {
@@ -3213,6 +3473,8 @@ struct WorkerLaunch {
     role: state::Role,
     token: String,
     worktree: Option<PathBuf>,
+    /// Sibling leaves implemented by this same process. Empty except implement.
+    cohort: Vec<HeldLeaf>,
 }
 
 impl WorkerLaunch {
@@ -3224,6 +3486,7 @@ impl WorkerLaunch {
             role: launch.role,
             token: launch.token.clone(),
             worktree: launch.worktree.clone(),
+            cohort: Vec::new(),
         }
     }
 
@@ -3235,6 +3498,7 @@ impl WorkerLaunch {
             role: launch.role,
             token: launch.token.clone(),
             worktree: launch.worktree.clone(),
+            cohort: Vec::new(),
         }
     }
 }
@@ -3245,15 +3509,38 @@ fn finish_worker(
     expected_head: Option<&str>,
     result: Result<Option<String>>,
 ) {
+    let failure = result.as_ref().err().map(|err| err.to_string());
     let outcome = match result {
         Ok(output) => apply_outcome(shared, launch, expected_head, output.as_deref()),
         Err(err) => Err(err),
     };
+    // A live group still owns every leaf. Settling would clear the lease
+    // without stopping the process.
+    if outcome.as_ref().err().is_some_and(grok::group_still_live) {
+        note_log(
+            &shared.config.data_dir,
+            &launch.id,
+            &format!("{} process group is still live; lease kept", launch.adapter),
+        );
+        return;
+    }
+    if launch.role == state::Role::Implement {
+        for leaf in &launch.cohort {
+            if let Err(err) = settle_implement(shared, &leaf.as_worker(), failure.as_deref()) {
+                note_log(
+                    &shared.config.data_dir,
+                    &leaf.id,
+                    &format!("settle implement: {err}"),
+                );
+            }
+        }
+    }
     if outcome.is_ok() && launch.role == state::Role::Implement {
-        maybe_auto_review(shared, &launch.id);
+        start_ready_reviews(shared, &launch.id);
     }
     if outcome.is_ok() && launch.role == state::Role::Review {
         settle_review(shared, &launch.id);
+        start_ready_reviews(shared, &launch.id);
     }
     if outcome.is_ok()
         && matches!(
@@ -3264,22 +3551,12 @@ fn finish_worker(
         drive_one_conflict(shared, &launch.id);
     }
     if let Err(err) = outcome {
-        // A group that survived SIGKILL stays leased. fail_implement and a
-        // human release would clear the row without signaling it.
-        if grok::group_still_live(&err) {
-            note_log(
-                &shared.config.data_dir,
-                &launch.id,
-                &format!("{} process group is still live; lease kept", launch.adapter),
-            );
-            return;
-        }
         // A crash after the commit still counts. Local noise is restored first.
         let reason = err.to_string();
         if launch.role == state::Role::Implement {
             match settle_implement(shared, launch, Some(&reason)) {
                 Ok(true) => {
-                    maybe_auto_review(shared, &launch.id);
+                    start_ready_reviews(shared, &launch.id);
                     return;
                 }
                 Ok(false) => return,
@@ -7062,6 +7339,97 @@ mod tests {
     }
 
     #[test]
+    fn one_session_claims_the_ready_leaves_together() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 17);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let shared = Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: false,
+            pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+        };
+        let repo = _rm.0.join("repo");
+        let base = crate::git::init_repo(&repo);
+        let item = {
+            let mut conn = shared.db.lock().unwrap();
+            let item = state::create_item(
+                &mut conn,
+                RawIntake {
+                    source: "cli".into(),
+                    external_id: None,
+                    title: "parallel".into(),
+                    body: "body".into(),
+                    repo: Some(repo.clone()),
+                    target_branch: Some("main".into()),
+                    kind: "code".into(),
+                    drop_reason: None,
+                    link: None,
+                    adapter: Some("grok".into()),
+                    reply_target: None,
+                },
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE items SET state = 'awaiting_implementation', base_sha = ?1 WHERE id = ?2",
+                params![base, item],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, parent_job_id, title, acceptance, state, depth, ord, base_sha, updated_at
+                 ) VALUES
+                    ('j_one', ?1, NULL, 'One', 'first file', 'queued', 1, 0, ?2, '2026-11-25T00:00:00Z'),
+                    ('j_two', ?1, NULL, 'Two', 'second file', 'queued', 1, 1, ?2, '2026-11-25T00:00:00Z'),
+                    ('j_box', ?1, NULL, 'Box', '', 'queued', 1, 2, ?2, '2026-11-25T00:00:00Z'),
+                    ('j_kid', ?1, 'j_box', 'Kid', 'nested file', 'queued', 2, 3, ?2, '2026-11-25T00:00:00Z')",
+                params![item, base],
+            )
+            .unwrap();
+            item
+        };
+        let prepared = claim::claim_and_prepare_at(
+            &shared.db,
+            Target::Job,
+            "j_one",
+            &claim::ClaimInput {
+                role: state::Role::Implement,
+                adapter: Some("grok".into()),
+                worker_id: Some("grok:test".into()),
+                pid: None,
+            },
+            &cfg.data_dir,
+            &cfg.work_root,
+        )
+        .unwrap();
+        let cohort = claim_parallel_leaves(&shared, &prepared);
+        let ids: Vec<_> = cohort.iter().map(|leaf| leaf.id.as_str()).collect();
+        assert_eq!(ids, ["j_two", "j_kid"]);
+        let prompt = std::fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains("in parallel, in this session"), "{prompt}");
+        assert!(prompt.contains("resolves a conflict then"), "{prompt}");
+        assert!(prompt.contains(&format!("keel/{item}/j_one")), "{prompt}");
+        assert!(prompt.contains(&format!("keel/{item}/j_two")), "{prompt}");
+        assert!(prompt.contains(&format!("keel/{item}/j_kid")), "{prompt}");
+        assert!(!prompt.contains("j_box"), "{prompt}");
+        let conn = shared.db.lock().unwrap();
+        let state_of = |id: &str| -> (String, bool) {
+            conn.query_row(
+                "SELECT state, claim_token IS NOT NULL FROM jobs WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(state_of("j_one"), ("implementing".into(), true));
+        assert_eq!(state_of("j_two"), ("implementing".into(), true));
+        assert_eq!(state_of("j_kid"), ("implementing".into(), true));
+        assert_eq!(state_of("j_box"), ("queued".into(), false));
+        assert!(ticket_session_busy(&conn, Target::Job, "j_two").unwrap());
+    }
+
+    #[test]
     fn pull_request_resolver_has_its_own_passes() {
         let _rm = Rm(scratch_dir());
         let cfg = isolated(&_rm.0, 15);
@@ -7171,6 +7539,7 @@ mod tests {
             role: state::Role::Resolve,
             token: "t".into(),
             worktree: Some(work),
+            cohort: Vec::new(),
         };
         let got = resolve_committed(&shared, &launch, Some(&base)).unwrap();
         assert_eq!(got, head);
@@ -7372,6 +7741,7 @@ mod tests {
             role: state::Role::Resolve,
             token: "t".into(),
             worktree: Some(integrate.clone()),
+            cohort: Vec::new(),
         };
         let got = resolve_committed(&shared, &launch, Some(&base)).unwrap();
         assert_eq!(got, head);

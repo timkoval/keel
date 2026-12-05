@@ -63,6 +63,15 @@ pub(crate) struct Launch {
     pub prompt_path: PathBuf,
     /// Set when this card already has a Grok transcript.
     pub resume_session: Option<String>,
+    /// Other leaves this same process implements. Empty for every other role.
+    pub cohort: Vec<CohortMember>,
+}
+
+/// A sibling leaf claimed for the one implement process.
+#[derive(Clone)]
+pub(crate) struct CohortMember {
+    pub id: String,
+    pub token: String,
 }
 
 pub(crate) struct RunDone {
@@ -164,6 +173,9 @@ pub(crate) fn execute(
     if launch.target == Target::Job {
         let mut conn = lock_db(db)?;
         state::set_job_permission_mode(&mut conn, &launch.id, &launch.token, mode)?;
+        for member in &launch.cohort {
+            state::set_job_permission_mode(&mut conn, &member.id, &member.token, mode)?;
+        }
         drop(conn);
     }
     let cwd = launch
@@ -194,27 +206,21 @@ pub(crate) fn execute(
         };
         let recorded = {
             let mut conn = lock_db(db)?;
-            match previous_pid {
-                None => state::attach_process(
-                    &mut conn,
-                    &launch.id,
-                    &launch.token,
-                    pid,
-                    pgid,
-                    &starttime,
-                ),
-                Some(old) => state::replace_attached_process(
-                    &mut conn,
-                    &launch.id,
-                    &launch.token,
-                    old,
-                    pid,
-                    pgid,
-                    &starttime,
-                ),
-            }
+            record_leader(
+                &mut conn,
+                &launch.id,
+                &launch.token,
+                previous_pid,
+                pid,
+                pgid,
+                &starttime,
+            )
         };
         if let Err(err) = recorded {
+            return stop_held(&mut held, err);
+        }
+        if let Err(err) = attach_cohort(db, data_dir, launch, previous_pid, pid, pgid, &starttime)
+        {
             return stop_held(&mut held, err);
         }
         // A dead leader is a failed bind. Kill it, and pick another port only
@@ -240,8 +246,9 @@ pub(crate) fn execute(
                     let flag = Arc::clone(&stop);
                     let id = launch.id.clone();
                     let token = launch.token.clone();
+                    let cohort = launch.cohort.clone();
                     scope.spawn(move || {
-                        heartbeat_loop(db, launch.target, id, token, flag);
+                        heartbeat_loop(db, launch.target, id, token, cohort, flag);
                     });
                     let session = Session {
                         db,
@@ -1110,16 +1117,77 @@ fn heartbeat_loop(
     target: Target,
     id: String,
     token: String,
+    cohort: Vec<CohortMember>,
     stop: Arc<AtomicBool>,
 ) {
     let mut next = Instant::now() + HEARTBEAT_EVERY;
     while !stop.load(Ordering::SeqCst) {
         if Instant::now() >= next {
             let _ = claim::heartbeat(db, target, &id, &token);
+            for member in &cohort {
+                let _ = claim::heartbeat(db, Target::Job, &member.id, &member.token);
+            }
             next = Instant::now() + HEARTBEAT_EVERY;
         }
         thread::sleep(Duration::from_millis(200));
     }
+}
+
+fn record_leader(
+    conn: &mut rusqlite::Connection,
+    id: &str,
+    token: &str,
+    previous_pid: Option<i64>,
+    pid: i64,
+    pgid: i64,
+    starttime: &str,
+) -> Result<()> {
+    match previous_pid {
+        None => state::attach_process(conn, id, token, pid, pgid, starttime),
+        Some(old) => state::replace_attached_process(conn, id, token, old, pid, pgid, starttime),
+    }
+}
+
+/// The same leader owns every leaf. A sibling that is still unsupervised is
+/// released instead of left leased with a null pid. An attached sibling stays:
+/// releasing it would signal the shared process group.
+fn attach_cohort(
+    db: &Mutex<rusqlite::Connection>,
+    data_dir: &Path,
+    launch: &Launch,
+    previous_pid: Option<i64>,
+    pid: i64,
+    pgid: i64,
+    starttime: &str,
+) -> Result<()> {
+    for (index, member) in launch.cohort.iter().enumerate() {
+        let recorded = {
+            let mut conn = lock_db(db)?;
+            record_leader(
+                &mut conn,
+                &member.id,
+                &member.token,
+                previous_pid,
+                pid,
+                pgid,
+                starttime,
+            )
+        };
+        if let Err(err) = recorded {
+            for member in &launch.cohort[index..] {
+                let _ = claim::release_at(
+                    db,
+                    Target::Job,
+                    &member.id,
+                    state::Release::human(),
+                    data_dir,
+                    data_dir,
+                );
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 struct SpawnedProc {
