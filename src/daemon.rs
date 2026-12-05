@@ -2056,15 +2056,40 @@ fn drive_one_conflict(shared: &Arc<Shared>, id: &str) {
     }
 }
 
+/// A local merge and a pull request conflict each get their own three passes.
+/// The floor is the start of the episode now on the card.
+fn resolve_floor(conn: &Connection, id: &str) -> Result<i64> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT conflict_kind FROM items WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    // A pull request episode starts at its own conflict event. A local episode
+    // starts after the previous land, abort, or continue, so passes from the
+    // other kind — which sit before that boundary — do not carry over.
+    let sql = if kind.as_deref() == Some("pr") {
+        "SELECT COALESCE(MAX(id), 0) FROM events
+         WHERE item_id = ?1 AND kind = 'merge_conflict' AND detail = 'pr'"
+    } else {
+        "SELECT COALESCE(MAX(id), 0) FROM events
+         WHERE item_id = ?1 AND kind IN (
+           'awaiting_merge', 'merge', 'merge_abort', 'merge_continue'
+         )"
+    };
+    let floor = conn.query_row(sql, params![id], |row| row.get::<_, i64>(0))?;
+    Ok(floor)
+}
+
 fn resolve_passes(conn: &Connection, id: &str) -> Result<i64> {
+    let floor = resolve_floor(conn, id)?;
     let count = conn.query_row(
         "SELECT COUNT(*) FROM events
          WHERE item_id = ?1 AND kind = 'claim' AND detail = 'resolve'
-           AND id > COALESCE((
-             SELECT MAX(id) FROM events
-             WHERE item_id = ?1 AND kind IN ('awaiting_merge', 'merge', 'merge_abort')
-           ), 0)",
-        params![id],
+           AND id > ?2",
+        params![id, floor],
         |row| row.get::<_, i64>(0),
     )?;
     Ok(count)
@@ -2084,16 +2109,15 @@ fn note_resolve_cap(shared: &Arc<Shared>, id: &str) {
     let Ok(true) = conflict_idle(&conn, id) else {
         return;
     };
+    let Ok(floor) = resolve_floor(&conn, id) else {
+        return;
+    };
     let already = conn
         .query_row(
             "SELECT 1 FROM events
-             WHERE item_id = ?1 AND kind = 'resolve_cap'
-               AND id > COALESCE((
-                 SELECT MAX(id) FROM events
-                 WHERE item_id = ?1 AND kind IN ('awaiting_merge', 'merge', 'merge_abort')
-               ), 0)
+             WHERE item_id = ?1 AND kind = 'resolve_cap' AND id > ?2
              LIMIT 1",
-            params![id],
+            params![id, floor],
             |_| Ok(()),
         )
         .optional();
@@ -3400,7 +3424,7 @@ fn apply_outcome(
 }
 
 fn resolve_committed(
-    _shared: &Shared,
+    shared: &Shared,
     launch: &WorkerLaunch,
     expected_head: Option<&str>,
 ) -> Result<String> {
@@ -3425,10 +3449,29 @@ fn resolve_committed(
     if snap.head == expected {
         return Err(Error::Invalid("integrate HEAD did not move".into()));
     }
-    let branch = format!("keel/{}/integrate", launch.id);
+    let kind_branch = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT conflict_kind, target_branch FROM items WHERE id = ?1",
+            params![launch.id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()?
+    };
+    let (noun, branch) = match kind_branch {
+        Some((Some(kind), Some(target))) if kind == "pr" && !target.is_empty() => {
+            ("pull request", target)
+        }
+        _ => ("integrate", format!("keel/{}/integrate", launch.id)),
+    };
     if snap.branch != branch {
         return Err(Error::Invalid(format!(
-            "integrate worktree is on {}, not {branch}",
+            "{noun} worktree is on {}, not {branch}",
             snap.branch
         )));
     }
@@ -7016,6 +7059,121 @@ mod tests {
         )
         .unwrap();
         assert!(wants_auto_resolve(&conn, "k_loop").unwrap());
+    }
+
+    #[test]
+    fn pull_request_resolver_has_its_own_passes() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 15);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let conn = open(&cfg.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO items (
+                id, title, body, source, state, conflict_kind, target_branch,
+                created_at, updated_at
+             ) VALUES (
+                'k_pr', 'pr', '', 'cli', 'merge_conflict', 'pr', 'feat/room',
+                '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'
+             )",
+            [],
+        )
+        .unwrap();
+        for (at, kind, detail) in [
+            ("2026-11-25T00:00:01Z", "merge_conflict", "integrate"),
+            ("2026-11-25T00:00:02Z", "claim", "resolve"),
+            ("2026-11-25T00:00:03Z", "claim", "resolve"),
+            ("2026-11-25T00:00:04Z", "claim", "resolve"),
+            ("2026-11-25T00:00:05Z", "merge_conflict", "pr"),
+        ] {
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES (?1, 'worker', 'k_pr', ?2, ?3)",
+                params![at, kind, detail],
+            )
+            .unwrap();
+        }
+        assert_eq!(resolve_passes(&conn, "k_pr").unwrap(), 0);
+        assert!(wants_auto_resolve(&conn, "k_pr").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-11-25T00:00:06Z', 'dispatcher', 'k_pr', 'claim', 'resolve'),
+                    ('2026-11-25T00:00:07Z', 'worker', 'k_pr', 'submit_resolve', 'aaa'),
+                    ('2026-11-25T00:00:08Z', 'worker', 'k_pr', 'submit_resolve_review', 'risk')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(resolve_passes(&conn, "k_pr").unwrap(), 1);
+        assert!(wants_auto_resolve(&conn, "k_pr").unwrap());
+        for (at, detail) in [
+            ("2026-11-25T00:00:09Z", "resolve"),
+            ("2026-11-25T00:00:10Z", "resolve"),
+        ] {
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, kind, detail)
+                 VALUES (?1, 'dispatcher', 'k_pr', 'claim', ?2)",
+                params![at, detail],
+            )
+            .unwrap();
+        }
+        assert!(!wants_auto_resolve(&conn, "k_pr").unwrap());
+
+        conn.execute(
+            "UPDATE items SET conflict_kind = NULL, state = 'merge_conflict' WHERE id = 'k_pr'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-11-25T00:00:11Z', 'human', 'k_pr', 'merge_continue', 'abc'),
+                    ('2026-11-25T00:00:12Z', 'daemon', 'k_pr', 'merge_conflict', 'integrate')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(resolve_passes(&conn, "k_pr").unwrap(), 0);
+        assert!(wants_auto_resolve(&conn, "k_pr").unwrap());
+    }
+
+    #[test]
+    fn pull_request_resolver_accepts_the_feature_branch() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 16);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let shared = Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: false,
+            pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+        };
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, state, conflict_kind, target_branch,
+                    created_at, updated_at
+                 ) VALUES (
+                    'k_pr', 'pr', '', 'cli', 'merge_conflict', 'pr', 'feat/room',
+                    '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'
+                 )",
+                [],
+            )
+            .unwrap();
+        }
+        let repo = _rm.0.join("repo");
+        let base = crate::git::init_repo(&repo);
+        let work = cfg.data_dir.join("worktrees").join("k_pr").join("pr");
+        crate::git::add_branch(&repo, &work, "feat/room", &base).unwrap();
+        let head = crate::git::commit_file(&work, "room.txt", b"room\n");
+        let launch = WorkerLaunch {
+            adapter: "grok",
+            target: Target::Item,
+            id: "k_pr".into(),
+            role: state::Role::Resolve,
+            token: "t".into(),
+            worktree: Some(work),
+        };
+        let got = resolve_committed(&shared, &launch, Some(&base)).unwrap();
+        assert_eq!(got, head);
     }
 
     #[test]
