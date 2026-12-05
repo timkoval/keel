@@ -364,6 +364,11 @@ pub(crate) fn merge_local(
     if facts.repo != locked {
         return Err(Error::Invalid("repo changed; retry merge".into()));
     }
+    if facts.conflict_kind.as_deref() == Some("pr") {
+        pr_conflict_mode(db, data_dir, work_root, item_id, &facts, mode)?;
+        let worktree = crate::config::worktree_slot(data_dir, work_root, item_id, "pr");
+        return report(db, item_id, worktree);
+    }
     let branch = integrate_branch(item_id)?;
     let worktree = crate::config::worktree_slot(data_dir, work_root, item_id, "integrate");
     match mode {
@@ -394,6 +399,46 @@ pub(crate) fn merge_local(
         }
     }
     report(db, item_id, worktree)
+}
+
+/// Continue pushes the feature branch and returns the card to `merged`.
+/// Abort drops an unfinished merge in the pull request worktree and returns
+/// to `merged`. Neither path lands integrate or merges the GitHub pull request.
+fn pr_conflict_mode(
+    db: &Mutex<Connection>,
+    data_dir: &Path,
+    work_root: &Path,
+    item_id: &str,
+    facts: &state::MergeFacts,
+    mode: MergeMode,
+) -> Result<()> {
+    let worktree = crate::config::worktree_slot(data_dir, work_root, item_id, "pr");
+    match mode {
+        MergeMode::Abort => {
+            abort_pr_worktree(&facts.repo, &worktree, &facts.target_branch)?;
+            let mut conn = lock_db(db)?;
+            state::merge_abort(&mut conn, item_id)
+        }
+        MergeMode::Continue | MergeMode::AutoContinue => {
+            if base_branch(&facts.target_branch) {
+                return Err(Error::Invalid(format!(
+                    "{} is the pull request base",
+                    facts.target_branch
+                )));
+            }
+            match pr_tree(&facts.repo, &worktree, &facts.target_branch)? {
+                PrTree::Open => Err(Error::Invalid("unmerged paths".into())),
+                PrTree::Ready(sha) => {
+                    push_feature_branch(&facts.repo, &facts.target_branch)?;
+                    let mut conn = lock_db(db)?;
+                    state::merge_continue(&mut conn, item_id, &sha)
+                }
+            }
+        }
+        MergeMode::Plain | MergeMode::Auto => Err(Error::Invalid(
+            "a pull request conflict is not a local leaf merge".into(),
+        )),
+    }
 }
 
 fn throw_integrate(
@@ -1146,6 +1191,199 @@ fn remember_remote(repo: &Path, branch: &str, sha: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) enum PrMergeable {
+    Conflicting,
+    Clear,
+    Unknown,
+    Closed,
+}
+
+#[derive(Debug)]
+pub(crate) enum PrMergeStart {
+    /// `origin/main` is in the feature branch. Nothing for an agent to do.
+    Clean { sha: String },
+    /// The pull request worktree has the merge in progress.
+    Conflict,
+}
+
+#[derive(Debug)]
+pub(crate) enum PrTree {
+    Open,
+    Ready(String),
+}
+
+/// `gh pr view --json mergeable,state`. `OPEN` plus `CONFLICTING` is the only
+/// reason to start a resolver.
+pub(crate) fn classify_pr_view(text: &str) -> Result<PrMergeable> {
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|err| Error::Invalid(format!("gh pr view is not JSON: {err}")))?;
+    let state = value.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if !state.eq_ignore_ascii_case("OPEN") {
+        return Ok(PrMergeable::Closed);
+    }
+    match value
+        .get("mergeable")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+    {
+        "CONFLICTING" => Ok(PrMergeable::Conflicting),
+        "MERGEABLE" => Ok(PrMergeable::Clear),
+        _ => Ok(PrMergeable::Unknown),
+    }
+}
+
+pub(crate) fn pr_mergeable(repo: &Path, url: &str) -> Result<PrMergeable> {
+    if !crate::state::https_url(url) || url.starts_with('-') {
+        return Err(Error::Invalid("pull request url is not https".into()));
+    }
+    let args = pr_args(repo, &["pr", "view", url, "--json", "mergeable,state"])?;
+    let text = gh_text(repo, Path::new("gh"), &args)?;
+    classify_pr_view(&text)
+}
+
+/// Fetch `origin/main` and merge it into `branch` in the `pr` worktree.
+/// The primary checkout is not moved. A clean merge is not pushed here.
+pub(crate) fn begin_pr_merge(
+    data_dir: &Path,
+    work_root: &Path,
+    item_id: &str,
+    repo: &Path,
+    branch: &str,
+) -> Result<PrMergeStart> {
+    if !crate::render::safe_id(item_id) {
+        return Err(Error::Invalid("id is not a path segment".into()));
+    }
+    check_rev(branch)?;
+    if base_branch(branch) {
+        return Err(Error::Invalid(format!("{branch} is the pull request base")));
+    }
+    let _lock = lock_common(repo)?;
+    git_ok(repo, &["fetch", "--no-tags", "origin", "main"])?;
+    rev_parse(repo, "origin/main")?;
+    let worktree = crate::config::worktree_slot(data_dir, work_root, item_id, "pr");
+    ensure_pr_checkout(repo, &worktree, branch)?;
+    if conflicts_open(&worktree)? {
+        return Ok(PrMergeStart::Conflict);
+    }
+    let _ = restore_local_noise(&worktree);
+    let porcelain = git_text(&worktree, &["status", "--porcelain"])?;
+    if tracked_dirty(&porcelain) {
+        return Err(Error::Invalid("pull request worktree is dirty".into()));
+    }
+    match merge_ref(&worktree, "origin/main", false)? {
+        MergeResult::Clean => {
+            let sha = rev_parse(&worktree, "HEAD")?;
+            Ok(PrMergeStart::Clean { sha })
+        }
+        MergeResult::Conflict => Ok(PrMergeStart::Conflict),
+    }
+}
+
+pub(crate) fn pr_tree(repo: &Path, worktree: &Path, branch: &str) -> Result<PrTree> {
+    check_rev(branch)?;
+    let Some(found) = linked_checkout(repo, worktree)? else {
+        return Err(Error::Invalid(format!(
+            "pull request worktree is missing: {}",
+            worktree.display()
+        )));
+    };
+    if found.branch != branch {
+        return Err(Error::Invalid(format!(
+            "pull request worktree is on {}, not {branch}",
+            found.branch
+        )));
+    }
+    if conflicts_open(worktree)? {
+        return Ok(PrTree::Open);
+    }
+    let _ = restore_local_noise(worktree);
+    let porcelain = git_text(worktree, &["status", "--porcelain"])?;
+    if !porcelain.trim().is_empty() {
+        return Ok(PrTree::Open);
+    }
+    Ok(PrTree::Ready(found.head))
+}
+
+pub(crate) fn push_feature_branch(repo: &Path, branch: &str) -> Result<()> {
+    if base_branch(branch) {
+        return Err(Error::Invalid(format!("{branch} is the pull request base")));
+    }
+    push_branch(repo, branch)
+}
+
+/// Drop `MERGE_HEAD` in the pull request worktree. A finished merge commit stays.
+pub(crate) fn abort_pr_worktree(repo: &Path, worktree: &Path, branch: &str) -> Result<()> {
+    check_rev(branch)?;
+    let Some(found) = linked_checkout(repo, worktree)? else {
+        return Ok(());
+    };
+    if found.branch != branch {
+        return Err(Error::Invalid(format!(
+            "pull request worktree is on {}, not {branch}",
+            found.branch
+        )));
+    }
+    if merge_head(worktree)? || unmerged(worktree)? {
+        git_ok(worktree, &["merge", "--abort"])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn first_parent(repo: &Path, sha: &str) -> Result<String> {
+    if !is_sha(sha) {
+        return Err(Error::Invalid("resolve head is not a commit".into()));
+    }
+    let spec = format!("{sha}^");
+    let text = git_text(repo, &["rev-parse", "--verify", &spec])?;
+    let parent = text.trim();
+    if !is_sha(parent) {
+        return Err(Error::Invalid("first parent is not a commit".into()));
+    }
+    Ok(parent.to_string())
+}
+
+fn ensure_pr_checkout(repo: &Path, worktree: &Path, branch: &str) -> Result<()> {
+    if let Some(holding) = worktree_holding(repo, branch)? {
+        let same = same_path(&holding, worktree);
+        if !same {
+            return Err(Error::Invalid(format!(
+                "branch {branch} is checked out at {}",
+                holding.display()
+            )));
+        }
+    }
+    if let Some(found) = linked_checkout(repo, worktree)? {
+        if found.branch != branch {
+            return Err(Error::Invalid(format!(
+                "pull request worktree is on {}, not {branch}",
+                found.branch
+            )));
+        }
+        return Ok(());
+    }
+    if worktree.exists() {
+        return Err(Error::Invalid(format!(
+            "pull request worktree path is not a checkout: {}",
+            worktree.display()
+        )));
+    }
+    if let Some(parent) = worktree.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !branch_exists(repo, branch)? {
+        return Err(Error::Invalid(format!("branch {branch} does not exist")));
+    }
+    add_existing_branch(repo, worktree, branch)
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 /// Push `branch` to `origin` when it is ahead, then open or reuse a pull
 /// request into `main`. `main` and `master` are refused. Nothing is merged.
 pub(crate) fn publish_feature_pr(
@@ -1774,4 +2012,140 @@ pub(crate) fn commit_file(repo: &Path, name: &str, bytes: &[u8]) -> String {
     git_ok(repo, &["add", "--", name]).unwrap();
     git_ok(repo, &["commit", "-m", name]).unwrap();
     rev_parse(repo, "HEAD").unwrap()
+}
+
+#[cfg(test)]
+mod pr_merge_tests {
+    use super::{
+        abort_pr_worktree, begin_pr_merge, classify_pr_view, commit_file, init_repo, snapshot,
+        PrMergeStart, PrMergeable,
+    };
+    use std::path::PathBuf;
+
+    fn scratch() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keel-pr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn remote_repo(root: &std::path::Path) -> PathBuf {
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        super::git_ok(&origin, &["init", "--bare"]).unwrap();
+        let repo = root.join("repo");
+        init_repo(&repo);
+        super::git_ok(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        super::git_ok(&repo, &["push", "origin", "main"]).unwrap();
+        repo
+    }
+
+    #[test]
+    fn classify_pr_view_reads_mergeable() {
+        assert!(matches!(
+            classify_pr_view(r#"{"state":"OPEN","mergeable":"CONFLICTING"}"#).unwrap(),
+            PrMergeable::Conflicting
+        ));
+        assert!(matches!(
+            classify_pr_view(r#"{"state":"OPEN","mergeable":"MERGEABLE"}"#).unwrap(),
+            PrMergeable::Clear
+        ));
+        assert!(matches!(
+            classify_pr_view(r#"{"state":"OPEN","mergeable":"UNKNOWN"}"#).unwrap(),
+            PrMergeable::Unknown
+        ));
+        assert!(matches!(
+            classify_pr_view(r#"{"state":"CLOSED","mergeable":"UNKNOWN"}"#).unwrap(),
+            PrMergeable::Closed
+        ));
+        assert!(classify_pr_view("nope").is_err());
+    }
+
+    #[test]
+    fn a_conflict_stays_in_the_feature_worktree_and_a_clean_merge_pushes() {
+        let root = scratch();
+        let repo = remote_repo(&root);
+        let main = super::rev_parse(&repo, "HEAD").unwrap();
+        super::git_ok(&repo, &["checkout", "-b", "feat"]).unwrap();
+        commit_file(&repo, "a.txt", b"feat\n");
+        super::git_ok(&repo, &["push", "-u", "origin", "feat"]).unwrap();
+        super::git_ok(&repo, &["checkout", "main"]).unwrap();
+        commit_file(&repo, "a.txt", b"main\n");
+        super::git_ok(&repo, &["push", "origin", "main"]).unwrap();
+        assert_eq!(snapshot(&repo).unwrap().branch, "main");
+        assert_eq!(super::rev_parse(&repo, "HEAD").unwrap(), {
+            super::rev_parse(&repo, "main").unwrap()
+        });
+
+        let started = begin_pr_merge(&root, &root, "k_pr", &repo, "feat").unwrap();
+        assert!(matches!(started, PrMergeStart::Conflict));
+        assert_eq!(snapshot(&repo).unwrap().branch, "main");
+        assert_ne!(super::rev_parse(&repo, "main").unwrap(), main);
+        let worktree = root.join("worktrees").join("k_pr").join("pr");
+        let text = std::fs::read_to_string(worktree.join("a.txt")).unwrap();
+        assert!(text.contains("<<<<<<<"), "{text}");
+        let again = begin_pr_merge(&root, &root, "k_pr", &repo, "feat").unwrap();
+        assert!(matches!(again, PrMergeStart::Conflict));
+        abort_pr_worktree(&repo, &worktree, "feat").unwrap();
+        let restored = std::fs::read_to_string(worktree.join("a.txt")).unwrap();
+        assert_eq!(restored, "feat\n");
+        assert_eq!(snapshot(&repo).unwrap().branch, "main");
+
+        let clean_root = scratch();
+        let repo = remote_repo(&clean_root);
+        super::git_ok(&repo, &["checkout", "-b", "feat"]).unwrap();
+        commit_file(&repo, "feat.txt", b"feat\n");
+        super::git_ok(&repo, &["push", "-u", "origin", "feat"]).unwrap();
+        super::git_ok(&repo, &["checkout", "main"]).unwrap();
+        commit_file(&repo, "main.txt", b"main\n");
+        super::git_ok(&repo, &["push", "origin", "main"]).unwrap();
+        let primary = super::rev_parse(&repo, "HEAD").unwrap();
+        let started = begin_pr_merge(&clean_root, &clean_root, "k_clean", &repo, "feat").unwrap();
+        let PrMergeStart::Clean { sha } = started else {
+            panic!("expected a clean merge");
+        };
+        assert_eq!(snapshot(&repo).unwrap().branch, "main");
+        assert_eq!(super::rev_parse(&repo, "HEAD").unwrap(), primary);
+        let tree = clean_root.join("worktrees").join("k_clean").join("pr");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("feat.txt")).unwrap(),
+            "feat\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tree.join("main.txt")).unwrap(),
+            "main\n"
+        );
+        super::push_feature_branch(&repo, "feat").unwrap();
+        assert_eq!(super::rev_parse(&repo, "origin/feat").unwrap(), sha);
+        std::fs::write(tree.join("feat.txt"), b"dirty\n").unwrap();
+        let err = begin_pr_merge(&clean_root, &clean_root, "k_clean", &repo, "feat").unwrap_err();
+        assert!(err.to_string().contains("dirty"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("feat.txt")).unwrap(),
+            "dirty\n"
+        );
+
+        let held = scratch();
+        let repo = remote_repo(&held);
+        super::git_ok(&repo, &["checkout", "-b", "feat"]).unwrap();
+        let err = begin_pr_merge(&held, &held, "k_held", &repo, "feat").unwrap_err();
+        assert!(err.to_string().contains("checked out"), "{err}");
+        assert_eq!(snapshot(&repo).unwrap().branch, "feat");
+        assert!(!held.join("worktrees").join("k_held").join("pr").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&clean_root);
+        let _ = std::fs::remove_dir_all(&held);
+    }
 }

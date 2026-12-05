@@ -151,7 +151,8 @@ pub enum Role {
     Revise,
     Implement,
     Review,
-    /// Resolve conflict markers on the integrate worktree. Not a job.
+    /// Resolve conflict markers. The integrate worktree, or the feature branch
+    /// when the conflict is the open pull request. Not a job.
     Resolve,
     /// Review that resolution. A clean result continues the merge.
     ResolveReview,
@@ -238,6 +239,8 @@ pub struct LeaseStamp {
 pub enum ConflictKind {
     Integrate,
     Primary,
+    /// `origin/main` conflicts with the feature branch after the card is `merged`.
+    Pr,
 }
 
 impl ConflictKind {
@@ -245,6 +248,7 @@ impl ConflictKind {
         match self {
             ConflictKind::Integrate => "integrate",
             ConflictKind::Primary => "primary",
+            ConflictKind::Pr => "pr",
         }
     }
 }
@@ -2584,6 +2588,50 @@ pub fn record_resolve_cap(conn: &mut Connection, item_id: &str, cap: i64) -> Res
     })
 }
 
+/// A merged card whose pull request conflicts. The local land stays recorded.
+/// This does not accept `awaiting_merge`: that path is `mark_merge_conflict`.
+pub fn mark_pr_conflict(conn: &mut Connection, item_id: &str) -> Result<()> {
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.state != ItemState::Merged {
+            return Err(conflict(
+                item.state,
+                "pull request conflict requires merged",
+            ));
+        }
+        if item.claim_token.is_some() {
+            return Err(conflict(item.state, "item is claimed"));
+        }
+        if item.repo.as_deref().unwrap_or("").is_empty()
+            || item.target_branch.as_deref().unwrap_or("").is_empty()
+        {
+            return Err(conflict(item.state, "repo and target_branch must be set"));
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET
+                state = 'merge_conflict',
+                conflict_kind = 'pr',
+                merge_review_json = NULL,
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now, item_id],
+        )?;
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(item_id),
+            None,
+            "merge_conflict",
+            Some(item.state.as_str()),
+            Some(ItemState::MergeConflict.as_str()),
+            Some(ConflictKind::Pr.as_str()),
+        )?;
+        Ok(())
+    })
+}
+
 pub fn mark_merge_conflict(conn: &mut Connection, item_id: &str, kind: ConflictKind) -> Result<()> {
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
@@ -2752,6 +2800,36 @@ pub fn submit_resolve_review(
     })
 }
 
+/// `origin/main` merged cleanly into the feature branch. The card stays `merged`.
+pub fn record_feature_tip(conn: &mut Connection, item_id: &str, sha: &str) -> Result<()> {
+    if sha.is_empty() {
+        return Err(Error::Invalid("merged_sha is empty".into()));
+    }
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.state != ItemState::Merged {
+            return Err(conflict(item.state, "feature tip requires merged"));
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET merged_sha = ?1, updated_at = ?2 WHERE id = ?3",
+            params![sha, now, item_id],
+        )?;
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(item_id),
+            None,
+            "pr_push",
+            Some(item.state.as_str()),
+            Some(ItemState::Merged.as_str()),
+            Some(sha),
+        )?;
+        Ok(())
+    })
+}
+
 pub fn merge_continue(conn: &mut Connection, item_id: &str, merged_sha: &str) -> Result<()> {
     if merged_sha.is_empty() {
         return Err(Error::Invalid("merged_sha is empty".into()));
@@ -2798,7 +2876,39 @@ pub fn merge_abort(conn: &mut Connection, item_id: &str) -> Result<()> {
                 "merge --abort requires merge_conflict",
             ));
         }
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT conflict_kind FROM items WHERE id = ?1",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
         let now = sql_now(tx)?;
+        // A pull request conflict already landed locally. Abort returns there
+        // and keeps the integrate record. It does not reopen the leaf merge.
+        if kind.as_deref() == Some(ConflictKind::Pr.as_str()) {
+            tx.execute(
+                "UPDATE items SET
+                    state = 'merged',
+                    conflict_kind = NULL,
+                    updated_at = ?1
+                 WHERE id = ?2",
+                params![now, item_id],
+            )?;
+            event(
+                tx,
+                &now,
+                HUMAN,
+                Some(item_id),
+                None,
+                "merge_abort",
+                Some(item.state.as_str()),
+                Some(ItemState::Merged.as_str()),
+                Some(ConflictKind::Pr.as_str()),
+            )?;
+            return Ok(());
+        }
         tx.execute(
             "UPDATE items SET
                 state = 'awaiting_merge',
@@ -6085,6 +6195,66 @@ mod tests {
             )
             .unwrap();
         assert!(kind.is_none());
+    }
+
+    #[test]
+    fn pr_conflict_returns_to_merged_and_keeps_the_local_land() {
+        let mut conn = mem();
+        let (id, _) = to_awaiting_merge(&mut conn);
+        let (state, message) = conflict_of(mark_pr_conflict(&mut conn, &id));
+        assert_eq!(state, "awaiting_merge", "{message}");
+        assert!(message.contains("merged"), "{message}");
+        merge_item(&mut conn, &id, "landed").unwrap();
+        conn.execute(
+            "UPDATE items SET integrate_sha = 'int-sha', integrate_ord = 2, repo = '/tmp/repo', target_branch = 'feat' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        mark_pr_conflict(&mut conn, &id).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "merge_conflict");
+        let (kind, integrate, ord, merged): (String, String, i64, String) = conn
+            .query_row(
+                "SELECT conflict_kind, integrate_sha, integrate_ord, merged_sha FROM items WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "pr");
+        assert_eq!(integrate, "int-sha");
+        assert_eq!(ord, 2);
+        assert_eq!(merged, "landed");
+        mark_merge_conflict(&mut conn, &id, ConflictKind::Pr).unwrap();
+        let still: String = conn
+            .query_row(
+                "SELECT integrate_sha FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(still, "int-sha");
+        merge_abort(&mut conn, &id).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "merged");
+        let (integrate, ord, kind, merged): (Option<String>, Option<i64>, Option<String>, String) =
+            conn.query_row(
+                "SELECT integrate_sha, integrate_ord, conflict_kind, merged_sha FROM items WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(integrate.as_deref(), Some("int-sha"));
+        assert_eq!(ord, Some(2));
+        assert!(kind.is_none());
+        assert_eq!(merged, "landed");
+        record_feature_tip(&mut conn, &id, "pushed").unwrap();
+        let tip: String = conn
+            .query_row(
+                "SELECT merged_sha FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tip, "pushed");
+        assert_eq!(item_state(&mut conn, &id), "merged");
     }
 
     #[test]

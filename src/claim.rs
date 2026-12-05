@@ -777,6 +777,7 @@ struct Facts {
     diff_ref: Option<String>,
     latest_note: Option<String>,
     integrate_sha: Option<String>,
+    conflict_kind: Option<String>,
     merge_review_json: Option<String>,
     kind: String,
     plan_json: Option<String>,
@@ -798,6 +799,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 plan_relpath,
                 base_sha,
                 integrate_sha,
+                conflict_kind,
                 merge_review,
                 kind,
                 plan_json,
@@ -805,7 +807,8 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
             ) = conn
                 .query_row(
                     "SELECT repo, target_branch, body, plan_relpath, base_sha, integrate_sha,
-                            merge_review_json, kind, plan_json, reply_target IS NOT NULL
+                            conflict_kind, merge_review_json, kind, plan_json,
+                            reply_target IS NOT NULL
                      FROM items WHERE id = ?1",
                     params![id],
                     |row| {
@@ -817,9 +820,10 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                             row.get::<_, Option<String>>(4)?,
                             row.get::<_, Option<String>>(5)?,
                             row.get::<_, Option<String>>(6)?,
-                            row.get::<_, String>(7)?,
-                            row.get::<_, Option<String>>(8)?,
-                            row.get::<_, bool>(9)?,
+                            row.get::<_, Option<String>>(7)?,
+                            row.get::<_, String>(8)?,
+                            row.get::<_, Option<String>>(9)?,
+                            row.get::<_, bool>(10)?,
                         ))
                     },
                 )
@@ -847,6 +851,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 diff_ref: None,
                 latest_note,
                 integrate_sha,
+                conflict_kind,
                 merge_review_json: merge_review,
                 kind,
                 plan_json,
@@ -895,6 +900,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 open_points,
                 latest_note,
                 integrate_sha: None,
+                conflict_kind: None,
                 merge_review_json: None,
                 kind: "code".into(),
                 plan_json: None,
@@ -1008,20 +1014,21 @@ fn plan_revise_worktree(
     if target != Target::Item || !crate::render::safe_id(id) {
         return Ok(None);
     }
-    let row: Option<(Option<String>, Option<String>)> = conn
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT claim_role, repo FROM items WHERE id = ?1",
+            "SELECT claim_role, repo, conflict_kind FROM items WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((role, repo)) = row else {
+    let Some((role, repo, conflict_kind)) = row else {
         return Ok(None);
     };
     let slot = match role.as_deref() {
         Some("plan") => "plan",
         Some("revise") => "revise",
-        // The integrate checkout itself stays. Only the reviewer's detached copy goes.
+        // The conflict checkout itself stays. Only the reviewer's detached copy goes.
+        Some("resolve_review") if conflict_kind.as_deref() == Some("pr") => "pr-review",
         Some("resolve_review") => "integrate-review",
         _ => return Ok(None),
     };
@@ -1107,7 +1114,7 @@ pub(crate) fn reset_result(data_dir: &Path, id: &str, role: Role) -> Result<Path
     Ok(path)
 }
 
-/// The integrate checkout already exists. Resolve works in it and must not
+/// The conflict checkout already exists. Resolve works in it and must not
 /// delete it. The reviewer gets a detached copy that release removes.
 fn prepare_resolution(
     db: &Mutex<Connection>,
@@ -1120,17 +1127,27 @@ fn prepare_resolution(
         .clone()
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| Error::Invalid("repo is unset".into()))?;
-    let integrate = crate::config::worktree_slot(data_dir, work_root, &facts.item_id, "integrate");
-    let branch = format!("keel/{}/integrate", facts.item_id);
-    let found = git::linked_checkout(&repo, &integrate)?.ok_or_else(|| {
+    let pr = facts.conflict_kind.as_deref() == Some("pr");
+    let slot_name = if pr { "pr" } else { "integrate" };
+    let checkout = crate::config::worktree_slot(data_dir, work_root, &facts.item_id, slot_name);
+    let branch = if pr {
+        facts
+            .target_branch
+            .clone()
+            .filter(|branch| !branch.is_empty())
+            .ok_or_else(|| Error::Invalid("target_branch is unset".into()))?
+    } else {
+        format!("keel/{}/integrate", facts.item_id)
+    };
+    let found = git::linked_checkout(&repo, &checkout)?.ok_or_else(|| {
         Error::Invalid(format!(
-            "integrate worktree is missing: {}",
-            integrate.display()
+            "{slot_name} worktree is missing: {}",
+            checkout.display()
         ))
     })?;
     if found.branch != branch {
         return Err(Error::Invalid(format!(
-            "integrate worktree is on {}, not {branch}",
+            "{slot_name} worktree is on {}, not {branch}",
             found.branch
         )));
     }
@@ -1148,10 +1165,10 @@ fn prepare_resolution(
     let mut truncated = false;
     let mut diff_stat = None;
     let worktree = if facts.role == Role::Resolve {
-        integrate
+        checkout
     } else {
-        let slot =
-            crate::config::worktree_slot(data_dir, work_root, &facts.item_id, "integrate-review");
+        let review_slot = if pr { "pr-review" } else { "integrate-review" };
+        let slot = crate::config::worktree_slot(data_dir, work_root, &facts.item_id, review_slot);
         if git::linked_checkout(&repo, &slot)?.is_some() {
             git::remove_worktree(&repo, &slot)?;
         }
@@ -1160,12 +1177,16 @@ fn prepare_resolution(
         }
         git::add_detached(&repo, &slot, &found.head)?;
         partial.worktree = Some(slot.clone());
-        let anchor = facts
-            .integrate_sha
-            .clone()
-            .filter(|sha| !sha.is_empty())
-            .or_else(|| facts.base_sha.clone())
-            .ok_or_else(|| Error::Invalid("base_sha is unset".into()))?;
+        let anchor = if pr {
+            git::first_parent(&repo, &found.head)?
+        } else {
+            facts
+                .integrate_sha
+                .clone()
+                .filter(|sha| !sha.is_empty())
+                .or_else(|| facts.base_sha.clone())
+                .ok_or_else(|| Error::Invalid("base_sha is unset".into()))?
+        };
         let path = data_dir.join("diffs").join(format!("{}.diff", facts.id));
         partial.diff_path = Some(path.clone());
         let written = write_diff(&repo, &anchor, &found.head, &path)?;
@@ -1757,6 +1778,12 @@ fn build_prompt(
             }
         }
         Role::Resolve => {
+            let pr = facts.conflict_kind.as_deref() == Some("pr");
+            let branch = if pr {
+                facts.target_branch.clone().unwrap_or_default()
+            } else {
+                format!("keel/{}/integrate", facts.item_id)
+            };
             out.push_str("Role: resolve\n");
             if facts.claude {
                 out.push_str(
@@ -1767,25 +1794,41 @@ fn build_prompt(
                     "You are the Grok session for this card. Continue that session. Do not start a new one.\n",
                 );
             }
-            out.push_str(
-                "The integrate worktree is the merge. Finish it yourself. Read both sides of every conflicted file and keep the behavior from both. Do not pick one side and drop the other.\n",
-            );
+            if pr {
+                out.push_str(
+                    "The worktree is the pull request branch with origin/main merged in. Finish that merge. Read both sides of every conflicted file and keep the behavior from both. Do not pick one side and drop the other.\n",
+                );
+            } else {
+                out.push_str(
+                    "The integrate worktree is the merge. Finish it yourself. Read both sides of every conflicted file and keep the behavior from both. Do not pick one side and drop the other.\n",
+                );
+            }
             out.push_str(
                 "Do not leave conflict markers or unmerged paths. git add every path you resolve, then commit the merge on this branch. The worktree must be clean after that commit.\n",
             );
-            out.push_str(
-                "Do not push. Do not touch the primary checkout. Do not merge into the target branch. The daemon lands that branch only after this merge commit is reviewed.\n",
-            );
+            if pr {
+                out.push_str(
+                    "Do not push. Do not touch the primary checkout. Do not merge the GitHub pull request. The daemon pushes this branch after the resolution is reviewed.\n",
+                );
+            } else {
+                out.push_str(
+                    "Do not push. Do not touch the primary checkout. Do not merge into the target branch. The daemon lands that branch only after this merge commit is reviewed.\n",
+                );
+            }
             if facts.claude {
                 out.push_str(
-                    "Do this work yourself in this integrate worktree. Do not spawn a subagent. You write the result JSON and do not merge.\n\n",
+                    "Do this work yourself in this worktree. Do not spawn a subagent. You write the result JSON and do not merge.\n\n",
+                );
+            } else if pr {
+                out.push_str(
+                    "Spawn one subagent whose working directory is this worktree. The subagent resolves and commits. You write the result JSON and do not merge.\n\n",
                 );
             } else {
                 out.push_str(
                     "Spawn one subagent whose working directory is this integrate worktree. The subagent resolves and commits. You write the result JSON and do not merge.\n\n",
                 );
             }
-            out.push_str(&format!("Branch: keel/{}/integrate\n", facts.item_id));
+            out.push_str(&format!("Branch: {branch}\n"));
             if let Some(json) = facts.merge_review_json.as_deref() {
                 out.push_str("Previous resolution review:\n");
                 out.push_str(json);
@@ -1795,6 +1838,12 @@ fn build_prompt(
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
         Role::ResolveReview => {
+            let pr = facts.conflict_kind.as_deref() == Some("pr");
+            let branch = if pr {
+                facts.target_branch.clone().unwrap_or_default()
+            } else {
+                format!("keel/{}/integrate", facts.item_id)
+            };
             out.push_str("Role: resolve review\n");
             out.push_str("Do not edit. Do not git checkout. Read the diff file.\n");
             out.push_str(RESULT_ONLY);
@@ -1807,10 +1856,16 @@ fn build_prompt(
                     "Spawn one new subagent to review this conflict resolution. It must not be the worker that resolved it. You write the result JSON.\n",
                 );
             }
-            out.push_str(
-                "Put anything that still needs a change in findings or residual_risk. If nothing remains to fix, verdict is approve and residual_risk is \"none\". A clean review continues the merge. A finding or a residual risk sends the resolution back. Do not merge.\n\n",
-            );
-            out.push_str(&format!("Branch: keel/{}/integrate\n", facts.item_id));
+            if pr {
+                out.push_str(
+                    "Put anything that still needs a change in findings or residual_risk. If nothing remains to fix, verdict is approve and residual_risk is \"none\". A clean review pushes this pull request branch. It does not merge the GitHub pull request. A finding or a residual risk sends the resolution back. Do not merge.\n\n",
+                );
+            } else {
+                out.push_str(
+                    "Put anything that still needs a change in findings or residual_risk. If nothing remains to fix, verdict is approve and residual_risk is \"none\". A clean review continues the merge. A finding or a residual risk sends the resolution back. Do not merge.\n\n",
+                );
+            }
+            out.push_str(&format!("Branch: {branch}\n"));
             match diff_path {
                 Some(path) => out.push_str(&format!("Diff file: {}\n", path.display())),
                 None => out.push_str("Diff file: unset\n"),
@@ -2668,15 +2723,16 @@ mod tests {
         assert_eq!(tree.branch, branch);
         assert_eq!(tree.head, accepted);
         let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
-        assert!(prompt.contains(&format!("base_sha: {accepted}")), "{prompt}");
+        assert!(
+            prompt.contains(&format!("base_sha: {accepted}")),
+            "{prompt}"
+        );
         let stored: String = db
             .lock()
             .unwrap()
-            .query_row(
-                "SELECT base_sha FROM jobs WHERE id = 'j_next'",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT base_sha FROM jobs WHERE id = 'j_next'", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(stored, accepted);
 
@@ -2740,7 +2796,14 @@ mod tests {
         let own_branch = format!("keel/{item}/j_own");
         let parked = format!("keel/{item}/j_parked");
         std::process::Command::new("git")
-            .args(["-C", repo.to_str().unwrap(), "checkout", "-b", "side", &base])
+            .args([
+                "-C",
+                repo.to_str().unwrap(),
+                "checkout",
+                "-b",
+                "side",
+                &base,
+            ])
             .status()
             .unwrap();
         let own = git::commit_file(&repo, "own.txt", b"own\n");
@@ -2786,11 +2849,9 @@ mod tests {
         let own_base: String = db
             .lock()
             .unwrap()
-            .query_row(
-                "SELECT base_sha FROM jobs WHERE id = 'j_own'",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT base_sha FROM jobs WHERE id = 'j_own'", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(own_base, base);
         release(&db, Target::Job, "j_own", Release::human(), &root).unwrap();
@@ -2932,6 +2993,122 @@ mod tests {
         assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), primary);
         assert_eq!(again.snapshot.expect("snapshot").head, primary);
         assert!(git::branch_exists(&repo, &branch).unwrap());
+    }
+
+    #[test]
+    fn pr_resolve_uses_the_feature_worktree_and_reviews_that_merge() {
+        let root = scratch_dir();
+        let origin = root.join("origin.git");
+        fs::create_dir_all(&origin).unwrap();
+        let repo = root.join("repo");
+        git::init_repo(&repo);
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        let bare = std::process::Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&origin)
+            .status()
+            .unwrap();
+        assert!(bare.success());
+        git(&["remote", "add", "origin", origin.to_str().unwrap()]);
+        git(&["push", "origin", "main"]);
+        git(&["checkout", "-b", "feat"]);
+        git::commit_file(&repo, "a.txt", b"feat\n");
+        git(&["push", "-u", "origin", "feat"]);
+        git(&["checkout", "main"]);
+        git::commit_file(&repo, "a.txt", b"main\n");
+        git(&["push", "origin", "main"]);
+        let primary = git::rev_parse(&repo, "HEAD").unwrap();
+
+        let db = Mutex::new(open_in_memory().unwrap());
+        let mut raw = intake();
+        raw.repo = Some(repo.clone());
+        raw.target_branch = Some("feat".into());
+        let id = {
+            let mut conn = db.lock().unwrap();
+            state::create_item(&mut conn, raw).unwrap()
+        };
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE items SET state = 'merged', merged_sha = 'landed', base_sha = ?1, pr_url = 'https://github.com/example/repo/pull/1' WHERE id = ?2",
+                params![primary, id],
+            )
+            .unwrap();
+        }
+        let started = git::begin_pr_merge(&root, &root, &id, &repo, "feat").unwrap();
+        assert!(matches!(started, git::PrMergeStart::Conflict));
+        {
+            let mut conn = db.lock().unwrap();
+            state::mark_pr_conflict(&mut conn, &id).unwrap();
+        }
+        let resolve = ClaimInput {
+            role: Role::Resolve,
+            adapter: Some("cli".into()),
+            worker_id: Some("grok:fix".into()),
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &resolve, &root).unwrap();
+        let worktree = prepared.worktree.expect("worktree");
+        assert!(
+            worktree.ends_with(format!("worktrees/{id}/pr")),
+            "{}",
+            worktree.display()
+        );
+        assert!(!root.join("worktrees").join(&id).join("integrate").exists());
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains("origin/main merged in"), "{prompt}");
+        assert!(
+            prompt.contains("Do not merge the GitHub pull request"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Branch: feat\n"), "{prompt}");
+        assert!(!prompt.contains("integrate worktree"), "{prompt}");
+        assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), primary);
+        assert_eq!(git::snapshot(&repo).unwrap().branch, "main");
+        release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+        assert!(worktree.is_dir());
+
+        fs::write(worktree.join("a.txt"), "both\n").unwrap();
+        let add = std::process::Command::new("git")
+            .current_dir(&worktree)
+            .args(["add", "--", "a.txt"])
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let commit = std::process::Command::new("git")
+            .current_dir(&worktree)
+            .args(["commit", "--no-edit"])
+            .status()
+            .unwrap();
+        assert!(commit.success());
+        let review = ClaimInput {
+            role: Role::ResolveReview,
+            adapter: Some("cli".into()),
+            worker_id: Some("grok:rev".into()),
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &review, &root).unwrap();
+        let diff = fs::read_to_string(prepared.diff_path.expect("diff")).unwrap();
+        assert!(diff.contains("both"), "{diff}");
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(
+            prompt.contains("does not merge the GitHub pull request"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Branch: feat\n"), "{prompt}");
+        assert_eq!(git::snapshot(&repo).unwrap().branch, "main");
+        release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+        assert!(worktree.is_dir());
+        assert!(!root.join("worktrees").join(&id).join("pr-review").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
