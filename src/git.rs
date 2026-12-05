@@ -94,6 +94,22 @@ pub(crate) fn add_existing_branch(repo: &Path, dest: &Path, branch: &str) -> Res
     Ok(())
 }
 
+/// Point `branch` at `rev`. The branch must not be checked out.
+pub(crate) fn update_branch(repo: &Path, branch: &str, rev: &str) -> Result<()> {
+    check_rev(branch)?;
+    check_rev(rev)?;
+    let spec = format!("refs/heads/{branch}");
+    git_ok(repo, &["update-ref", &spec, rev])?;
+    Ok(())
+}
+
+/// Fast-forward the checkout at `worktree` to `rev`. Refuses a non-fast-forward.
+pub(crate) fn merge_ff_only(worktree: &Path, rev: &str) -> Result<()> {
+    check_rev(rev)?;
+    git_ok(worktree, &["merge", "--ff-only", rev])?;
+    Ok(())
+}
+
 pub(crate) fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
     check_rev(branch)?;
     let spec = format!("refs/heads/{branch}");

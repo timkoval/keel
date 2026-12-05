@@ -124,7 +124,7 @@ pub(crate) fn claim_and_prepare_at(
         Target::Item => state::claim_item(&mut conn, id, spec)?,
         Target::Job => state::claim_job(&mut conn, id, spec)?,
     };
-    let facts = match load_facts(&conn, target, id, claim) {
+    let mut facts = match load_facts(&conn, target, id, claim) {
         Ok(mut facts) => {
             facts.claude = input.adapter.as_deref() == Some("claude");
             facts
@@ -136,7 +136,7 @@ pub(crate) fn claim_and_prepare_at(
     };
     drop(conn);
 
-    match prepare_workspace(db, data_dir, work_root, &facts) {
+    match prepare_workspace(db, data_dir, work_root, &mut facts) {
         Ok(prepared) => Ok(prepared),
         Err(err) => {
             if let Err(clear_err) = undo_claim_locked(db, target, id) {
@@ -1201,7 +1201,7 @@ fn prepare_workspace(
     db: &Mutex<Connection>,
     data_dir: &Path,
     work_root: &Path,
-    facts: &Facts,
+    facts: &mut Facts,
 ) -> Result<Prepared> {
     if !crate::render::safe_id(&facts.id) || !crate::render::safe_id(&facts.item_id) {
         return Err(Error::Invalid("id is not a path segment".into()));
@@ -1274,7 +1274,7 @@ fn prepare_workspace(
             place_worktree(&mut partial, &repo, &worktree, facts.role, "", &head)?;
         }
         Role::Implement => {
-            let base = required_sha(facts.base_sha.as_deref(), "base_sha")?;
+            let base = adopt_accepted_base(db, &repo, &worktree, facts)?;
             let branch = job_branch(&facts.item_id, &facts.id);
             place_worktree(&mut partial, &repo, &worktree, facts.role, &branch, &base)?;
         }
@@ -1401,6 +1401,87 @@ fn place_worktree(
         Role::Resolve | Role::ResolveReview | Role::Prepare | Role::Apply => {
             return Err(Error::Invalid("resolve uses the integrate worktree".into()));
         }
+    }
+    Ok(())
+}
+
+/// A later leaf starts at the latest earlier accepted commit when that commit
+/// fast-forwards the approved base. The review diff then starts there too.
+/// A branch that already has its own commits is left where it is. A checkout
+/// that is still at the base moves forward only when it is clean.
+fn adopt_accepted_base(
+    db: &Mutex<Connection>,
+    repo: &Path,
+    worktree: &Path,
+    facts: &mut Facts,
+) -> Result<String> {
+    let base = required_sha(facts.base_sha.as_deref(), "base_sha")?.to_string();
+    let Some(tip) = earlier_accepted_tip(db, repo, &facts.item_id, &facts.id, &base)? else {
+        return Ok(base);
+    };
+    let branch = job_branch(&facts.item_id, &facts.id);
+    if git::branch_exists(repo, &branch)? {
+        let head = git::rev_parse(repo, &branch)?;
+        if git::is_ancestor(repo, &tip, &head)? {
+            store_job_base(db, &facts.id, &facts.claim.token, &tip)?;
+            facts.base_sha = Some(tip.clone());
+            return Ok(tip);
+        }
+        if head != base {
+            return Ok(base);
+        }
+        match git::linked_checkout(repo, worktree)? {
+            Some(found) if found.branch == branch && found.head == head => {
+                if !git::snapshot(worktree)?.porcelain.trim().is_empty() {
+                    return Ok(base);
+                }
+                git::merge_ff_only(worktree, &tip)?;
+            }
+            Some(_) => return Ok(base),
+            None => git::update_branch(repo, &branch, &tip)?,
+        }
+    }
+    store_job_base(db, &facts.id, &facts.claim.token, &tip)?;
+    facts.base_sha = Some(tip.clone());
+    Ok(tip)
+}
+
+fn earlier_accepted_tip(
+    db: &Mutex<Connection>,
+    repo: &Path,
+    item_id: &str,
+    job_id: &str,
+    base: &str,
+) -> Result<Option<String>> {
+    let shas = {
+        let conn = lock_db(db)?;
+        let mut stmt = conn.prepare(
+            "SELECT j.diff_ref FROM jobs j
+             WHERE j.item_id = ?1 AND j.id != ?2 AND j.state = 'accepted'
+               AND j.ord < (SELECT ord FROM jobs WHERE id = ?2)
+               AND j.diff_ref IS NOT NULL AND j.diff_ref != ''
+               AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = j.id)
+             ORDER BY j.ord DESC",
+        )?;
+        let rows = stmt.query_map(params![item_id, job_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    for sha in shas {
+        if sha != base && git::is_ancestor(repo, base, &sha)? {
+            return Ok(Some(sha));
+        }
+    }
+    Ok(None)
+}
+
+fn store_job_base(db: &Mutex<Connection>, job_id: &str, token: &str, sha: &str) -> Result<()> {
+    let conn = lock_db(db)?;
+    let updated = conn.execute(
+        "UPDATE jobs SET base_sha = ?1 WHERE id = ?2 AND claim_token = ?3",
+        params![sha, job_id, token],
+    )?;
+    if updated != 1 {
+        return Err(Error::Invalid("job base was not recorded".into()));
     }
     Ok(())
 }
@@ -2537,6 +2618,204 @@ mod tests {
         assert!(prompt.contains(&diff_ref), "{prompt}");
         assert!(prompt.contains(&diff_path.display().to_string()));
         assert!(!prompt.contains("truncated"), "{prompt}");
+    }
+
+    #[test]
+    fn later_leaf_starts_at_an_accepted_fast_forward_and_review_starts_there() {
+        let root = scratch_dir();
+        let repo = root.join("repo");
+        let base = git::init_repo(&repo);
+        let accepted = git::commit_file(&repo, "accepted.txt", b"accepted\n");
+        let primary = git::rev_parse(&repo, "HEAD").unwrap();
+        let db = Mutex::new(open_in_memory().unwrap());
+        let mut raw = intake();
+        raw.repo = Some(repo.clone());
+        raw.target_branch = Some("main".into());
+        let item = {
+            let mut conn = db.lock().unwrap();
+            state::create_item(&mut conn, raw).unwrap()
+        };
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE items SET state = 'implementing', base_sha = ?1 WHERE id = ?2",
+                params![base, item],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, title, acceptance, state, depth, ord, base_sha, diff_ref, updated_at
+                 ) VALUES
+                 ('j_done', ?1, 'Done', '', 'accepted', 1, 0, ?2, ?3, '2026-11-25T00:00:00Z'),
+                 ('j_next', ?1, 'Next', '', 'queued', 1, 1, ?2, NULL, '2026-11-25T00:00:00Z'),
+                 ('j_old', ?1, 'Old', '', 'accepted', 1, 2, ?2, ?4, '2026-11-25T00:00:00Z'),
+                 ('j_after', ?1, 'After', '', 'queued', 1, 3, ?3, NULL, '2026-11-25T00:00:00Z')",
+                params![item, base, accepted, base],
+            )
+            .unwrap();
+        }
+        let implement = ClaimInput {
+            role: Role::Implement,
+            adapter: Some("fake".into()),
+            worker_id: Some("fake:impl".into()),
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Job, "j_next", &implement, &root).unwrap();
+        assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), primary);
+        let branch = format!("keel/{item}/j_next");
+        let worktree = prepared.worktree.expect("worktree");
+        let tree = git::snapshot(&worktree).unwrap();
+        assert_eq!(tree.branch, branch);
+        assert_eq!(tree.head, accepted);
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains(&format!("base_sha: {accepted}")), "{prompt}");
+        let stored: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT base_sha FROM jobs WHERE id = 'j_next'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, accepted);
+
+        let own = git::commit_file(&worktree, "own.txt", b"own\n");
+        release(&db, Target::Job, "j_next", Release::human(), &root).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET state = 'ready_for_review', diff_ref = ?1 WHERE id = 'j_next'",
+                params![own],
+            )
+            .unwrap();
+        }
+        let review = ClaimInput {
+            role: Role::Review,
+            adapter: Some("fake".into()),
+            worker_id: Some("fake:rev".into()),
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Job, "j_next", &review, &root).unwrap();
+        assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), primary);
+        let review_tree = git::snapshot(prepared.worktree.as_ref().unwrap()).unwrap();
+        assert_eq!(review_tree.head, accepted);
+        let diff = fs::read_to_string(prepared.diff_path.expect("diff")).unwrap();
+        assert!(diff.contains("own.txt"), "{diff}");
+        assert!(!diff.contains("accepted.txt"), "{diff}");
+
+        // An accepted commit that is not a descendant of this leaf's base is ignored.
+        let prepared = claim_and_prepare(&db, Target::Job, "j_after", &implement, &root).unwrap();
+        let after = git::snapshot(prepared.worktree.as_ref().unwrap()).unwrap();
+        assert_eq!(after.head, accepted);
+        let after_base: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT base_sha FROM jobs WHERE id = 'j_after'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_base, accepted);
+        release(&db, Target::Job, "j_after", Release::human(), &root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_existing_leaf_branch_keeps_its_own_commits_and_a_clean_base_moves() {
+        let root = scratch_dir();
+        let repo = root.join("repo");
+        let base = git::init_repo(&repo);
+        let accepted = git::commit_file(&repo, "accepted.txt", b"accepted\n");
+        let primary = git::rev_parse(&repo, "HEAD").unwrap();
+        let db = Mutex::new(open_in_memory().unwrap());
+        let mut raw = intake();
+        raw.repo = Some(repo.clone());
+        raw.target_branch = Some("main".into());
+        let item = {
+            let mut conn = db.lock().unwrap();
+            state::create_item(&mut conn, raw).unwrap()
+        };
+        let own_branch = format!("keel/{item}/j_own");
+        let parked = format!("keel/{item}/j_parked");
+        std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "checkout", "-b", "side", &base])
+            .status()
+            .unwrap();
+        let own = git::commit_file(&repo, "own.txt", b"own\n");
+        std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "checkout", "main"])
+            .status()
+            .unwrap();
+        git::update_branch(&repo, &own_branch, &own).unwrap();
+        git::update_branch(&repo, &parked, &base).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE items SET state = 'implementing', base_sha = ?1 WHERE id = ?2",
+                params![base, item],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, title, acceptance, state, depth, ord, base_sha, diff_ref, branch, updated_at
+                 ) VALUES
+                 ('j_done', ?1, 'Done', '', 'accepted', 1, 0, ?2, ?3, NULL, '2026-11-25T00:00:00Z'),
+                 ('j_own', ?1, 'Own', '', 'queued', 1, 1, ?2, NULL, ?4, '2026-11-25T00:00:00Z'),
+                 ('j_parked', ?1, 'Parked', '', 'queued', 1, 2, ?2, NULL, ?5, '2026-11-25T00:00:00Z')",
+                params![item, base, accepted, own_branch, parked],
+            )
+            .unwrap();
+        }
+        let implement = ClaimInput {
+            role: Role::Implement,
+            adapter: Some("fake".into()),
+            worker_id: Some("fake:impl".into()),
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Job, "j_own", &implement, &root).unwrap();
+        assert_eq!(git::rev_parse(&repo, &own_branch).unwrap(), own);
+        assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), primary);
+        assert_eq!(
+            git::snapshot(prepared.worktree.as_ref().unwrap())
+                .unwrap()
+                .head,
+            own
+        );
+        let own_base: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT base_sha FROM jobs WHERE id = 'j_own'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(own_base, base);
+        release(&db, Target::Job, "j_own", Release::human(), &root).unwrap();
+
+        let prepared = claim_and_prepare(&db, Target::Job, "j_parked", &implement, &root).unwrap();
+        assert_eq!(git::rev_parse(&repo, &parked).unwrap(), accepted);
+        assert_eq!(git::rev_parse(&repo, "HEAD").unwrap(), primary);
+        assert_eq!(
+            git::snapshot(prepared.worktree.as_ref().unwrap())
+                .unwrap()
+                .head,
+            accepted
+        );
+        let parked_base: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT base_sha FROM jobs WHERE id = 'j_parked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(parked_base, accepted);
+        release(&db, Target::Job, "j_parked", Release::human(), &root).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
