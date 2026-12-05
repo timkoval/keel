@@ -588,8 +588,8 @@ fn resolve_response(shared: &Shared, id: Option<&str>) -> Response {
 }
 
 /// The document port serves pages. The only writes are the board's comment,
-/// approve, apply, reject, inbox, and reply forms. Tailscale Serve forwards
-/// the whole port, so nothing else on it accepts a POST.
+/// approve, apply, reject, resolve-pr, inbox, and reply forms. Tailscale
+/// Serve forwards the whole port, so nothing else on it accepts a POST.
 fn route_tcp(req: &Request, shared: &Arc<Shared>) -> Response {
     if req.method == "POST" {
         return route_board_post(req, shared);
@@ -611,7 +611,7 @@ fn route_tcp(req: &Request, shared: &Arc<Shared>) -> Response {
     }
 }
 
-/// `/i/<id>/note` and `/i/<id>/approve` from the board page. Nothing else.
+/// `/i/<id>/note`, `/i/<id>/approve`, and `/i/<id>/resolve-pr` from the board page.
 fn board_post_route(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("/i/")?;
     let mut parts = rest.split('/');
@@ -620,7 +620,10 @@ fn board_post_route(path: &str) -> Option<(&str, &str)> {
     if parts.next().is_some() || !render::safe_id(id) {
         return None;
     }
-    if !matches!(action, "note" | "approve" | "apply" | "reject" | "reply") {
+    if !matches!(
+        action,
+        "note" | "approve" | "apply" | "reject" | "reply" | "resolve-pr"
+    ) {
         return None;
     }
     Some((id, action))
@@ -702,6 +705,7 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
         "apply" => board_apply(shared, id),
         "reject" => board_reject(shared, id, req),
         "reply" => board_reply(shared, id, req),
+        "resolve-pr" => board_resolve_pr(shared, id),
         _ => method_not_allowed("GET"),
     }
 }
@@ -894,6 +898,149 @@ fn board_approve(shared: &Arc<Shared>, id: &str) -> Response {
     }
     maybe_auto_implement_item(shared, id);
     see_other("/board")
+}
+
+/// Merge `origin/main` into the feature branch of a merged card. A clean merge
+/// is pushed. A conflict starts the same resolve worker. The GitHub pull
+/// request is not merged. Nothing here runs from the sweep.
+fn board_resolve_pr(shared: &Arc<Shared>, id: &str) -> Response {
+    let loaded = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match conn.query_row(
+            "SELECT state, repo, target_branch, pr_url, claim_token IS NOT NULL
+             FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    row.get::<_, bool>(4)?,
+                ))
+            },
+        ) {
+            Ok(row) => Ok(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(id.to_string())),
+            Err(err) => Err(Error::Sqlite(err)),
+        }
+    };
+    let (state_name, repo, branch, pr_url, claimed) = match loaded {
+        Ok(row) => row,
+        Err(err) => return board_fail(err),
+    };
+    if state_name != "merged" {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "pull request conflict requires merged".into(),
+        });
+    }
+    if claimed {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "item is claimed".into(),
+        });
+    }
+    if repo.is_empty() || branch.is_empty() {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "repo and target_branch must be set".into(),
+        });
+    }
+    if !state::https_url(&pr_url) {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "pull request url is not https".into(),
+        });
+    }
+    if crate::git::base_branch(&branch) {
+        return board_fail(Error::Invalid(format!("{branch} is the pull request base")));
+    }
+    let busy = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match conn
+            .query_row(
+                "SELECT 1 FROM items
+                 WHERE repo = ?1 AND id != ?2
+                   AND (state = 'merge_conflict' OR claim_role IN ('resolve', 'resolve_review'))
+                 LIMIT 1",
+                params![repo, id],
+                |_| Ok(()),
+            )
+            .optional()
+        {
+            Ok(found) => found.is_some(),
+            Err(err) => return board_fail(Error::Sqlite(err)),
+        }
+    };
+    if busy {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "another card in this repo is already resolving a merge".into(),
+        });
+    }
+    let repo_path = std::path::PathBuf::from(&repo);
+    match crate::git::pr_mergeable(&repo_path, &pr_url) {
+        Ok(crate::git::PrMergeable::Conflicting) => {}
+        Ok(crate::git::PrMergeable::Clear) => {
+            return board_message(409, "This pull request has no conflicts.");
+        }
+        Ok(crate::git::PrMergeable::Unknown) => {
+            return board_message(
+                409,
+                "GitHub has not said whether this pull request conflicts.",
+            );
+        }
+        Ok(crate::git::PrMergeable::Closed) => {
+            return board_message(409, "This pull request is not open.");
+        }
+        Err(err) => return board_fail(err),
+    }
+    let started = match crate::git::begin_pr_merge(
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        id,
+        &repo_path,
+        &branch,
+    ) {
+        Ok(started) => started,
+        Err(err) => return board_fail(err),
+    };
+    match started {
+        crate::git::PrMergeStart::Clean { sha } => {
+            if let Err(err) = crate::git::push_feature_branch(&repo_path, &branch) {
+                return board_fail(err);
+            }
+            let mut conn = match lock_db(&shared.db) {
+                Ok(conn) => conn,
+                Err(err) => return board_fail(err),
+            };
+            if let Err(err) = state::record_feature_tip(&mut conn, id, &sha) {
+                return board_fail(err);
+            }
+            see_other("/board")
+        }
+        crate::git::PrMergeStart::Conflict => {
+            let marked = {
+                let mut conn = match lock_db(&shared.db) {
+                    Ok(conn) => conn,
+                    Err(err) => return board_fail(err),
+                };
+                state::mark_pr_conflict(&mut conn, id)
+            };
+            if let Err(err) = marked {
+                return board_fail(err);
+            }
+            launch_resolve(shared, id, state::Role::Resolve);
+            see_other("/board")
+        }
+    }
 }
 
 fn board_accept(shared: &Shared, item_id: &str, job_id: &str) -> Response {
@@ -1895,7 +2042,9 @@ fn drive_one_conflict(shared: &Arc<Shared>, id: &str) {
         ConflictStep::Continue => {
             // A clean review does not mean the merge commit exists. Unmerged
             // paths stay with the fixer. The daemon does not retry git merge.
-            if integrate_still_open(shared, id) {
+            if pr_conflict(shared, id) {
+                continue_pr_resolution(shared, id);
+            } else if integrate_still_open(shared, id) {
                 hand_merge_to_fixer(shared, id);
             } else {
                 continue_resolution(shared, id);
@@ -1993,6 +2142,61 @@ fn conflict_step(conn: &Connection, id: &str) -> Result<ConflictStep> {
         return Ok(ConflictStep::Resolve);
     }
     Ok(ConflictStep::Wait)
+}
+
+fn pr_conflict(shared: &Shared, id: &str) -> bool {
+    let Ok(conn) = lock_db(&shared.db) else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT conflict_kind FROM items WHERE id = ?1 AND state = 'merge_conflict'",
+        params![id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+    .as_deref()
+        == Some("pr")
+}
+
+/// Push the feature branch after a clean resolution review. An open merge goes
+/// back to the fixer. This does not merge the GitHub pull request.
+fn continue_pr_resolution(shared: &Arc<Shared>, id: &str) {
+    match crate::git::merge_local(
+        &shared.db,
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        id,
+        crate::git::MergeMode::AutoContinue,
+    ) {
+        Ok(_) => {}
+        Err(err) => {
+            let message = err.to_string();
+            note_log(
+                &shared.config.data_dir,
+                id,
+                &format!("pull request merge: {message}"),
+            );
+            if message.contains("unmerged paths") {
+                let Ok(mut conn) = lock_db(&shared.db) else {
+                    return;
+                };
+                if let Err(err) = state::mark_merge_conflict(&mut conn, id, state::ConflictKind::Pr)
+                {
+                    note_log(
+                        &shared.config.data_dir,
+                        id,
+                        &format!("pull request merge: {err}"),
+                    );
+                    return;
+                }
+                drop(conn);
+                launch_resolve(shared, id, state::Role::Resolve);
+            }
+        }
+    }
 }
 
 fn continue_resolution(shared: &Arc<Shared>, id: &str) {
@@ -3582,7 +3786,7 @@ fn board_response(shared: &Shared) -> Response {
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     let mut stmt = conn.prepare(
         "SELECT id, title, state, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason,
-                summary
+                summary, conflict_kind
              FROM items ORDER BY updated_at, id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -3597,6 +3801,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             row.get::<_, Option<String>>(7)?,
             row.get::<_, Option<String>>(8)?,
             row.get::<_, String>(9)?,
+            row.get::<_, Option<String>>(10)?,
         ))
     })?;
     let mut items = Vec::new();
@@ -3612,6 +3817,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             link,
             drop_reason,
             summary,
+            conflict_kind,
         ) = row?;
         if !render::safe_id(&id) {
             continue;
@@ -3623,8 +3829,13 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
         };
         // Merge keeps this checkout on disk. There is no path column to migrate.
         let integrate_worktree = if state_name == "merge_conflict" {
+            let slot = if conflict_kind.as_deref() == Some("pr") {
+                "pr"
+            } else {
+                "integrate"
+            };
             Some(
-                crate::config::worktree_slot(&config.data_dir, &config.work_root, &id, "integrate")
+                crate::config::worktree_slot(&config.data_dir, &config.work_root, &id, slot)
                     .display()
                     .to_string(),
             )

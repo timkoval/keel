@@ -151,7 +151,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
    If git stops, the item is `merge_conflict` and the primary checkout is left as it was. Only then does the daemon send the card's Grok session into the integrate worktree. That fixer reads both sides, keeps both behaviors, and commits the merge itself. The daemon does not retry a merge that still has unmerged paths. A different worker then reviews that commit. A clean review of a clean tree continues with the next leaf, and then into the target branch. A finding, a residual risk, or a tree that is still conflicted sends the merge back to the fixer. The daemon starts that fixer at most three times for one conflict. The third commit can still be reviewed. After that it stops, so the loop cannot keep spending a session. `keel merge ID --abort` starts the count over. A fixer or a reviewer that dies is not started again, and that conflict holds other merges of the same repo until you `keel merge ID --continue` or `keel merge ID --abort`. Another repo keeps merging.
 
-   You can still fix the integrate worktree yourself and run `keel merge ID --continue`. `keel merge ID --abort` returns the item to `awaiting_merge` and drops the integrate worktree. The daemon then tries the merge again. Abort does not change the target branch or the job branches.
+   You can still fix the integrate worktree yourself and run `keel merge ID --continue`. `keel merge ID --abort` returns the item to `awaiting_merge` and drops the integrate worktree. The daemon then tries the merge again. Abort does not change the target branch or the job branches. On a pull request conflict, `--continue` pushes the feature branch and returns the card to `merged`, and `--abort` returns it to `merged` without pushing. Neither merges the GitHub pull request.
 
 `keel drop ID` leaves the queue. `--force` is required while an agent is holding the item, and it stops a Keel-spawned process group. It does not signal an external claim.
 
@@ -169,6 +169,8 @@ When every leaf is accepted, Keel merges those job branches, in order, into the 
 
 The daemon then pushes that feature branch and opens one pull request into `main`. Cards that share a feature branch share that one request. The link is on the board card, next to plan, and on the item card. `main` and `master` are not pushed. Keel does not merge the pull request. You do that on GitHub.
 
+A merged card with that link has a resolve conflicts button. It merges `origin/main` into the feature branch. A clean merge is pushed and no agent starts. A conflict uses the same fixer and resolution review, then the daemon pushes the branch. The GitHub pull request stays open.
+
 ## What the states mean
 
 Item states, in the order the board shows them:
@@ -183,8 +185,8 @@ Item states, in the order the board shows them:
 | `awaiting_implementation` | The daemon starts each queued leaf |
 | `implementing` | Wait for the leaves to be accepted |
 | `awaiting_merge` | Wait. The daemon merges when the checkout is clean and on the branch |
-| `merge_conflict` | Wait for the resolution review, or fix the integrate worktree yourself |
-| `merged` | The job branches are on the feature branch. The pull request into `main` is still open until you merge it |
+| `merge_conflict` | Wait for the resolution review, or fix the integrate worktree yourself. A pull request conflict uses the feature-branch worktree instead |
+| `merged` | The job branches are on the feature branch. The pull request into `main` stays open until you merge it. resolve conflicts updates that branch when the pull request conflicts |
 | `preparing` | An ops item. The prepare run is showing the change and has not applied it |
 | `awaiting_approval` | Read the dry-run on the board. Approve applies it only when `ready` is true. `ready: false` shows the reason and only reject. An apply with `applied: false` returns here with the reason |
 | `applying` | The apply run is making that change. It does not commit or push |

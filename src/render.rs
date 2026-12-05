@@ -847,6 +847,13 @@ fn board_item_html(item: &BoardItemView) -> String {
         out.push_str("\">plan</a>\n");
     }
     out.push_str(&pr_link(&item.pr_url));
+    if item.state == "merged" && item.pr_url.as_deref().is_some_and(crate::state::https_url) {
+        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+        out.push_str(&escape(&item.id));
+        out.push_str(
+            "/resolve-pr\">\n<button type=\"submit\">resolve conflicts</button>\n</form>\n",
+        );
+    }
     // Approve stays visible. The thread and the next remark are on the card.
     if item.state == "awaiting_plan_review" {
         out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
@@ -1818,6 +1825,10 @@ mod tests {
         assert!(!html.contains("<summary>more</summary>"));
         assert!(html.contains("href=\"https://github.com/example/repo/pull/9\">pr</a>"));
         assert!(!html.contains("href=\"/example/repo/pull/9\""));
+        assert!(html.contains("action=\"/i/k_done/resolve-pr\""));
+        assert!(html.contains(">resolve conflicts</button>"));
+        assert!(!html.contains("action=\"/i/k_merge/resolve-pr\""));
+        assert!(!html.contains("action=\"/i/k_plan/resolve-pr\""));
         assert!(html.contains("<p class=\"mono dim passes\">fixer 2 of 3</p>"));
         assert!(!html.contains("fixer stopped"));
         let doc = doc_json(&html);
