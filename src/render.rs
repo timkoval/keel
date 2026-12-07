@@ -40,6 +40,8 @@ pub struct CardView {
     pub pr_url: Option<String>,
     /// Job title and the handoff error, while that failure is still the latest event.
     pub failures: Vec<(String, String)>,
+    /// Job title and the findings or manual summary.
+    pub results: Vec<(String, String)>,
     pub kind: String,
     /// Ops dry-run. Empty for a code item.
     pub diff: Option<String>,
@@ -55,6 +57,12 @@ pub struct CardView {
     pub reply_sent: Option<String>,
     /// False keeps the draft visible and hides Send reply.
     pub reply_can_send: bool,
+    /// Tag without a leading `#`. Empty shows nothing.
+    pub project: Option<String>,
+    /// Live Claude question. None when the claim is not waiting.
+    pub question: Option<Value>,
+    /// Plain text when the pane is blocked and no question was stored.
+    pub pane_wait: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +86,8 @@ pub struct PlanJobView {
     pub parent_id: Option<String>,
     pub title: String,
     pub acceptance: String,
+    /// `code`, `findings`, or `manual`.
+    pub kind: String,
     /// True when this row has leaves. The plan page chips it.
     pub container: bool,
 }
@@ -124,10 +134,16 @@ pub struct BoardJobView {
     pub container: bool,
     /// Current review page. Set once a review has been submitted.
     pub review_url: Option<String>,
-    /// Board path that accepts this leaf. Only an approved review.
+    /// `code`, `findings`, or `manual`.
+    pub kind: String,
+    /// Board path that accepts this leaf. An approved review, or a manual job.
     pub accept_path: Option<String>,
     /// Board path that sends this review back to the implementer.
     pub fix_path: Option<String>,
+    /// Board path that sends a manual job back. The form posts `text`.
+    pub return_path: Option<String>,
+    /// Findings or manual summary, once the result is stored.
+    pub outcome: Option<String>,
     /// Why the last handoff failed, while that failure is still the latest event.
     pub failure: Option<String>,
 }
@@ -158,6 +174,12 @@ pub struct BoardItemView {
     pub reason: Option<String>,
     /// Why a board card is still in the inbox, while it is being filled or has no repo.
     pub note: Option<String>,
+    /// Tag without a leading `#`. Empty shows nothing.
+    pub project: Option<String>,
+    /// Live Claude question for this card. None when nothing is waiting.
+    pub question: Option<Value>,
+    /// Plain text when the pane is blocked and no question was stored.
+    pub pane_wait: Option<String>,
 }
 
 /// Fixer launches since the latest merge attempt, and the cap that stops the loop.
@@ -223,13 +245,16 @@ pub fn card_page(card: &CardView) -> String {
             ("title", &escape(&card.title)),
             ("item_id", &escape(&card.id)),
             ("state", &escape(&card.state)),
+            ("project", &project_chip(&card.project)),
             ("rev", &rev),
             ("source", &escape(&card.source)),
             ("created_at", &escape(&card.created_at)),
             ("repo_branch", &repo_branch),
+            ("repo_form", &repo_form(card)),
             ("passes", &passes_row(&card.fixer)),
             ("pr", &pr_row(&card.pr_url)),
             ("failures", &failures_row(&card.failures)),
+            ("results", &results_row(&card.results)),
             ("kind", &kind_row(&card.kind)),
             ("link", &link_row(&card.link)),
             ("reason", &reason_row(&card.drop_reason)),
@@ -237,12 +262,119 @@ pub fn card_page(card: &CardView) -> String {
             ("diff", &diff_block(&card.diff)),
             ("ops", &ops_forms(card)),
             ("body", &escape(&card.body)),
+            (
+                "ask",
+                &ask_html(&card.id, card.question.as_ref(), card.pane_wait.as_deref()),
+            ),
             ("thread", &thread_html(card)),
             ("reply", &reply_form(card)),
             ("comment", &comment_form(card)),
             ("doc", &json_for_html(&doc)),
         ],
     )
+}
+
+fn repo_form(card: &CardView) -> String {
+    if card.kind == "ops" {
+        return String::new();
+    }
+    if card.repo.as_deref().is_some_and(|path| !path.is_empty()) {
+        return String::new();
+    }
+    if matches!(card.state.as_str(), "merged" | "dropped" | "done") {
+        return String::new();
+    }
+    format!(
+        "<form class=\"act\" method=\"post\" action=\"/i/{id}/repo\">\n<label>repo<input name=\"repo\" maxlength=\"512\" required></label>\n<label>branch<input name=\"branch\" maxlength=\"100\" required></label>\n<button type=\"submit\">set repo</button>\n</form>\n",
+        id = escape(&card.id)
+    )
+}
+
+fn ask_html(id: &str, question: Option<&Value>, pane_wait: Option<&str>) -> String {
+    if let Some(question) = question {
+        return question_form(id, question);
+    }
+    match pane_wait.filter(|text| !text.is_empty()) {
+        Some(text) => format!("<pre class=\"body\">{}</pre>\n", escape(text)),
+        None => String::new(),
+    }
+}
+
+fn question_form(id: &str, question: &Value) -> String {
+    let Some(parts) = question.get("questions").and_then(Value::as_array) else {
+        return String::new();
+    };
+    if parts.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "<form class=\"act\" method=\"post\" action=\"/i/{}/answer\">\n",
+        escape(id)
+    );
+    for (index, part) in parts.iter().enumerate() {
+        let header = part
+            .get("header")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("Question");
+        let body = part.get("question").and_then(Value::as_str).unwrap_or("");
+        let multi = part.get("multi").and_then(Value::as_bool).unwrap_or(false);
+        out.push_str("<p>");
+        out.push_str(&escape(header));
+        out.push_str("</p>\n<p>");
+        out.push_str(&escape(body));
+        out.push_str("</p>\n");
+        if multi {
+            out.push_str("<p class=\"mono dim\">select any</p>\n");
+        }
+        let input = if multi { "checkbox" } else { "radio" };
+        if let Some(options) = part.get("options").and_then(Value::as_array) {
+            for option in options {
+                let label = option.get("label").and_then(Value::as_str).unwrap_or("");
+                out.push_str("<label><input type=\"");
+                out.push_str(input);
+                out.push_str("\" name=\"q");
+                out.push_str(&index.to_string());
+                out.push_str("\" value=\"");
+                out.push_str(&escape(label));
+                out.push_str("\"> ");
+                out.push_str(&escape(label));
+                out.push_str("</label>\n");
+                if let Some(description) = option
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    out.push_str("<p class=\"mono dim\">");
+                    out.push_str(&escape(description));
+                    out.push_str("</p>\n");
+                }
+                if let Some(preview) = option
+                    .get("preview")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    out.push_str("<pre class=\"body\">");
+                    out.push_str(&escape(preview));
+                    out.push_str("</pre>\n");
+                }
+            }
+        }
+        out.push_str("<label>Other<input name=\"other");
+        out.push_str(&index.to_string());
+        out.push_str("\" maxlength=\"4000\"></label>\n");
+    }
+    out.push_str(
+        "<label>notes<textarea name=\"notes\" maxlength=\"4000\"></textarea></label>\n<button type=\"submit\">answer</button>\n</form>\n",
+    );
+    out
+}
+
+fn project_chip(project: &Option<String>) -> String {
+    match project.as_deref().filter(|name| !name.is_empty()) {
+        Some(name) => format!("<span class=\"chip\">#{}</span>", escape(name)),
+        None => String::new(),
+    }
 }
 
 fn passes_row(fixer: &Option<FixerCount>) -> String {
@@ -269,11 +401,19 @@ fn pr_row(url: &Option<String>) -> String {
 }
 
 fn failures_row(failures: &[(String, String)]) -> String {
-    if failures.is_empty() {
+    titled_rows("failed", failures)
+}
+
+fn results_row(results: &[(String, String)]) -> String {
+    titled_rows("result", results)
+}
+
+fn titled_rows(label: &str, rows: &[(String, String)]) -> String {
+    if rows.is_empty() {
         return String::new();
     }
-    let mut out = String::from("<dt>failed</dt>");
-    for (title, reason) in failures {
+    let mut out = format!("<dt>{label}</dt>");
+    for (title, reason) in rows {
         out.push_str("<dd class=\"mono\">");
         out.push_str(&escape(title));
         out.push_str(": ");
@@ -752,8 +892,10 @@ pub fn board_page_with(board: &BoardView, form: &InboxForm) -> String {
                         "id": job.id,
                         "title": job.title,
                         "state": job.state,
+                        "kind": job.kind,
                         "parent_id": job.parent_id,
                         "container": job.container,
+                        "outcome": job.outcome,
                         "failure": job.failure,
                     })
                 })
@@ -770,6 +912,7 @@ pub fn board_page_with(board: &BoardView, form: &InboxForm) -> String {
                 "fixer_cap": item.fixer.map(|count| count.cap),
                 "link": item.link,
                 "reason": item.reason,
+                "project": item.project,
                 "jobs": jobs,
             })
         })
@@ -836,6 +979,16 @@ fn board_item_html(item: &BoardItemView) -> String {
     out.push_str("\">");
     out.push_str(&escape(&item.title));
     out.push_str("</a></h3>\n");
+    if let Some(name) = item.project.as_deref().filter(|name| !name.is_empty()) {
+        out.push_str("<p class=\"mono dim\">#");
+        out.push_str(&escape(name));
+        out.push_str("</p>\n");
+    }
+    out.push_str(&ask_html(
+        &item.id,
+        item.question.as_ref(),
+        item.pane_wait.as_deref(),
+    ));
     if let Some(note) = &item.note {
         out.push_str("<p class=\"mono dim\">");
         out.push_str(&escape(note));
@@ -906,14 +1059,13 @@ fn board_item_html(item: &BoardItemView) -> String {
             "/reject\">\n<label>reject<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">reject</button>\n</form>\n",
         );
     }
+    // A job with an accept button is waiting on a person. It stays visible
+    // when the rest of the card is folded.
+    let (waiting, folded): (Vec<_>, Vec<_>) =
+        item.jobs.iter().partition(|job| job.accept_path.is_some());
+    out.push_str(&jobs_list(&waiting));
     let mut more = String::new();
-    if !item.jobs.is_empty() {
-        more.push_str("<ul class=\"jobs\">\n");
-        for job in &item.jobs {
-            more.push_str(&board_job_html(job));
-        }
-        more.push_str("</ul>\n");
-    }
+    more.push_str(&jobs_list(&folded));
     if let Some(text) = &item.latest {
         more.push_str("<a class=\"latest\" href=\"");
         more.push_str(&escape(link_path(&item.card_url)));
@@ -928,7 +1080,7 @@ fn board_item_html(item: &BoardItemView) -> String {
     }
     if !more.is_empty() {
         let summary = disclosure_summary(
-            item.jobs.len(),
+            folded.len(),
             item.latest.is_some(),
             item.integrate_worktree.is_some(),
         );
@@ -955,6 +1107,18 @@ fn disclosure_summary(jobs: usize, has_note: bool, has_worktree: bool) -> String
         (false, true) => "worktree".to_string(),
         (false, false) => String::new(),
     }
+}
+
+fn jobs_list(jobs: &[&BoardJobView]) -> String {
+    if jobs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<ul class=\"jobs\">\n");
+    for job in jobs {
+        out.push_str(&board_job_html(job));
+    }
+    out.push_str("</ul>\n");
+    out
 }
 
 fn board_job_html(job: &BoardJobView) -> String {
@@ -986,12 +1150,22 @@ fn board_job_html(job: &BoardJobView) -> String {
     if job.container {
         out.push_str("<span class=\"role\">group</span>");
     } else {
+        if job.kind == "findings" || job.kind == "manual" {
+            out.push_str("<span class=\"chip\">");
+            out.push_str(&escape(&job.kind));
+            out.push_str("</span>");
+        }
         out.push_str("<span class=\"chip\">");
         out.push_str(&escape(&job.state));
         out.push_str("</span>");
     }
     out.push_str("<span class=\"grow\">");
     out.push_str(&escape(&job.title));
+    if let Some(outcome) = &job.outcome {
+        out.push_str("<span class=\"mono dim\">");
+        out.push_str(&escape(outcome));
+        out.push_str("</span>");
+    }
     if let Some(reason) = &job.failure {
         out.push_str("<span class=\"mono dim failure\">");
         out.push_str(&escape(reason));
@@ -1003,7 +1177,7 @@ fn board_job_html(job: &BoardJobView) -> String {
         out.push_str("\">review</a>");
     }
     out.push_str("</span>");
-    if job.fix_path.is_some() || job.accept_path.is_some() {
+    if job.fix_path.is_some() || job.accept_path.is_some() || job.return_path.is_some() {
         out.push_str("<div class=\"acts\">");
         if let Some(path) = &job.fix_path {
             out.push_str("<form class=\"act\" method=\"post\" action=\"");
@@ -1011,9 +1185,23 @@ fn board_job_html(job: &BoardJobView) -> String {
             out.push_str("\"><button class=\"fix\" type=\"submit\">fix</button></form>");
         }
         if let Some(path) = &job.accept_path {
+            let word = if job.return_path.is_some() {
+                "accept"
+            } else {
+                "approve"
+            };
             out.push_str("<form class=\"act\" method=\"post\" action=\"");
             out.push_str(&escape(path));
-            out.push_str("\"><button class=\"approve\" type=\"submit\">approve</button></form>");
+            out.push_str("\"><button class=\"approve\" type=\"submit\">");
+            out.push_str(word);
+            out.push_str("</button></form>");
+        }
+        if let Some(path) = &job.return_path {
+            out.push_str("<form class=\"act\" method=\"post\" action=\"");
+            out.push_str(&escape(path));
+            out.push_str(
+                "\"><input name=\"text\" maxlength=\"4000\" required><button class=\"fix\" type=\"submit\">send back</button></form>",
+            );
         }
         out.push_str("</div>");
     }
@@ -1042,6 +1230,7 @@ fn plan_doc(plan: &PlanView) -> Value {
                 "parent_id": job.parent_id,
                 "title": job.title,
                 "acceptance": job.acceptance,
+                "kind": job.kind,
             })
         })
         .collect();
@@ -1104,6 +1293,10 @@ fn jobs_html(jobs: &[PlanJobView]) -> String {
         }
         if job.container {
             out.push_str("<span class=\"chip\">container</span>");
+        } else if !job.kind.is_empty() {
+            out.push_str("<span class=\"chip\">");
+            out.push_str(&escape(&job.kind));
+            out.push_str("</span>");
         }
         out.push_str("<span class=\"grow\">");
         out.push_str(&escape(&job.title));
@@ -1145,6 +1338,8 @@ fn card_doc(card: &CardView) -> Value {
         "item_kind": card.kind,
         "link": card.link,
         "drop_reason": card.drop_reason,
+        "project": card.project,
+        "question": card.question,
         "diff": card.diff,
         "failures": card.failures.iter().map(|(title, reason)| json!({
             "title": title,
@@ -1390,6 +1585,7 @@ mod tests {
             fixer: None,
             pr_url: None,
             failures: vec![("Leaf".into(), "herdr <agent> failed".into())],
+            results: vec![],
             kind: "code".into(),
             diff: None,
             ops_ready: true,
@@ -1399,6 +1595,9 @@ mod tests {
             reply_draft: None,
             reply_sent: None,
             reply_can_send: false,
+            project: Some("plant".into()),
+            question: None,
+            pane_wait: None,
         }
     }
 
@@ -1458,6 +1657,14 @@ mod tests {
         assert!(html.contains("Pin &lt;walk&gt;"));
         assert!(html.contains("&lt;/script&gt;"));
         assert!(html.contains("unset"));
+        assert!(html.contains("action=\"/i/k_abc/repo\""));
+        assert!(html.contains(">set repo</button>"));
+        let mut placed = sample_card();
+        placed.repo = Some("/tmp/repo".into());
+        placed.target_branch = Some("feat/named".into());
+        let placed_html = card_page(&placed);
+        assert!(placed_html.contains("/tmp/repo / feat/named"));
+        assert!(!placed_html.contains("action=\"/i/k_abc/repo\""));
         assert!(!html.contains("</script><script>"));
         let doc = doc_json(&html);
         assert_eq!(doc["keel"], 1);
@@ -1468,8 +1675,46 @@ mod tests {
         assert!(doc["diff"].is_null());
         assert!(doc["verdict"].is_null());
         assert_eq!(doc["title"], "Pin <walk>");
+        assert_eq!(doc["project"], "plant");
+        assert!(html.contains("<span class=\"chip\">#plant</span>"));
         assert_eq!(doc["failures"][0]["reason"], "herdr <agent> failed");
         assert!(doc["body"].is_null());
+        assert!(doc["question"].is_null());
+    }
+
+    #[test]
+    fn a_question_form_hides_the_pane_text() {
+        let mut card = sample_card();
+        card.pane_wait = Some("session waiting in pane w:p1\nAsk <now>".into());
+        let waiting = card_page(&card);
+        assert!(waiting.contains("session waiting in pane w:p1"));
+        assert!(waiting.contains("Ask &lt;now&gt;"));
+        assert!(!waiting.contains("action=\"/i/k_abc/answer\""));
+        card.question = Some(serde_json::json!({
+            "questions": [{
+                "question": "Which <lib>?",
+                "header": "Library",
+                "multi": false,
+                "options": [{"label": "React", "description": "ui", "preview": "<App>"}]
+            }]
+        }));
+        let html = card_page(&card);
+        assert!(html.contains("action=\"/i/k_abc/answer\""));
+        assert!(html.contains("Which &lt;lib&gt;?"));
+        assert!(html.contains("value=\"React\""));
+        assert!(html.contains("&lt;App&gt;"));
+        assert!(!html.contains("session waiting in pane"));
+        assert!(!html.contains("<App>"));
+        let doc = serde_json::from_str::<serde_json::Value>(
+            html.split("id=\"keel-doc\">")
+                .nth(1)
+                .unwrap()
+                .split("</script>")
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc["question"]["questions"][0]["header"], "Library");
     }
 
     #[test]
@@ -1517,6 +1762,7 @@ mod tests {
                     parent_id: None,
                     title: "box".into(),
                     acceptance: "hold".into(),
+                    kind: "code".into(),
                     container: true,
                 },
                 PlanJobView {
@@ -1524,11 +1770,13 @@ mod tests {
                     parent_id: Some("box".into()),
                     title: "leaf".into(),
                     acceptance: "done".into(),
+                    kind: "findings".into(),
                     container: false,
                 },
             ],
         });
         assert!(html.contains("<span class=\"chip\">container</span>"));
+        assert!(html.contains("<span class=\"chip\">findings</span>"));
         assert!(html.contains("<li class=\"sub\">"));
         assert!(html.contains("padding-left: 1.25rem"));
         assert!(html.contains("flex-direction: column"));
@@ -1618,9 +1866,12 @@ mod tests {
                             state: "implementing".into(),
                             parent_id: None,
                             container: true,
+                            kind: "code".into(),
                             review_url: None,
                             accept_path: None,
                             fix_path: None,
+                            return_path: None,
+                            outcome: None,
                             failure: None,
                         },
                         BoardJobView {
@@ -1629,11 +1880,14 @@ mod tests {
                             state: "feedback_pending".into(),
                             parent_id: Some("j_box".into()),
                             container: false,
+                            kind: "code".into(),
                             review_url: Some(
                                 "http://127.0.0.1:7431/i/k_box/jobs/j_leaf/review".into(),
                             ),
                             accept_path: Some("/i/k_box/jobs/j_leaf/accept".into()),
                             fix_path: Some("/i/k_box/jobs/j_leaf/fix".into()),
+                            return_path: None,
+                            outcome: None,
                             failure: Some("herdr <down>".into()),
                         },
                         BoardJobView {
@@ -1642,9 +1896,12 @@ mod tests {
                             state: "cancelled".into(),
                             parent_id: Some("j_box".into()),
                             container: false,
+                            kind: "code".into(),
                             review_url: None,
                             accept_path: None,
                             fix_path: None,
+                            return_path: None,
+                            outcome: None,
                             failure: None,
                         },
                     ],
@@ -1654,6 +1911,9 @@ mod tests {
                     link: None,
                     reason: None,
                     note: None,
+                    project: Some("plant".into()),
+                    question: None,
+                    pane_wait: None,
                 },
                 BoardItemView {
                     id: "k_merge".into(),
@@ -1672,6 +1932,9 @@ mod tests {
                     link: None,
                     reason: None,
                     note: None,
+                    project: None,
+                    question: None,
+                    pane_wait: None,
                 },
                 BoardItemView {
                     id: "k_plan".into(),
@@ -1690,6 +1953,9 @@ mod tests {
                     link: None,
                     reason: None,
                     note: None,
+                    project: None,
+                    question: None,
+                    pane_wait: None,
                 },
                 BoardItemView {
                     id: "k_done".into(),
@@ -1708,6 +1974,9 @@ mod tests {
                     link: None,
                     reason: None,
                     note: None,
+                    project: None,
+                    question: None,
+                    pane_wait: None,
                 },
                 BoardItemView {
                     id: "k_ops".into(),
@@ -1726,6 +1995,9 @@ mod tests {
                     link: Some("https://teams.example/m/1".into()),
                     reason: None,
                     note: None,
+                    project: None,
+                    question: None,
+                    pane_wait: None,
                 },
                 BoardItemView {
                     id: "k_skip".into(),
@@ -1744,6 +2016,9 @@ mod tests {
                     link: None,
                     reason: Some("chatter".into()),
                     note: None,
+                    project: None,
+                    question: None,
+                    pane_wait: None,
                 },
                 BoardItemView {
                     id: "k_hold".into(),
@@ -1762,6 +2037,9 @@ mod tests {
                     link: None,
                     reason: None,
                     note: None,
+                    project: None,
+                    question: None,
+                    pane_wait: None,
                 },
                 BoardItemView {
                     id: "k_fail".into(),
@@ -1780,6 +2058,9 @@ mod tests {
                     link: None,
                     reason: None,
                     note: None,
+                    project: None,
+                    question: None,
+                    pane_wait: None,
                 },
             ],
         });
@@ -1804,6 +2085,7 @@ mod tests {
             last = at;
         }
         assert!(html.contains("Pin &lt;walk&gt;"));
+        assert!(html.contains("<p class=\"mono dim\">#plant</p>"));
         assert!(html.contains("href=\"/i/k_box/card\""));
         assert!(html.contains("href=\"/i/k_box/plan\""));
         assert!(html.contains("http://127.0.0.1:7431/i/k_box/card"));
@@ -1820,7 +2102,12 @@ mod tests {
         assert!(html.contains("class=\"sub cancelled\""));
         assert!(html.contains("padding-left: 1.25rem"));
         assert!(html.contains("/tmp/keel/worktrees/k_merge/integrate"));
-        assert!(html.contains("<summary>3 jobs</summary>"));
+        let accept_at = html
+            .find("action=\"/i/k_box/jobs/j_leaf/accept\"")
+            .expect("accept");
+        let details_at = html.find("<details class=\"more\">").expect("details");
+        assert!(accept_at < details_at, "accept stays outside the fold");
+        assert!(html.contains("<summary>2 jobs</summary>"));
         assert!(html.contains("<summary>worktree</summary>"));
         assert!(!html.contains("<summary>more</summary>"));
         assert!(html.contains("href=\"https://github.com/example/repo/pull/9\">pr</a>"));

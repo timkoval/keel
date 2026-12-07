@@ -15,9 +15,12 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (7, include_str!("../migrations/007_ops_intake.sql")),
     (8, include_str!("../migrations/008_reply.sql")),
     (9, include_str!("../migrations/009_filed.sql")),
+    (10, include_str!("../migrations/010_project.sql")),
+    (11, include_str!("../migrations/011_question.sql")),
+    (12, include_str!("../migrations/012_job_kind.sql")),
 ];
 
-pub(crate) const USER_VERSION: i32 = 9;
+pub(crate) const USER_VERSION: i32 = 12;
 
 const LATEST: i32 = USER_VERSION;
 
@@ -184,13 +187,22 @@ mod tests {
                 "SELECT COUNT(*) FROM pragma_table_info('items')
                  WHERE name IN (
                     'grok_session_id', 'merge_worker', 'merge_review_json', 'pr_url', 'adapter',
-                    'reply_target', 'reply_draft', 'reply_sent', 'filed'
+                    'reply_target', 'reply_draft', 'reply_sent', 'filed', 'project',
+                    'question_json', 'pane_wait'
                  )",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(column, 9);
+        assert_eq!(column, 12);
+        let job_question: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'question_json'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(job_question, 1);
         let index: String = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_items_state'",

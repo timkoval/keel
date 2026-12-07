@@ -1165,6 +1165,7 @@ mod tests {
                 link: None,
                 adapter: None,
                 reply_target: None,
+                project: None,
             },
         )
         .unwrap()
@@ -1188,6 +1189,7 @@ mod tests {
             fixer: None,
             pr_url: None,
             failures: Vec::new(),
+            results: Vec::new(),
             kind: "code".into(),
             diff: None,
             ops_ready: true,
@@ -1197,6 +1199,9 @@ mod tests {
             reply_draft: None,
             reply_sent: None,
             reply_can_send: false,
+            project: None,
+            question: None,
+            pane_wait: None,
         });
         let path = cfg.docs_dir.join(id).join("card.html");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

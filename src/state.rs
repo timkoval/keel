@@ -14,16 +14,17 @@ const MAX_LEASES: i64 = 4;
 
 const CLEAR_CLAIM_COLS: &str = "\
 claim_worker = NULL, claim_token = NULL, claim_role = NULL, claim_external = 0, \
-claim_pid = NULL, claim_pgid = NULL, claim_starttime = NULL, lease_until = NULL";
+claim_pid = NULL, claim_pgid = NULL, claim_starttime = NULL, lease_until = NULL, \
+question_json = NULL";
 
 /// Item rows also drop the claim-time git snapshot. Jobs do not have that column.
 const CLEAR_ITEM_CLAIM_COLS: &str = "\
-claim_snapshot = NULL, \
+claim_snapshot = NULL, question_json = NULL, pane_wait = NULL, \
 claim_worker = NULL, claim_token = NULL, claim_role = NULL, claim_external = 0, \
 claim_pid = NULL, claim_pgid = NULL, claim_starttime = NULL, lease_until = NULL";
 
 const CLEAR_JOB_LEASE_COLS: &str = "\
-blocked_reason = NULL, pending_permit = NULL, \
+blocked_reason = NULL, pending_permit = NULL, question_json = NULL, \
 claim_worker = NULL, claim_token = NULL, claim_role = NULL, claim_external = 0, \
 claim_pid = NULL, claim_pgid = NULL, claim_starttime = NULL, lease_until = NULL";
 
@@ -112,6 +113,8 @@ enum JobState {
     ReadyForReview,
     InReview,
     FeedbackPending,
+    /// A manual job finished its side work. A person accepts it. Not a review.
+    AwaitingAccept,
     Accepted,
     Cancelled,
 }
@@ -124,6 +127,7 @@ impl JobState {
             JobState::ReadyForReview => "ready_for_review",
             JobState::InReview => "in_review",
             JobState::FeedbackPending => "feedback_pending",
+            JobState::AwaitingAccept => "awaiting_accept",
             JobState::Accepted => "accepted",
             JobState::Cancelled => "cancelled",
         }
@@ -136,6 +140,7 @@ impl JobState {
             "ready_for_review" => JobState::ReadyForReview,
             "in_review" => JobState::InReview,
             "feedback_pending" => JobState::FeedbackPending,
+            "awaiting_accept" => JobState::AwaitingAccept,
             "accepted" => JobState::Accepted,
             "cancelled" => JobState::Cancelled,
             other => {
@@ -174,6 +179,20 @@ impl Role {
             Role::Prepare => "prepare",
             Role::Apply => "apply",
         }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        Ok(match value {
+            "plan" => Role::Plan,
+            "revise" => Role::Revise,
+            "implement" => Role::Implement,
+            "review" => Role::Review,
+            "resolve" => Role::Resolve,
+            "resolve_review" => Role::ResolveReview,
+            "prepare" => Role::Prepare,
+            "apply" => Role::Apply,
+            other => return Err(Error::Invalid(format!("unknown role {other}"))),
+        })
     }
 }
 
@@ -274,6 +293,9 @@ pub struct RawIntake {
     /// Canonical reply target JSON. A repeat of the same source and external
     /// id returns the existing row and does not change this.
     pub reply_target: Option<String>,
+    /// Tag without a leading `#`. `None` or empty stores no tag. A repeat of
+    /// the same source and external id does not change the stored tag.
+    pub project: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,12 +369,16 @@ impl ImplementWorktree {
 pub struct PlanLeaf {
     pub title: String,
     pub acceptance: String,
+    /// `code`, `findings`, or `manual`. Omitted in the plan means `code`.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanJob {
     pub title: String,
     pub acceptance: String,
+    /// `code`, `findings`, or `manual`. Omitted in the plan means `code`.
+    pub kind: String,
     /// Empty means this job is a leaf. Non-empty means it is a container.
     pub subjobs: Vec<PlanLeaf>,
 }
@@ -362,6 +388,10 @@ pub struct PlanDocument {
     pub summary: String,
     pub jobs: Vec<PlanJob>,
     pub resolved_point_ids: Vec<String>,
+    /// Absolute checkout, present only when the plan names one.
+    pub repo: Option<String>,
+    /// Feature branch, present only when the plan names one.
+    pub branch: Option<String>,
 }
 
 struct Item {
@@ -481,6 +511,10 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
     } else {
         1
     };
+    let project = match raw.project.as_deref() {
+        None => None,
+        Some(value) => normalize_project(value)?,
+    };
     with_tx(conn, |tx| {
         if let Some(external_id) = &raw.external_id {
             if let Some(existing) = find_external(tx, &raw.source, external_id)? {
@@ -493,8 +527,8 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
             "INSERT INTO items (
                 id, title, body, source, external_id, repo, target_branch,
                 state, kind, drop_reason, link, adapter, reply_target, filed,
-                plan_rev, summary, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, '', ?15, ?15)",
+                project, plan_rev, summary, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, '', ?16, ?16)",
             params![
                 id,
                 title,
@@ -510,6 +544,7 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
                 adapter,
                 raw.reply_target,
                 filed,
+                project,
                 now
             ],
         )?;
@@ -1370,6 +1405,7 @@ fn submit_item_document(
         match_token(item.claim_token.as_deref(), claim_token, item.state)?;
         check_detached(tree, item.state)?;
         let plan = validate_plan_json(document).map_err(|err| depth_conflict(item.state, err))?;
+        let (repo, branch) = checkout_from_plan(&item, &plan)?;
         let now = sql_now(tx)?;
         resolve_points(tx, item_id, &plan.resolved_point_ids, &now)?;
         let next = ItemState::AwaitingPlanReview;
@@ -1379,9 +1415,11 @@ fn submit_item_document(
                 plan_rev = plan_rev + 1,
                 summary = ?2,
                 plan_json = ?3,
-                updated_at = ?4,
+                repo = ?4,
+                target_branch = ?5,
+                updated_at = ?6,
                 {CLEAR_ITEM_CLAIM_COLS}
-             WHERE id = ?5 AND claim_token = ?6"
+             WHERE id = ?7 AND claim_token = ?8"
         );
         let updated = tx.execute(
             &sql,
@@ -1389,6 +1427,8 @@ fn submit_item_document(
                 next.as_str(),
                 plan.summary,
                 document,
+                repo,
+                branch,
                 now,
                 item_id,
                 claim_token
@@ -1514,6 +1554,64 @@ pub fn waive(conn: &mut Connection, item_id: &str, point_id: &str) -> Result<()>
     })
 }
 
+/// Store a checkout on a code card that does not have one yet.
+pub fn set_item_repo(conn: &mut Connection, item_id: &str, repo: &str, branch: &str) -> Result<()> {
+    let repo = checked_repo(repo.trim())?;
+    let branch = checked_branch(branch.trim())?;
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if is_terminal(item.state) {
+            return Err(conflict(item.state, "cannot set a repo on a terminal item"));
+        }
+        if item.kind == "ops" {
+            return Err(conflict(item.state, "ops cards have no repo"));
+        }
+        if item.repo.as_deref().is_some_and(|path| !path.is_empty()) {
+            return Err(conflict(item.state, "repo is already set"));
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET repo = ?1, target_branch = ?2, updated_at = ?3 WHERE id = ?4",
+            params![repo, branch, now, item_id],
+        )?;
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(item_id),
+            None,
+            "set_repo",
+            Some(item.state.as_str()),
+            Some(item.state.as_str()),
+            Some(&repo),
+        )?;
+        Ok(())
+    })
+}
+
+/// A plan names a checkout only to fill a blank. An existing repo or branch stays.
+fn checkout_from_plan(
+    item: &Item,
+    plan: &PlanDocument,
+) -> Result<(Option<String>, Option<String>)> {
+    let mut repo = item.repo.clone().filter(|path| !path.is_empty());
+    let mut branch = item.target_branch.clone().filter(|name| !name.is_empty());
+    if item.kind == "ops" {
+        return Ok((repo, branch));
+    }
+    if repo.is_none() {
+        if let Some(path) = &plan.repo {
+            repo = Some(checked_repo(path)?);
+        }
+    }
+    if branch.is_none() {
+        if let Some(name) = &plan.branch {
+            branch = Some(checked_branch(name)?);
+        }
+    }
+    Ok((repo, branch))
+}
+
 /// Pins `base_sha` and inserts the plan's jobs.
 /// An empty `jobs` array becomes one leaf titled with the item title.
 /// A job with subjobs is a container (depth 1) plus leaves (depth 2).
@@ -1549,6 +1647,7 @@ pub fn approve(conn: &mut Connection, item_id: &str, base_sha: &str) -> Result<V
             vec![PlanJob {
                 title: item.title.clone(),
                 acceptance: String::new(),
+                kind: "code".into(),
                 subjobs: Vec::new(),
             }]
         } else {
@@ -1566,6 +1665,7 @@ pub fn approve(conn: &mut Connection, item_id: &str, base_sha: &str) -> Result<V
                 None,
                 &job.title,
                 &job.acceptance,
+                &job.kind,
                 1,
                 &mut ord,
                 base_sha,
@@ -1579,6 +1679,7 @@ pub fn approve(conn: &mut Connection, item_id: &str, base_sha: &str) -> Result<V
                     Some(&parent),
                     &child.title,
                     &child.acceptance,
+                    &child.kind,
                     2,
                     &mut ord,
                     base_sha,
@@ -1982,6 +2083,75 @@ pub fn dry_run_view(document: Option<&str>) -> DryRunView {
     }
 }
 
+/// Summary and optional skip reason from a findings or manual result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenResult {
+    pub summary: String,
+    pub skipped: String,
+}
+
+/// `findings` needs a summary or a skip reason. `manual` needs a summary.
+/// `skipped` does not close a manual job.
+pub fn written_result(document: &str, kind: &str) -> Result<WrittenResult> {
+    let object = result_object(document)?;
+    let summary = optional_result_str(&object, "summary")?;
+    let skipped = optional_result_str(&object, "skipped")?;
+    match kind {
+        "findings" => {
+            if summary.is_empty() && skipped.is_empty() {
+                return Err(Error::Invalid(
+                    "findings result needs a summary or skipped".into(),
+                ));
+            }
+        }
+        "manual" => {
+            if summary.is_empty() {
+                return Err(Error::Invalid("manual result needs a summary".into()));
+            }
+        }
+        _ => {
+            return Err(Error::Invalid(
+                "result is only for findings or manual".into(),
+            ));
+        }
+    }
+    Ok(WrittenResult { summary, skipped })
+}
+
+/// One line for the card and the board. Empty when the JSON has neither field.
+pub fn written_outcome(document: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(document).ok()?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    let summary = text("summary");
+    let skipped = text("skipped");
+    let line = match (summary.is_empty(), skipped.is_empty()) {
+        (true, true) => return None,
+        (false, true) => summary,
+        (true, false) => format!("skipped: {skipped}"),
+        (false, false) => format!("{summary} — skipped: {skipped}"),
+    };
+    Some(clip_detail(&line))
+}
+
+fn optional_result_str(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<String> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(text)) => Ok(text.trim().to_string()),
+        Some(_) => Err(Error::Invalid(format!("result {key} must be a string"))),
+    }
+}
+
 /// The reason from an apply result that did not land. A missing flag is not a failure note.
 pub fn apply_failure_summary(document: Option<&str>) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(document?).ok()?;
@@ -2080,6 +2250,140 @@ pub fn submit_implement(
             Some(job.state.as_str()),
             Some(next.as_str()),
             Some(diff_ref),
+        )?;
+        Ok(())
+    })
+}
+
+fn unchanged_tree(tree: ImplementWorktree, state: JobState) -> Result<()> {
+    if !tree.clean {
+        return Err(conflict(state, "worktree is dirty"));
+    }
+    if !tree.on_branch {
+        return Err(conflict(state, "HEAD is not on the job branch"));
+    }
+    if !tree.head_is_base {
+        return Err(conflict(state, "HEAD moved"));
+    }
+    Ok(())
+}
+
+fn job_kind_of(tx: &Transaction, job_id: &str) -> Result<String> {
+    let kind: String = tx.query_row(
+        "SELECT COALESCE(kind, 'code') FROM jobs WHERE id = ?1",
+        params![job_id],
+        |row| row.get(0),
+    )?;
+    Ok(match kind.as_str() {
+        "findings" | "manual" => kind,
+        _ => "code".into(),
+    })
+}
+
+/// A findings job wrote its result and did not commit. Accepted, not reviewed.
+pub fn submit_findings(
+    conn: &mut Connection,
+    job_id: &str,
+    claim_token: &str,
+    result_json: &str,
+    tree: ImplementWorktree,
+) -> Result<()> {
+    let written = written_result(result_json, "findings")?;
+    with_tx(conn, |tx| {
+        let job = load_job(tx, job_id)?;
+        if job.state != JobState::Implementing {
+            return Err(conflict(job.state, "findings submit requires implementing"));
+        }
+        match_token(job.claim_token.as_deref(), claim_token, job.state)?;
+        if job_kind_of(tx, job_id)? != "findings" {
+            return Err(conflict(job.state, "job is not findings"));
+        }
+        unchanged_tree(tree, job.state)?;
+        let now = sql_now(tx)?;
+        let next = JobState::Accepted;
+        let detail = if written.skipped.is_empty() {
+            "no change".to_string()
+        } else {
+            clip_detail(&written.skipped)
+        };
+        let sql = format!(
+            "UPDATE jobs SET
+                state = ?1,
+                result_json = ?2,
+                updated_at = ?3,
+                {CLEAR_JOB_LEASE_COLS}
+             WHERE id = ?4 AND claim_token = ?5"
+        );
+        let updated = tx.execute(
+            &sql,
+            params![next.as_str(), result_json, now, job_id, claim_token],
+        )?;
+        if updated != 1 {
+            return Err(conflict(job.state, "stale or missing claim_token"));
+        }
+        event(
+            tx,
+            &now,
+            WORKER,
+            Some(&job.item_id),
+            Some(job_id),
+            "submit_findings",
+            Some(job.state.as_str()),
+            Some(next.as_str()),
+            Some(&detail),
+        )?;
+        promote_containers(tx, job_id, &now)?;
+        promote_item_if_all_accepted(tx, &job.item_id, &now)?;
+        Ok(())
+    })
+}
+
+/// A manual job wrote its summary and did not commit. A person still accepts it.
+pub fn submit_manual(
+    conn: &mut Connection,
+    job_id: &str,
+    claim_token: &str,
+    result_json: &str,
+    tree: ImplementWorktree,
+) -> Result<()> {
+    written_result(result_json, "manual")?;
+    with_tx(conn, |tx| {
+        let job = load_job(tx, job_id)?;
+        if job.state != JobState::Implementing {
+            return Err(conflict(job.state, "manual submit requires implementing"));
+        }
+        match_token(job.claim_token.as_deref(), claim_token, job.state)?;
+        if job_kind_of(tx, job_id)? != "manual" {
+            return Err(conflict(job.state, "job is not manual"));
+        }
+        unchanged_tree(tree, job.state)?;
+        let now = sql_now(tx)?;
+        let next = JobState::AwaitingAccept;
+        let sql = format!(
+            "UPDATE jobs SET
+                state = ?1,
+                result_json = ?2,
+                updated_at = ?3,
+                {CLEAR_JOB_LEASE_COLS}
+             WHERE id = ?4 AND claim_token = ?5"
+        );
+        let updated = tx.execute(
+            &sql,
+            params![next.as_str(), result_json, now, job_id, claim_token],
+        )?;
+        if updated != 1 {
+            return Err(conflict(job.state, "stale or missing claim_token"));
+        }
+        event(
+            tx,
+            &now,
+            WORKER,
+            Some(&job.item_id),
+            Some(job_id),
+            "submit_manual",
+            Some(job.state.as_str()),
+            Some(next.as_str()),
+            None,
         )?;
         Ok(())
     })
@@ -2334,8 +2638,15 @@ pub fn submit_review(
 pub fn accept_job(conn: &mut Connection, job_id: &str) -> Result<()> {
     with_tx(conn, |tx| {
         let job = load_job(tx, job_id)?;
-        if job.state != JobState::FeedbackPending {
-            return Err(conflict(job.state, "accept requires feedback_pending"));
+        match job.state {
+            JobState::FeedbackPending => {}
+            JobState::AwaitingAccept if job_kind_of(tx, job_id)? == "manual" => {}
+            _ => {
+                return Err(conflict(
+                    job.state,
+                    "accept requires feedback_pending or a manual job awaiting_accept",
+                ));
+            }
         }
         let now = sql_now(tx)?;
         set_job_state(tx, job_id, JobState::Accepted, &now)?;
@@ -2363,8 +2674,14 @@ pub fn reject_job(conn: &mut Connection, job_id: &str, text: &str) -> Result<()>
     }
     with_tx(conn, |tx| {
         let job = load_job(tx, job_id)?;
-        if job.state != JobState::FeedbackPending {
-            return Err(conflict(job.state, "reject requires feedback_pending"));
+        if !matches!(
+            job.state,
+            JobState::FeedbackPending | JobState::AwaitingAccept
+        ) {
+            return Err(conflict(
+                job.state,
+                "reject requires feedback_pending or awaiting_accept",
+            ));
         }
         let now = sql_now(tx)?;
         let note_id = new_id("n")?;
@@ -2992,6 +3309,8 @@ pub(crate) struct MergeLeaf {
     pub id: String,
     pub ord: i64,
     pub branch: Option<String>,
+    /// `code` is merged. `findings` and `manual` are not.
+    pub kind: String,
 }
 
 pub(crate) struct JobGit {
@@ -3042,7 +3361,7 @@ pub(crate) fn merge_facts(
         let target_branch = required_text(target_branch, "target_branch")?;
         let base_sha = required_text(base_sha, "base_sha")?;
         let mut stmt = tx.prepare(
-            "SELECT id, ord, branch FROM jobs
+            "SELECT id, ord, branch, COALESCE(kind, 'code') FROM jobs
              WHERE item_id = ?1 AND state = 'accepted'
                AND NOT EXISTS (
                    SELECT 1 FROM jobs child WHERE child.parent_job_id = jobs.id
@@ -3054,6 +3373,7 @@ pub(crate) fn merge_facts(
                 id: row.get(0)?,
                 ord: row.get(1)?,
                 branch: row.get(2)?,
+                kind: row.get(3)?,
             })
         })?;
         let mut leaves = Vec::new();
@@ -3136,6 +3456,13 @@ pub fn validate_plan_json(document: &str) -> Result<PlanDocument> {
         }
         Some(_) => return Err(Error::Invalid("jobs must be an array".into())),
     };
+    let repo = optional_plan_str(object, "repo")?;
+    let branch = optional_plan_str(object, "branch")?;
+    if repo.is_some() != branch.is_some() {
+        return Err(Error::Invalid(
+            "plan repo and branch are set together".into(),
+        ));
+    }
     let mut resolved_point_ids = Vec::new();
     if let Some(ids) = object.get("resolved_point_ids") {
         let list = ids
@@ -3155,11 +3482,32 @@ pub fn validate_plan_json(document: &str) -> Result<PlanDocument> {
         summary,
         jobs,
         resolved_point_ids,
+        repo,
+        branch,
     })
+}
+
+fn optional_plan_str(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => {
+            let value = value.trim();
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(value.to_string()))
+            }
+        }
+        Some(_) => Err(Error::Invalid(format!("plan {key} must be a string"))),
+    }
 }
 
 fn parse_plan_job(job: &serde_json::Map<String, serde_json::Value>) -> Result<PlanJob> {
     let (title, acceptance) = job_title_acceptance(job)?;
+    let kind = plan_job_kind(job)?;
     let subjobs = match job.get("subjobs") {
         None => Vec::new(),
         Some(serde_json::Value::Array(nested)) => {
@@ -3177,8 +3525,28 @@ fn parse_plan_job(job: &serde_json::Map<String, serde_json::Value>) -> Result<Pl
     Ok(PlanJob {
         title,
         acceptance,
+        kind,
         subjobs,
     })
+}
+
+fn plan_job_kind(job: &serde_json::Map<String, serde_json::Value>) -> Result<String> {
+    match job.get("kind") {
+        None | Some(serde_json::Value::Null) => Ok("code".into()),
+        Some(serde_json::Value::String(value)) => {
+            let value = value.trim();
+            if matches!(value, "code" | "findings" | "manual") {
+                Ok(value.to_string())
+            } else {
+                Err(Error::Invalid(
+                    "job kind must be code, findings, or manual".into(),
+                ))
+            }
+        }
+        Some(_) => Err(Error::Invalid(
+            "job kind must be code, findings, or manual".into(),
+        )),
+    }
 }
 
 fn parse_plan_leaf(job: &serde_json::Map<String, serde_json::Value>) -> Result<PlanLeaf> {
@@ -3192,7 +3560,12 @@ fn parse_plan_leaf(job: &serde_json::Map<String, serde_json::Value>) -> Result<P
         Some(_) => return Err(Error::Invalid("subjobs must be an array".into())),
     }
     let (title, acceptance) = job_title_acceptance(job)?;
-    Ok(PlanLeaf { title, acceptance })
+    let kind = plan_job_kind(job)?;
+    Ok(PlanLeaf {
+        title,
+        acceptance,
+        kind,
+    })
 }
 
 fn job_title_acceptance(
@@ -3218,6 +3591,7 @@ fn insert_queued_job(
     parent: Option<&str>,
     title: &str,
     acceptance: &str,
+    kind: &str,
     depth: i64,
     ord: &mut i64,
     base_sha: &str,
@@ -3229,9 +3603,9 @@ fn insert_queued_job(
     tx.execute(
         "INSERT INTO jobs (
             id, item_id, parent_job_id, title, acceptance, state, depth, ord,
-            base_sha, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9)",
-        params![job_id, item_id, parent, title, acceptance, depth, this_ord, base_sha, now],
+            base_sha, kind, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?8, ?9, ?10)",
+        params![job_id, item_id, parent, title, acceptance, depth, this_ord, base_sha, kind, now],
     )?;
     Ok(job_id)
 }
@@ -3345,16 +3719,31 @@ fn promote_item_if_all_accepted(tx: &Transaction, item_id: &str, now: &str) -> R
     if item.state != ItemState::Implementing {
         return Ok(());
     }
-    set_item_state(tx, item_id, ItemState::AwaitingMerge, now)?;
+    // A findings or manual leaf is not a commit. No code leaf means nothing to merge.
+    let code_leaves: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM jobs j
+         WHERE j.item_id = ?1 AND COALESCE(j.kind, 'code') = 'code'
+           AND NOT EXISTS (
+               SELECT 1 FROM jobs child WHERE child.parent_job_id = j.id
+           )",
+        params![item_id],
+        |row| row.get(0),
+    )?;
+    let next = if code_leaves == 0 {
+        ItemState::Done
+    } else {
+        ItemState::AwaitingMerge
+    };
+    set_item_state(tx, item_id, next, now)?;
     event(
         tx,
         now,
         DAEMON,
         Some(item_id),
         None,
-        "awaiting_merge",
+        next.as_str(),
         Some(item.state.as_str()),
-        Some(ItemState::AwaitingMerge.as_str()),
+        Some(next.as_str()),
         None,
     )?;
     Ok(())
@@ -3889,6 +4278,25 @@ fn sql_lease_until(tx: &Transaction) -> Result<String> {
     Ok(until)
 }
 
+/// Trim, drop one leading `#`, and store lowercase. Empty is no tag.
+pub(crate) fn normalize_project(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    let text = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let ok = text.chars().count() <= 32
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok {
+        return Err(Error::Invalid(
+            "project must be 1 to 32 letters, digits, '-' or '_'".into(),
+        ));
+    }
+    Ok(Some(text.to_ascii_lowercase()))
+}
+
 fn normalize_title(raw: &str) -> Result<String> {
     let line = raw.lines().next().unwrap_or("");
     let title = line.trim();
@@ -3905,6 +4313,325 @@ fn path_to_utf8(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| Error::Invalid("repo path is not utf-8".into()))
+}
+
+/// The claim that is waiting on a Claude question.
+pub struct QuestionHold {
+    pub item_id: String,
+    pub on_job: bool,
+    pub id: String,
+    pub role: Role,
+    pub permission_mode: Option<String>,
+    pub question: String,
+}
+
+/// A claimed Claude session the pane sweep should look at.
+pub struct PaneWatch {
+    pub item_id: String,
+    pub role: Role,
+    pub mode: String,
+    pub has_question: bool,
+}
+
+/// Store one question on the claim `id` names. An unclaimed row is refused.
+pub fn record_question(
+    conn: &mut Connection,
+    on_job: bool,
+    id: &str,
+    question: &str,
+) -> Result<String> {
+    if question.len() > DOC_MAX {
+        return Err(Error::Invalid("question exceeds 256 KiB".into()));
+    }
+    with_tx(conn, |tx| {
+        let now = sql_now(tx)?;
+        if on_job {
+            let job = load_job(tx, id)?;
+            let updated = tx.execute(
+                "UPDATE jobs SET
+                    question_json = ?1,
+                    blocked_reason = CASE
+                        WHEN blocked_reason IS NULL OR blocked_reason = 'question' THEN 'question'
+                        ELSE blocked_reason
+                    END,
+                    updated_at = ?2
+                 WHERE id = ?3 AND claim_token IS NOT NULL",
+                params![question, now, id],
+            )?;
+            if updated != 1 {
+                return Err(conflict(job.state, "no live claim"));
+            }
+            tx.execute(
+                "UPDATE items SET pane_wait = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, job.item_id],
+            )?;
+            return Ok(job.item_id);
+        }
+        let item = load_item(tx, id)?;
+        let updated = tx.execute(
+            "UPDATE items SET question_json = ?1, pane_wait = NULL, updated_at = ?2
+             WHERE id = ?3 AND claim_token IS NOT NULL",
+            params![question, now, id],
+        )?;
+        if updated != 1 {
+            return Err(conflict(item.state, "no live claim"));
+        }
+        Ok(id.to_string())
+    })
+}
+
+/// Item answers look at the item, then a claimed job of that card.
+/// A job answer looks only at that job.
+pub fn question_hold(conn: &Connection, on_job: bool, id: &str) -> Result<QuestionHold> {
+    if on_job {
+        return job_hold(conn, id);
+    }
+    let item_question: Option<String> = conn
+        .query_row(
+            "SELECT question_json FROM items
+             WHERE id = ?1 AND claim_token IS NOT NULL AND question_json IS NOT NULL",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if item_question.is_some() {
+        return item_hold(conn, id);
+    }
+    let job_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM jobs
+             WHERE item_id = ?1 AND claim_token IS NOT NULL AND question_json IS NOT NULL
+             ORDER BY updated_at, id LIMIT 1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match job_id {
+        Some(job_id) => job_hold(conn, &job_id),
+        None => {
+            let state = item_state_name(conn, id)?;
+            Err(conflict(state.as_str(), "no question is waiting"))
+        }
+    }
+}
+
+fn item_hold(conn: &Connection, id: &str) -> Result<QuestionHold> {
+    conn.query_row(
+        "SELECT claim_role, question_json FROM items
+         WHERE id = ?1 AND claim_token IS NOT NULL AND question_json IS NOT NULL",
+        params![id],
+        |row| {
+            let role: String = row.get(0)?;
+            let question: String = row.get(1)?;
+            Ok((role, question))
+        },
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound(id.to_string()))
+    .and_then(|(role, question)| {
+        Ok(QuestionHold {
+            item_id: id.to_string(),
+            on_job: false,
+            id: id.to_string(),
+            role: Role::parse(&role)?,
+            permission_mode: None,
+            question,
+        })
+    })
+}
+
+fn job_hold(conn: &Connection, id: &str) -> Result<QuestionHold> {
+    let found = conn
+        .query_row(
+            "SELECT item_id, claim_role, permission_mode, question_json FROM jobs
+             WHERE id = ?1 AND claim_token IS NOT NULL AND question_json IS NOT NULL",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((item_id, role, permission_mode, question)) = found else {
+        let state = conn
+            .query_row("SELECT state FROM jobs WHERE id = ?1", params![id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        return match state {
+            Some(state) => Err(conflict(state.as_str(), "no question is waiting")),
+            None => Err(Error::NotFound(id.to_string())),
+        };
+    };
+    Ok(QuestionHold {
+        item_id,
+        on_job: true,
+        id: id.to_string(),
+        role: Role::parse(&role)?,
+        permission_mode,
+        question,
+    })
+}
+
+/// Drop the question only when it is still the one that was answered.
+pub fn clear_answered(conn: &mut Connection, hold: &QuestionHold) -> Result<()> {
+    with_tx(conn, |tx| {
+        let now = sql_now(tx)?;
+        if hold.on_job {
+            tx.execute(
+                "UPDATE jobs SET
+                    question_json = NULL,
+                    blocked_reason = CASE
+                        WHEN blocked_reason = 'question' THEN NULL
+                        ELSE blocked_reason
+                    END,
+                    updated_at = ?1
+                 WHERE id = ?2 AND question_json = ?3",
+                params![now, hold.id, hold.question],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE items SET question_json = NULL, updated_at = ?1
+                 WHERE id = ?2 AND question_json = ?3",
+                params![now, hold.id, hold.question],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Question text and pane text for a card. A live question hides the pane text.
+pub fn visible_ask(conn: &Connection, item_id: &str) -> Result<(Option<String>, Option<String>)> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT question_json, pane_wait FROM items WHERE id = ?1",
+            params![item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((item_question, pane_wait)) = row else {
+        return Err(Error::NotFound(item_id.to_string()));
+    };
+    let question = if item_question.is_some() {
+        item_question
+    } else {
+        conn.query_row(
+            "SELECT question_json FROM jobs
+             WHERE item_id = ?1 AND claim_token IS NOT NULL AND question_json IS NOT NULL
+             ORDER BY updated_at, id LIMIT 1",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    let pane_wait = pane_wait.filter(|text| !text.is_empty());
+    Ok((question, pane_wait))
+}
+
+pub fn pane_watches(conn: &Connection) -> Result<Vec<PaneWatch>> {
+    let mut watches = Vec::new();
+    let mut items = conn.prepare(
+        "SELECT i.id, i.claim_role,
+                CASE WHEN i.question_json IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM jobs j
+                    WHERE j.item_id = i.id AND j.claim_token IS NOT NULL
+                      AND j.question_json IS NOT NULL
+                ) THEN 1 ELSE 0 END
+         FROM items i
+         WHERE i.claim_token IS NOT NULL AND i.adapter = 'claude' AND i.claim_role IS NOT NULL",
+    )?;
+    let rows = items.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (item_id, role, has) = row?;
+        let Ok(role) = Role::parse(&role) else {
+            continue;
+        };
+        watches.push(PaneWatch {
+            item_id,
+            role,
+            mode: "auto".into(),
+            has_question: has != 0,
+        });
+    }
+    let mut jobs = conn.prepare(
+        "SELECT i.id, j.claim_role, COALESCE(NULLIF(j.permission_mode, ''), 'auto'),
+                CASE WHEN j.question_json IS NOT NULL OR i.question_json IS NOT NULL
+                     THEN 1 ELSE 0 END
+         FROM jobs j JOIN items i ON i.id = j.item_id
+         WHERE j.claim_token IS NOT NULL AND i.adapter = 'claude' AND j.claim_role IS NOT NULL",
+    )?;
+    let rows = jobs.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (item_id, role, mode, has) = row?;
+        let Ok(role) = Role::parse(&role) else {
+            continue;
+        };
+        watches.push(PaneWatch {
+            item_id,
+            role,
+            mode,
+            has_question: has != 0,
+        });
+    }
+    Ok(watches)
+}
+
+/// `None` clears the pane text. A live question is left alone.
+pub fn note_pane(conn: &mut Connection, item_id: &str, text: Option<&str>) -> Result<()> {
+    with_tx(conn, |tx| {
+        let now = sql_now(tx)?;
+        match text {
+            Some(text) => {
+                let clipped: String = text.chars().take(4000).collect();
+                tx.execute(
+                    "UPDATE items SET pane_wait = ?1, updated_at = ?2
+                     WHERE id = ?3 AND claim_token IS NOT NULL AND question_json IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM jobs
+                         WHERE jobs.item_id = items.id AND jobs.claim_token IS NOT NULL
+                           AND jobs.question_json IS NOT NULL
+                       )",
+                    params![clipped, now, item_id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE items SET pane_wait = NULL, updated_at = ?1
+                     WHERE id = ?2 AND pane_wait IS NOT NULL",
+                    params![now, item_id],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn item_state_name(conn: &Connection, id: &str) -> Result<String> {
+    conn.query_row(
+        "SELECT state FROM items WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound(id.to_string()))
 }
 
 fn new_id(prefix: &str) -> Result<String> {
@@ -3961,6 +4688,48 @@ mod tests {
         open_in_memory().unwrap()
     }
 
+    #[test]
+    fn project_tag_drops_one_hash_and_a_repeat_keeps_the_first() {
+        assert_eq!(
+            normalize_project("#Plant").unwrap().as_deref(),
+            Some("plant")
+        );
+        assert_eq!(
+            normalize_project("plant").unwrap().as_deref(),
+            Some("plant")
+        );
+        assert_eq!(normalize_project("  ").unwrap(), None);
+        assert_eq!(normalize_project("#").unwrap(), None);
+        assert!(normalize_project("##plant").is_err());
+        assert!(normalize_project("has space").is_err());
+        assert!(normalize_project(&"a".repeat(33)).is_err());
+
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.external_id = Some("m-plant".into());
+        raw.project = Some("#Plant".into());
+        let id = create_item(&mut conn, raw.clone()).unwrap();
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT project FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("plant"));
+        raw.project = Some("other".into());
+        raw.title = "A different title".into();
+        assert_eq!(create_item(&mut conn, raw).unwrap(), id);
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT project FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("plant"));
+    }
+
     fn intake(repo: bool) -> RawIntake {
         RawIntake {
             source: "cli".into(),
@@ -3974,6 +4743,7 @@ mod tests {
             link: None,
             adapter: None,
             reply_target: None,
+            project: None,
         }
     }
 
@@ -4555,7 +5325,15 @@ mod tests {
         assert_eq!(doc.jobs[0].title, "box");
         assert_eq!(doc.jobs[0].subjobs.len(), 2);
         assert_eq!(doc.jobs[0].subjobs[0].acceptance, "done");
+        assert_eq!(doc.jobs[0].kind, "code");
         assert_eq!(doc.jobs[0].subjobs[1].title, "other");
+        let doc = validate_plan_json(
+            r#"{"jobs":[{"title":"look","kind":"findings","subjobs":[{"title":"ship","kind":"manual"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.jobs[0].kind, "findings");
+        assert_eq!(doc.jobs[0].subjobs[0].kind, "manual");
+        assert!(validate_plan_json(r#"{"jobs":[{"title":"no","kind":"check"}]}"#).is_err());
         let doc = validate_plan_json(r#"{"summary":"s","jobs":[]}"#).unwrap();
         assert!(doc.jobs.is_empty());
         assert_eq!(doc.summary, "s");
@@ -4564,6 +5342,141 @@ mod tests {
         let err = validate_plan_json(r#"{"jobs":[{"title":"t","subjobs":{}}]}"#).unwrap_err();
         assert!(matches!(err, Error::Invalid(_)));
         assert!(validate_plan_json(&"x".repeat(DOC_MAX + 1)).is_err());
+        let err = validate_plan_json(r#"{"summary":"s","repo":"/tmp/repo"}"#).unwrap_err();
+        match err {
+            Error::Invalid(message) => {
+                assert!(message.contains("set together"), "{message}");
+            }
+            other => panic!("expected invalid, got {other:?}"),
+        }
+        let doc = validate_plan_json(
+            r#"{"summary":"s","repo":" /tmp/repo ","branch":" feat/x ","jobs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(doc.repo.as_deref(), Some("/tmp/repo"));
+        assert_eq!(doc.branch.as_deref(), Some("feat/x"));
+    }
+
+    #[test]
+    fn a_plan_fills_a_missing_repo_and_leaves_one_that_is_already_set() {
+        let mut conn = mem();
+        let root = std::env::temp_dir().join(format!(
+            "keel-plan-repo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_text = repo.to_str().unwrap();
+        let document = format!(
+            r#"{{"summary":"use this checkout","repo":"{repo}","branch":"feat/named","jobs":[]}}"#,
+            repo = repo_text
+        );
+
+        let id = create_item(&mut conn, intake(false)).unwrap();
+        let claim = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+        submit_plan(
+            &mut conn,
+            &id,
+            &claim.token,
+            &document,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        let (stored_repo, stored_branch): (String, String) = conn
+            .query_row(
+                "SELECT repo, target_branch FROM items WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_repo, repo_text);
+        assert_eq!(stored_branch, "feat/named");
+
+        let kept = item(&mut conn);
+        let claim =
+            claim_item(&mut conn, &kept, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+        submit_plan(
+            &mut conn,
+            &kept,
+            &claim.token,
+            &document,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        let (stored_repo, stored_branch): (String, String) = conn
+            .query_row(
+                "SELECT repo, target_branch FROM items WHERE id = ?1",
+                params![kept],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_repo, "/tmp/repo");
+        assert_eq!(stored_branch, "main");
+
+        let mut ops = intake(false);
+        ops.kind = "ops".into();
+        let ops_id = create_item(&mut conn, ops).unwrap();
+        let claim = claim_item(
+            &mut conn,
+            &ops_id,
+            ClaimSpec::daemon("grok:plan", Role::Plan),
+        )
+        .unwrap();
+        submit_plan(
+            &mut conn,
+            &ops_id,
+            &claim.token,
+            &document,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT repo FROM items WHERE id = ?1",
+                params![ops_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.is_none());
+
+        let blank = create_item(&mut conn, intake(false)).unwrap();
+        let claim = claim_item(
+            &mut conn,
+            &blank,
+            ClaimSpec::daemon("grok:plan", Role::Plan),
+        )
+        .unwrap();
+        let missing = r#"{"summary":"no checkout","repo":"/no/such","branch":"feat/x","jobs":[]}"#;
+        let err = submit_plan(
+            &mut conn,
+            &blank,
+            &claim.token,
+            missing,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not a git checkout"), "{err}");
+        assert_eq!(item_state(&mut conn, &blank), "planning");
+
+        set_item_repo(&mut conn, &blank, repo_text, "feat/from-card").unwrap();
+        let (stored_repo, stored_branch): (String, String) = conn
+            .query_row(
+                "SELECT repo, target_branch FROM items WHERE id = ?1",
+                params![blank],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_repo, repo_text);
+        assert_eq!(stored_branch, "feat/from-card");
+        let (state, message) =
+            conflict_of(set_item_repo(&mut conn, &blank, repo_text, "feat/again"));
+        assert_eq!(state, "planning");
+        assert!(message.contains("already set"), "{message}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5389,6 +6302,198 @@ mod tests {
             .unwrap();
         assert_eq!(diff, "head-sha");
         assert!(claim_token_job(&mut conn, &job).is_none());
+    }
+
+    fn unchanged() -> ImplementWorktree {
+        ImplementWorktree {
+            clean: true,
+            on_branch: true,
+            head_is_base: true,
+        }
+    }
+
+    fn set_kind(conn: &Connection, job: &str, kind: &str) {
+        conn.execute(
+            "UPDATE jobs SET kind = ?1 WHERE id = ?2",
+            params![kind, job],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn findings_close_without_a_commit_and_a_code_card_with_none_is_done() {
+        let mut conn = mem();
+        let (id, job, claim) = to_implementing(&mut conn);
+        set_kind(&conn, &job, "findings");
+        let err = submit_findings(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"summary":""}"#,
+            unchanged(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("summary or skipped"), "{err}");
+        assert_eq!(job_state(&mut conn, &job), "implementing");
+        submit_findings(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"skipped":"case (b), not (c)"}"#,
+            unchanged(),
+        )
+        .unwrap();
+        assert_eq!(job_state(&mut conn, &job), "accepted");
+        assert_eq!(item_state(&mut conn, &id), "done");
+        let stored: String = conn
+            .query_row(
+                "SELECT result_json FROM jobs WHERE id = ?1",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.contains("case (b)"));
+        assert_eq!(
+            written_outcome(&stored).as_deref(),
+            Some("skipped: case (b), not (c)")
+        );
+    }
+
+    #[test]
+    fn a_findings_job_that_commits_is_not_accepted() {
+        let mut conn = mem();
+        let (_id, job, claim) = to_implementing(&mut conn);
+        set_kind(&conn, &job, "findings");
+        let moved = ImplementWorktree {
+            clean: true,
+            on_branch: true,
+            head_is_base: false,
+        };
+        let (state, message) = conflict_of(submit_findings(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"summary":"wrote it down"}"#,
+            moved,
+        ));
+        assert_eq!(state, "implementing");
+        assert!(message.contains("HEAD moved"), "{message}");
+        assert_eq!(job_state(&mut conn, &job), "implementing");
+    }
+
+    #[test]
+    fn manual_waits_for_a_person_and_a_code_sibling_still_merges() {
+        let mut conn = mem();
+        let id = item(&mut conn);
+        let claim = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+        submit_plan(
+            &mut conn,
+            &id,
+            &claim.token,
+            r#"{"summary":"s","jobs":[{"title":"edit","kind":"code"},{"title":"ship","kind":"manual"},{"title":"look","kind":"findings"}]}"#,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        let jobs = approve(&mut conn, &id, "abc123").unwrap();
+        assert_eq!(jobs.len(), 3);
+        let code = claim_job(
+            &mut conn,
+            &jobs[0],
+            ClaimSpec::daemon("grok:code", Role::Implement),
+        )
+        .unwrap();
+        submit_implement(
+            &mut conn,
+            &jobs[0],
+            &code.token,
+            "head",
+            ImplementWorktree::ready(),
+        )
+        .unwrap();
+        let review = claim_job(
+            &mut conn,
+            &jobs[0],
+            ClaimSpec::daemon("claude:rev", Role::Review),
+        )
+        .unwrap();
+        submit_review(
+            &mut conn,
+            &jobs[0],
+            &review.token,
+            r#"{"verdict":"approve","summary":"ok","findings":[],"residual_risk":"none"}"#,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        let manual = claim_job(
+            &mut conn,
+            &jobs[1],
+            ClaimSpec::daemon("grok:manual", Role::Implement),
+        )
+        .unwrap();
+        submit_manual(
+            &mut conn,
+            &jobs[1],
+            &manual.token,
+            r#"{"summary":"ticket 12 is open"}"#,
+            unchanged(),
+        )
+        .unwrap();
+        assert_eq!(job_state(&mut conn, &jobs[1]), "awaiting_accept");
+        assert_eq!(item_state(&mut conn, &id), "implementing");
+        reject_job(&mut conn, &jobs[1], "wrong ticket").unwrap();
+        assert_eq!(job_state(&mut conn, &jobs[1]), "queued");
+        let manual = claim_job(
+            &mut conn,
+            &jobs[1],
+            ClaimSpec::daemon("grok:manual", Role::Implement),
+        )
+        .unwrap();
+        submit_manual(
+            &mut conn,
+            &jobs[1],
+            &manual.token,
+            r#"{"summary":"ticket 12 is open"}"#,
+            unchanged(),
+        )
+        .unwrap();
+        accept_job(&mut conn, &jobs[1]).unwrap();
+        assert_eq!(job_state(&mut conn, &jobs[1]), "accepted");
+        assert_eq!(item_state(&mut conn, &id), "implementing");
+        let look = claim_job(
+            &mut conn,
+            &jobs[2],
+            ClaimSpec::daemon("grok:look", Role::Implement),
+        )
+        .unwrap();
+        submit_findings(
+            &mut conn,
+            &jobs[2],
+            &look.token,
+            r#"{"summary":"the path is local"}"#,
+            unchanged(),
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "implementing");
+        accept_job(&mut conn, &jobs[0]).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_merge");
+        let (_facts, leaves) = merge_facts(&mut conn, &id).unwrap();
+        let kinds: Vec<_> = leaves.iter().map(|leaf| leaf.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["code", "manual", "findings"]);
+    }
+
+    #[test]
+    fn a_code_job_cannot_close_as_findings() {
+        let mut conn = mem();
+        let (_id, job, claim) = to_implementing(&mut conn);
+        let (state, message) = conflict_of(submit_findings(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"summary":"no commit"}"#,
+            unchanged(),
+        ));
+        assert_eq!(state, "implementing");
+        assert!(message.contains("not findings"), "{message}");
     }
 
     #[test]
@@ -6347,5 +7452,75 @@ mod tests {
                 "merge",
             ]
         );
+    }
+
+    #[test]
+    fn a_question_stays_on_a_live_claim_and_is_not_a_dirty_retry() {
+        let mut conn = mem();
+        let id = create_item(&mut conn, intake(false)).unwrap();
+        let err = record_question(&mut conn, false, &id, r#"{"questions":[]}"#).unwrap_err();
+        assert!(err.to_string().contains("no live claim"), "{err}");
+        claim_item(&mut conn, &id, ClaimSpec::daemon("claude:plan", Role::Plan)).unwrap();
+        note_pane(&mut conn, &id, Some("session waiting in pane w:p1")).unwrap();
+        let item_id = record_question(
+            &mut conn,
+            false,
+            &id,
+            r#"{"questions":[{"question":"Which?","header":"Library","multi":false,"options":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(item_id, id);
+        let (question, pane) = visible_ask(&conn, &id).unwrap();
+        assert!(question.unwrap().contains("Library"));
+        assert!(pane.is_none());
+        release_item(&mut conn, &id, Release::human()).unwrap();
+        let (question, _) = visible_ask(&conn, &id).unwrap();
+        assert!(question.is_none());
+
+        let (_item, job, claim) = to_implementing(&mut conn);
+        record_question(&mut conn, true, &job, r#"{"questions":[{"header":"Go"}]}"#).unwrap();
+        let blocked: Option<String> = conn
+            .query_row(
+                "SELECT blocked_reason FROM jobs WHERE id = ?1",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(blocked.as_deref(), Some("question"));
+        let err = retry_job(&mut conn, &job).unwrap_err();
+        assert!(err.to_string().contains("dirty"), "{err}");
+        assert!(claim_token_job(&mut conn, &job).is_some());
+        release_job(&mut conn, &job, Release::human()).unwrap();
+        let blocked: Option<String> = conn
+            .query_row(
+                "SELECT blocked_reason FROM jobs WHERE id = ?1",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(blocked.is_none());
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT question_json FROM jobs WHERE id = ?1",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored.is_none());
+        conn.execute(
+            "UPDATE jobs SET blocked_reason = 'question' WHERE id = ?1",
+            params![job],
+        )
+        .unwrap();
+        let err = retry_job(&mut conn, &job).unwrap_err();
+        assert!(err.to_string().contains("dirty"), "{err}");
+        let again = claim_job(
+            &mut conn,
+            &job,
+            ClaimSpec::daemon("claude:impl", Role::Implement),
+        )
+        .unwrap();
+        assert!(!again.token.is_empty());
+        let _ = claim;
     }
 }

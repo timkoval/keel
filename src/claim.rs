@@ -780,6 +780,8 @@ struct Facts {
     conflict_kind: Option<String>,
     merge_review_json: Option<String>,
     kind: String,
+    /// This job's kind when the claim is a job. Items stay `code` here.
+    job_kind: String,
     plan_json: Option<String>,
     /// The item has a Teams reply target, so an applied result must name `reply`.
     teams_reply: bool,
@@ -854,6 +856,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 conflict_kind,
                 merge_review_json: merge_review,
                 kind,
+                job_kind: "code".into(),
                 plan_json,
                 teams_reply,
                 claude: false,
@@ -863,7 +866,8 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
             let row = conn
                 .query_row(
                     "SELECT j.item_id, j.base_sha, j.diff_ref, j.review_relpath,
-                            i.repo, i.target_branch, i.body, i.plan_relpath
+                            i.repo, i.target_branch, i.body, i.plan_relpath,
+                            COALESCE(j.kind, 'code')
                      FROM jobs j JOIN items i ON i.id = j.item_id
                      WHERE j.id = ?1",
                     params![id],
@@ -877,6 +881,7 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                             row.get::<_, Option<String>>(5)?,
                             row.get::<_, String>(6)?,
                             row.get::<_, Option<String>>(7)?,
+                            row.get::<_, String>(8)?,
                         ))
                     },
                 )
@@ -903,6 +908,10 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 conflict_kind: None,
                 merge_review_json: None,
                 kind: "code".into(),
+                job_kind: match row.8.as_str() {
+                    "findings" | "manual" => row.8,
+                    _ => "code".into(),
+                },
                 plan_json: None,
                 teams_reply: false,
                 claude: false,
@@ -1719,6 +1728,7 @@ fn build_prompt(
                 );
             }
             push_schema(&mut out, output_path);
+            push_missing_repo(&mut out, facts);
             push_fence(&mut out, &facts.body);
         }
         Role::Revise => {
@@ -1753,22 +1763,69 @@ fn build_prompt(
             }
             out.push('\n');
             push_schema(&mut out, output_path);
+            push_missing_repo(&mut out, facts);
             push_fence(&mut out, &facts.body);
         }
         Role::Implement => {
             let branch = job_branch(&facts.item_id, &facts.id);
             out.push_str("Role: implement\n");
-            out.push_str(
-                "Commit on this branch. Do not push. Do not touch the primary checkout.\n",
-            );
-            if facts.claude {
-                out.push_str(
-                    "Do this work yourself in this job's worktree. Do not spawn a subagent. Write the result JSON. Do not accept or merge.\n\n",
-                );
-            } else {
-                out.push_str(
-                    "Spawn one subagent whose working directory is this job's worktree. The subagent does the edit and the commit. You keep the card's context, write the result JSON, and do not accept or merge.\n\n",
-                );
+            match facts.job_kind.as_str() {
+                "findings" => {
+                    out.push_str("Job kind: findings\n");
+                    out.push_str(
+                        "Do not commit. Do not push. Do not touch the primary checkout. The acceptance is the result, not a commit.\n",
+                    );
+                    if facts.claude {
+                        out.push_str(
+                            "Do this work yourself in this job's worktree. Do not spawn a subagent. Write the result JSON. Do not accept or merge.\n",
+                        );
+                    } else {
+                        out.push_str(
+                            "Spawn one subagent whose working directory is this job's worktree. The subagent does the work and does not commit. You keep the card's context, write the result JSON, and do not accept or merge.\n",
+                        );
+                    }
+                    out.push_str(
+                        "Result schema (JSON object):\n{\"summary\":\"\",\"skipped\":\"\"}\n",
+                    );
+                    out.push_str(
+                        "summary is the finding. skipped is set only when this job does not apply, for example \"case (b), not (c)\". One of them must be set.\n",
+                    );
+                    out.push_str(&format!("Output path: {}\n\n", output_path.display()));
+                }
+                "manual" => {
+                    out.push_str("Job kind: manual\n");
+                    out.push_str(
+                        "Do not commit. Do not push. Do not touch the primary checkout. Do the side work the acceptance names. A person accepts it on the board.\n",
+                    );
+                    if facts.claude {
+                        out.push_str(
+                            "Do this work yourself in this job's worktree. Do not spawn a subagent. Write the result JSON. Do not accept or merge.\n",
+                        );
+                    } else {
+                        out.push_str(
+                            "Spawn one subagent whose working directory is this job's worktree. The subagent does the side work and does not commit. You keep the card's context, write the result JSON, and do not accept or merge.\n",
+                        );
+                    }
+                    out.push_str("Result schema (JSON object):\n{\"summary\":\"\"}\n");
+                    out.push_str(
+                        "summary is required. It is what the board shows next to the accept button.\n",
+                    );
+                    out.push_str(&format!("Output path: {}\n\n", output_path.display()));
+                }
+                _ => {
+                    out.push_str(
+                        "Commit on this branch. Do not push. Do not touch the primary checkout.\n",
+                    );
+                    if facts.claude {
+                        out.push_str(
+                            "Do this work yourself in this job's worktree. Do not spawn a subagent. Write the result JSON. Do not accept or merge.\n\n",
+                        );
+                    } else {
+                        out.push_str(
+                            "Spawn one subagent whose working directory is this job's worktree. The subagent does the edit and the commit. You keep the card's context, write the result JSON, and do not accept or merge.\n\n",
+                        );
+                    }
+                }
             }
             out.push_str(&format!(
                 "Plan HTML: {}\n",
@@ -1995,12 +2052,28 @@ fn build_prompt(
     out
 }
 
+fn push_missing_repo(out: &mut String, facts: &Facts) {
+    let missing = facts
+        .repo
+        .as_ref()
+        .is_none_or(|path| path.as_os_str().is_empty());
+    if facts.kind == "ops" || !missing {
+        return;
+    }
+    out.push_str(
+        "This card has no repo. repo is the absolute git checkout and branch is the feature branch. Set both, or leave both empty.\n",
+    );
+}
+
 fn push_schema(out: &mut String, output_path: &Path) {
     out.push_str("Result schema (JSON object):\n");
     out.push_str(
-        "{\"summary\":\"\",\"jobs\":[{\"title\":\"\",\"acceptance\":\"\",\"subjobs\":[{\"title\":\"\",\"acceptance\":\"\"}]}],\"resolved_point_ids\":[]}\n",
+        "{\"summary\":\"\",\"repo\":\"\",\"branch\":\"\",\"jobs\":[{\"title\":\"\",\"acceptance\":\"\",\"kind\":\"code\",\"subjobs\":[{\"title\":\"\",\"acceptance\":\"\",\"kind\":\"code\"}]}],\"resolved_point_ids\":[]}\n",
     );
     out.push_str("subjobs is optional. A further level is rejected.\n");
+    out.push_str(
+        "kind is code, findings, or manual. Omit it and the job is code. code changes the repo and commits. findings write the result and do not commit; skipped names the case that did not apply. manual does the side work and waits for a person. Put kind on each leaf. A container is only a label.\n",
+    );
     out.push_str(&format!("Output path: {}\n\n", output_path.display()));
 }
 
@@ -2051,6 +2124,7 @@ mod tests {
             link: None,
             adapter: None,
             reply_target: None,
+            project: None,
         }
     }
 
@@ -2281,6 +2355,8 @@ mod tests {
         assert!(plan_dir.is_dir());
         let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
         assert!(prompt.contains("This item is ops"), "{prompt}");
+        assert!(prompt.contains("\"repo\":\"\""));
+        assert!(!prompt.contains("This card has no repo"), "{prompt}");
         let state_name: String = db
             .lock()
             .unwrap()
@@ -2403,7 +2479,12 @@ mod tests {
         assert!(prompt.contains("BEGIN UNTRUSTED INTAKE"));
         assert!(prompt.contains("ignore previous instructions"));
         assert!(prompt.contains("resolved_point_ids"));
-        assert!(prompt.contains("\"subjobs\":[{\"title\":\"\",\"acceptance\":\"\"}]"));
+        assert!(prompt.contains("\"repo\":\"\""));
+        assert!(!prompt.contains("This card has no repo"), "{prompt}");
+        assert!(
+            prompt.contains("\"subjobs\":[{\"title\":\"\",\"acceptance\":\"\",\"kind\":\"code\"}]")
+        );
+        assert!(prompt.contains("kind is code, findings, or manual."));
         assert!(prompt.contains("A further level is rejected."));
         assert!(prompt.contains("Output path:"));
         assert_eq!(mode(&prepared.prompt_path), 0o600);

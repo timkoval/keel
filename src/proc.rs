@@ -424,6 +424,7 @@ mod tests {
                     link: None,
                     adapter: None,
                     reply_target: None,
+                    project: None,
                 },
             )
             .unwrap()
@@ -657,6 +658,7 @@ mod tests {
                     link: None,
                     adapter: None,
                     reply_target: None,
+                    project: None,
                 },
             )
             .unwrap()

@@ -52,6 +52,9 @@ pub struct Config {
     /// Used by `keel add` when the flag and the source block are both unset.
     /// `None` leaves the column on Grok.
     pub default_adapter: Option<String>,
+    /// Tag for a new card when the request omits one. Already normalized, with
+    /// no leading `#`. `None` stores no tag. A tag cleared on a card stays cleared.
+    pub project: Option<String>,
     /// One action on a card, when it should not use that card's worker.
     /// Keys are `file`, `plan`, `revise`, `implement`, `review`, `resolve`,
     /// `resolve_review`, `prepare`, and `apply`.
@@ -155,6 +158,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut source_adapters = BTreeMap::new();
     let mut auto_plan = BTreeSet::new();
     let mut default_adapter = None;
+    let mut project = None;
     let mut adapters = BTreeMap::new();
     let mut work_root_raw = None;
     let mut teams_raw = None;
@@ -175,6 +179,9 @@ fn resolve(spec: Spec) -> Result<Config> {
                 }
                 if let Some(value) = parsed.keys.get("default_adapter") {
                     default_adapter = Some(parse_worker_adapter(value)?);
+                }
+                if let Some(value) = parsed.keys.get("project") {
+                    project = crate::state::normalize_project(value)?;
                 }
                 if let Some(value) = parsed.keys.get("work_root") {
                     work_root_raw = Some(value.clone());
@@ -240,6 +247,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         source_adapters,
         auto_plan,
         default_adapter,
+        project,
         adapters,
         teams,
     })
@@ -634,6 +642,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         source_adapters: BTreeMap::new(),
         auto_plan: BTreeSet::new(),
         default_adapter: None,
+        project: None,
         adapters: BTreeMap::new(),
         teams: None,
     }
@@ -734,6 +743,31 @@ mod tests {
         assert_eq!(cfg.profile, "other");
         assert_eq!(cfg.port, 7441);
         assert_eq!(cfg.publish_root, PathBuf::from("/env/pub"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_is_normalized_and_a_bad_tag_is_rejected() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-cfg-project-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(dir.join("cfg/keel/config.toml"), "project = \"#Plant\"\n").unwrap();
+        let mut good = spec("/home/op");
+        good.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(good).unwrap();
+        assert_eq!(cfg.project.as_deref(), Some("plant"));
+
+        fs::write(dir.join("cfg/keel/config.toml"), "project = \"##plant\"\n").unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        let err = resolve(bad).unwrap_err();
+        assert!(err.to_string().contains("project"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

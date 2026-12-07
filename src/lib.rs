@@ -3,6 +3,7 @@
 //! The document port is GET-only.
 
 pub(crate) mod adapters;
+pub(crate) mod ask;
 pub(crate) mod claim;
 pub mod cli;
 pub(crate) mod config;
