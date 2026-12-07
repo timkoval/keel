@@ -46,4 +46,32 @@
   addEventListener("pagehide", snap);
   addEventListener("focusout", arm);
   arm();
+  var scroller = document.querySelector(".board");
+  if (scroller) {
+    var buttons = document.querySelectorAll("[data-nudge]");
+    for (var b = 0; b < buttons.length; b++) {
+      buttons[b].addEventListener("click", function () {
+        var dir = Number(this.getAttribute("data-nudge")) || 0;
+        scroller.scrollLeft += dir * columnStep(scroller);
+      });
+    }
+    // Shift+scroll moves the columns. A plain wheel stays on the column.
+    // Super and Command do not: the window manager takes Super, and Command zooms.
+    scroller.addEventListener("wheel", function (event) {
+      if (!event.shiftKey) return;
+      var raw = event.deltaX !== 0 ? event.deltaX : event.deltaY;
+      if (!raw) return;
+      var delta = raw;
+      if (event.deltaMode === 1) delta = raw * 40;
+      else if (event.deltaMode === 2) delta = raw * (scroller.clientWidth || 0);
+      scroller.scrollLeft += delta;
+      event.preventDefault();
+    }, { passive: false });
+  }
+  function columnStep(board) {
+    var col = board.querySelector(".col");
+    if (!col) return board.clientWidth || 0;
+    var gap = parseFloat(getComputedStyle(board).columnGap) || 0;
+    return col.getBoundingClientRect().width + gap;
+  }
 })();

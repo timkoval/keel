@@ -1,6 +1,6 @@
 //! Card, plan, queue, and board shells. The daemon is the only writer. Text is escaped.
 //! There is no markdown twin. The board and the card carry one pinned script that
-//! only restores scroll. Every other document stays `script-src 'none'`.
+//! restores scroll and steps the board sideways. Every other document stays `script-src 'none'`.
 
 use serde_json::{json, Value};
 
@@ -63,6 +63,8 @@ pub struct CardView {
     pub question: Option<Value>,
     /// Plain text when the pane is blocked and no question was stored.
     pub pane_wait: Option<String>,
+    /// `drop`, or `drop force` while an agent is holding the card. None hides the form.
+    pub drop_word: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +223,10 @@ impl InboxForm {
 }
 
 pub fn card_page(card: &CardView) -> String {
+    card_page_with(card, None)
+}
+
+pub fn card_page_with(card: &CardView, drop_error: Option<&str>) -> String {
     let doc = card_doc(card);
     let repo = card.repo.as_deref().filter(|value| !value.is_empty());
     let branch = card
@@ -262,6 +268,7 @@ pub fn card_page(card: &CardView) -> String {
             ("diff", &diff_block(&card.diff)),
             ("ops", &ops_forms(card)),
             ("body", &escape(&card.body)),
+            ("drop", &drop_form(card, drop_error)),
             (
                 "ask",
                 &ask_html(&card.id, card.question.as_ref(), card.pane_wait.as_deref()),
@@ -554,6 +561,27 @@ fn reply_form(card: &CardView) -> String {
         id = escape(&card.id),
         draft = escape(draft),
     )
+}
+
+fn drop_form(card: &CardView, error: Option<&str>) -> String {
+    if matches!(card.state.as_str(), "merged" | "dropped" | "done") {
+        return String::new();
+    }
+    let Some(word) = card.drop_word.as_deref().filter(|word| !word.is_empty()) else {
+        return String::new();
+    };
+    let mut out = format!(
+        "<form class=\"act\" method=\"post\" action=\"/i/{}/drop\">\n<label>type {}<input name=\"confirm\" maxlength=\"32\" required></label>\n",
+        escape(&card.id),
+        escape(word),
+    );
+    if let Some(error) = error.map(str::trim).filter(|text| !text.is_empty()) {
+        out.push_str("<p class=\"mono\">");
+        out.push_str(&escape(error));
+        out.push_str("</p>\n");
+    }
+    out.push_str("<button type=\"submit\">drop</button>\n</form>\n");
+    out
 }
 
 fn comment_form(card: &CardView) -> String {
@@ -1598,6 +1626,7 @@ mod tests {
             project: Some("plant".into()),
             question: None,
             pane_wait: None,
+            drop_word: Some("drop".into()),
         }
     }
 
@@ -1648,6 +1677,15 @@ mod tests {
         assert_keep_place(&html);
         assert!(html.contains("action=\"/i/k_abc/note\""));
         assert!(html.contains(">comment</button>"));
+        assert!(html.contains("action=\"/i/k_abc/drop\""));
+        assert!(html.contains(">type drop<"));
+        let mut held = sample_card();
+        held.drop_word = Some("drop force".into());
+        assert!(card_page(&held).contains(">type drop force<"));
+        let mut finished = sample_card();
+        finished.state = "dropped".into();
+        finished.drop_word = Some("drop".into());
+        assert!(!card_page(&finished).contains("action=\"/i/k_abc/drop\""));
         assert!(html.contains("keep the &lt;wire&gt;"));
         assert!(html.contains("Leaf: herdr &lt;agent&gt; failed"));
         assert!(!html.contains("herdr <agent>"));
@@ -2109,6 +2147,12 @@ mod tests {
         assert!(accept_at < details_at, "accept stays outside the fold");
         assert!(html.contains("<summary>2 jobs</summary>"));
         assert!(html.contains("<summary>worktree</summary>"));
+        assert!(html.contains("data-nudge=\"-1\">previous</button>"));
+        assert!(html.contains("data-nudge=\"1\">next</button>"));
+        assert!(html.contains("shift+scroll"));
+        assert!(KEEP_PLACE.contains("data-nudge"));
+        assert!(KEEP_PLACE.contains("shiftKey"));
+        assert!(!KEEP_PLACE.contains("metaKey"));
         assert!(!html.contains("<summary>more</summary>"));
         assert!(html.contains("href=\"https://github.com/example/repo/pull/9\">pr</a>"));
         assert!(!html.contains("href=\"/example/repo/pull/9\""));

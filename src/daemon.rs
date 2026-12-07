@@ -628,7 +628,15 @@ fn board_post_route(path: &str) -> Option<(&str, &str)> {
     }
     if !matches!(
         action,
-        "note" | "approve" | "apply" | "reject" | "reply" | "resolve-pr" | "repo" | "answer"
+        "note"
+            | "approve"
+            | "apply"
+            | "reject"
+            | "reply"
+            | "resolve-pr"
+            | "repo"
+            | "answer"
+            | "drop"
     ) {
         return None;
     }
@@ -714,6 +722,7 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
         "reject" => board_reject(shared, id, req),
         "reply" => board_reply(shared, id, req),
         "answer" => board_answer(shared, id, req),
+        "drop" => board_drop(shared, id, req),
         "resolve-pr" => board_resolve_pr(shared, id),
         _ => method_not_allowed("GET"),
     }
@@ -1543,6 +1552,75 @@ fn board_apply(shared: &Arc<Shared>, id: &str) -> Response {
     }
     maybe_auto_apply(shared, id);
     see_other("/board")
+}
+
+fn board_drop(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
+    let word = match form_field(&req.body, "confirm") {
+        Ok(word) => word.trim().to_string(),
+        Err(err) => return board_fail(err),
+    };
+    let expected = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match state::drop_confirm_word(&conn, id) {
+            Ok(word) => word.map(str::to_string),
+            Err(err) => return board_fail(err),
+        }
+    };
+    let Some(expected) = expected else {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        return match state::drop_item(&mut conn, id, false) {
+            Ok(()) => see_other(&format!("/i/{id}/card")),
+            Err(err) => board_fail(err),
+        };
+    };
+    if word != expected {
+        return card_drop_refused(shared, id, &format!("type {expected}"));
+    }
+    let force = expected == "drop force";
+    if force {
+        if let Err(err) = claim::empty_spawned_groups(&shared.db, id) {
+            return board_fail(err);
+        }
+    }
+    let dropped = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::drop_item(&mut conn, id, force)
+    };
+    if let Err(err) = dropped {
+        if let Error::Conflict { message, .. } = &err {
+            if message == "drop requires --force" {
+                return card_drop_refused(shared, id, "type drop force");
+            }
+        }
+        return board_fail(err);
+    }
+    let _ = publish_card(shared, id);
+    see_other(&format!("/i/{id}/card"))
+}
+
+fn card_drop_refused(shared: &Shared, id: &str, message: &str) -> Response {
+    let card = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match load_card(&conn, id, &shared.config) {
+            Ok(card) => card,
+            Err(err) => return board_fail(err),
+        }
+    };
+    let mut response = Response::html(render::card_page_with(&card, Some(message)));
+    response.status = 400;
+    response
 }
 
 fn board_reject(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
@@ -4874,6 +4952,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     project: row.get(19)?,
                     question: None,
                     pane_wait: None,
+                    drop_word: None,
                 })
             },
         )
@@ -4898,6 +4977,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     let (question, pane_wait) = state::visible_ask(conn, id)?;
     card.question = crate::ask::stored_question(question.as_deref());
     card.pane_wait = pane_wait;
+    card.drop_word = state::drop_confirm_word(conn, id)?.map(str::to_string);
     Ok(card)
 }
 
@@ -7104,6 +7184,84 @@ mod tests {
         let card = tcp(&cfg, "GET", &format!("/i/{short_id}/card"), None);
         assert!(String::from_utf8_lossy(&card.body)
             .contains("No repo matched. This stays in the inbox."));
+        drop(running);
+    }
+
+    #[test]
+    fn a_card_drops_only_after_the_word() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let created = post_item(&cfg, "Leave this", "body");
+        let id = created["id"].as_str().unwrap().to_string();
+        let card = tcp(&cfg, "GET", &format!("/i/{id}/card"), None);
+        let html = String::from_utf8(card.body).unwrap();
+        assert!(html.contains(&format!("action=\"/i/{id}/drop\"")));
+        assert!(html.contains(">type drop<"));
+        let wrong = tcp(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/drop"),
+            Some(b"confirm=please"),
+        );
+        assert_eq!(wrong.status, 400);
+        assert!(String::from_utf8_lossy(&wrong.body).contains("type drop"));
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row(
+                    "SELECT state FROM items WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state_name, "inbox");
+            conn.execute(
+                "UPDATE items SET claim_token = 'held' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        let held = tcp(&cfg, "GET", &format!("/i/{id}/card"), None);
+        assert!(String::from_utf8_lossy(&held.body).contains(">type drop force<"));
+        let short = tcp(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/drop"),
+            Some(b"confirm=drop"),
+        );
+        assert_eq!(short.status, 400);
+        assert!(String::from_utf8_lossy(&short.body).contains("type drop force"));
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row(
+                    "SELECT state FROM items WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state_name, "inbox");
+        }
+        let dropped = tcp(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/drop"),
+            Some(b"confirm=drop+force"),
+        );
+        assert_eq!(dropped.status, 303);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row(
+                    "SELECT state FROM items WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state_name, "dropped");
+        }
+        let gone = tcp(&cfg, "GET", &format!("/i/{id}/card"), None);
+        assert!(!String::from_utf8_lossy(&gone.body).contains(&format!("action=\"/i/{id}/drop\"")));
         drop(running);
     }
 

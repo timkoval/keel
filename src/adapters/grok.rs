@@ -1465,6 +1465,7 @@ mod tests {
             project: None,
             question: None,
             pane_wait: None,
+            drop_word: None,
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));
