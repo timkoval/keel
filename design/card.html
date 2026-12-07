@@ -7,6 +7,20 @@
 <title>{{title}}</title>
 <style>
 {{tokens}}
+.points li {
+  display: grid;
+  grid-template-columns: minmax(0, 16rem) auto minmax(0, 1fr);
+  align-items: start;
+}
+.points .mono { min-width: 0; overflow-wrap: anywhere; }
+.jobs li {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.2rem;
+}
+.jobs .mono, .jobs .chip { align-self: start; }
+.jobs .grow, .jobs li > .dim { flex: none; }
 .thread { list-style: none; margin: 1.1rem 0 0.4rem; padding: 0; }
 .thread li {
   margin: 0 0 0.7rem;
@@ -60,6 +74,9 @@
   color: var(--text);
   cursor: pointer;
 }
+@media (max-width: 700px) {
+  .points li { grid-template-columns: minmax(0, 1fr); }
+}
 </style>
 </head>
 <body>
@@ -72,6 +89,12 @@
 </header>
 <main>
   <h1>{{title}}</h1>
+  {{plan}}
+  {{body_lead}}
+  {{ask}}
+  {{thread}}
+  {{reply}}
+  {{comment}}
   <dl>
     <dt>source</dt><dd>{{source}}</dd>
     <dt>captured</dt><dd class="mono">{{created_at}}</dd>
@@ -86,14 +109,10 @@
     {{reason}}
     {{file_note}}
   </dl>
-  <pre class="body">{{body}}</pre>
+  {{body_rest}}
   {{drop}}
   {{diff}}
   {{ops}}
-  {{ask}}
-  {{thread}}
-  {{reply}}
-  {{comment}}
 </main>
 {{keep}}
 <script type="application/json" id="keel-doc">{{doc}}</script>

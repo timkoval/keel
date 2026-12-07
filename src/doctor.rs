@@ -1203,6 +1203,10 @@ mod tests {
             question: None,
             pane_wait: None,
             drop_word: None,
+            plan_summary: None,
+            sections: Vec::new(),
+            plan_jobs: Vec::new(),
+            previous_plan_url: None,
         });
         let path = cfg.docs_dir.join(id).join("card.html");
         fs::create_dir_all(path.parent().unwrap()).unwrap();

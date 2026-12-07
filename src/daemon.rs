@@ -4569,8 +4569,8 @@ fn board_response(shared: &Shared) -> Response {
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     let mut stmt = conn.prepare(
         "SELECT id, title, state, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason,
-                summary, conflict_kind, project
-             FROM items ORDER BY updated_at, id",
+                summary, conflict_kind, project, updated_at
+             FROM items ORDER BY updated_at DESC, id",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok((
@@ -4586,6 +4586,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             row.get::<_, String>(9)?,
             row.get::<_, Option<String>>(10)?,
             row.get::<_, Option<String>>(11)?,
+            row.get::<_, String>(12)?,
         ))
     })?;
     let mut items = Vec::new();
@@ -4603,6 +4604,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             summary,
             conflict_kind,
             project,
+            updated_at,
         ) = row?;
         if !render::safe_id(&id) {
             continue;
@@ -4635,6 +4637,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             id: id.clone(),
             title,
             state: state_name,
+            updated_at,
             card_url: config.card_url(&id),
             plan_url,
             pr_url: pr_url.filter(|url| state::https_url(url)),
@@ -4968,6 +4971,10 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     question: None,
                     pane_wait: None,
                     drop_word: None,
+                    plan_summary: None,
+                    sections: Vec::new(),
+                    plan_jobs: Vec::new(),
+                    previous_plan_url: None,
                 })
             },
         )
@@ -4975,7 +4982,15 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     let Some(mut card) = row else {
         return Err(Error::NotFound(id.to_string()));
     };
-    card.open_points = load_points(conn, id)?;
+    if let Some(plan) = load_plan(conn, id, config)? {
+        card.plan_summary = Some(plan.summary);
+        card.sections = plan.sections;
+        card.plan_jobs = plan.jobs;
+        card.previous_plan_url = plan.previous_url;
+        card.open_points = plan.open_points;
+    } else {
+        card.open_points = load_points(conn, id)?;
+    }
     card.turns = load_discussion(conn, config, &card)?;
     card.fixer = fixer_count(conn, id, &card.state)?;
     card.failures = load_card_failures(conn, id)?;
@@ -6658,7 +6673,7 @@ mod tests {
             String::from_utf8(tcp(&cfg, "GET", &format!("/i/{id}/card"), None).body).unwrap();
         assert!(card.contains("<span class=\"chip\">#plant</span>"));
         let board = String::from_utf8(tcp(&cfg, "GET", "/board", None).body).unwrap();
-        assert!(board.contains("<p class=\"mono dim\">#plant</p>"));
+        assert!(board.contains("<span class=\"tag\">#plant</span>"));
 
         let named = api(
             &cfg,
@@ -7000,13 +7015,12 @@ mod tests {
         let board = tcp(&cfg, "GET", "/board", None);
         assert_eq!(board.status, 200);
         let html = String::from_utf8(board.body).unwrap();
-        for name in ITEM_STATES {
-            assert!(
-                html.contains(&format!("<h2>{name}</h2>")),
-                "missing column {name}"
-            );
-        }
-        assert!(html.contains("<section class=\"col dropped\" data-state=\"dropped\">"));
+        assert!(!html.contains("<h2>inbox</h2>"), "{html}");
+        assert!(!html.contains("class=\"col "), "{html}");
+        let conflict = html.find("data-state=\"merge_conflict\"").unwrap();
+        let inbox = html.find("data-state=\"inbox\"").unwrap();
+        assert!(conflict < inbox, "a conflict stays above a moving card");
+        assert!(html.contains("class=\"rail\""));
         assert!(html.contains("Pin &lt;walk&gt;"));
         assert!(html.contains(&format!("/i/{id}/card")));
         assert!(html.contains("Leaf &lt;x&gt;"));
@@ -7022,6 +7036,7 @@ mod tests {
                 .to_string()
         ));
         assert!(html.contains(&format!("/i/{stuck_id}/plan")));
+        assert!(!html.contains(&format!("href=\"/i/{stuck_id}/plan\"")));
         assert!(!html.contains("action=\"/i/"));
         assert!(!html.contains(">approve</button>"));
         assert!(!html.contains(">comment</button>"));
@@ -7318,7 +7333,7 @@ mod tests {
                      plan_json = ?1, repo = ?2, target_branch = 'main'
                  WHERE id = ?3",
                 params![
-                    r#"{"summary":"s","jobs":[]}"#,
+                    r#"{"summary":"Pinned the wire","jobs":[]}"#,
                     repo.display().to_string(),
                     id
                 ],
@@ -9383,6 +9398,23 @@ mod tests {
         assert_eq!(repaired.body, fs::read(&canonical).unwrap());
         let old = tcp(&cfg, "GET", &format!("/i/{id}/plan/r/1"), None);
         assert_eq!(old.status, 200);
+        let card_html =
+            String::from_utf8(tcp(&cfg, "GET", &format!("/i/{id}/card"), None).body).unwrap();
+        let summary_at = card_html.find("Pin &lt;/script&gt;").expect("plan summary");
+        let section_at = card_html.find("Scope &lt;a&gt;").expect("section");
+        let comment_at = card_html
+            .find(&format!("action=\"/i/{id}/note\""))
+            .expect("comment");
+        let filed_at = card_html
+            .find("<pre class=\"body\">body</pre>")
+            .expect("filed body");
+        assert!(summary_at < section_at && section_at < comment_at && comment_at < filed_at);
+        assert!(card_html.contains(">Walk</span>"));
+        assert!(!card_html.contains(&format!("href=\"/i/{id}/plan\"")));
+        let card_doc = keel_doc(&card_html);
+        assert_eq!(card_doc["kind"], "card");
+        assert_eq!(card_doc["summary"], "Pin </script>");
+        assert_eq!(card_doc["jobs"][0]["title"], "Walk");
 
         let not_held = post(
             &cfg,
