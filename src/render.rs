@@ -1395,7 +1395,7 @@ fn live_policy_meta() -> String {
 
 fn live_csp() -> String {
     format!(
-        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-{}'",
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; manifest-src 'self'; script-src 'sha256-{}'",
         sha256_b64(KEEP_PLACE.as_bytes())
     )
 }
@@ -2150,6 +2150,10 @@ mod tests {
         assert!(html.contains("data-nudge=\"-1\">previous</button>"));
         assert!(html.contains("data-nudge=\"1\">next</button>"));
         assert!(html.contains("shift+scroll"));
+        assert!(html.contains("rel=\"manifest\" href=\"/manifest.webmanifest\""));
+        assert!(html.contains("rel=\"apple-touch-icon\" href=\"/icon-192.png\""));
+        assert!(!html.contains("serviceWorker"));
+        assert!(csp_header(&html).contains("manifest-src 'self'"));
         assert!(KEEP_PLACE.contains("data-nudge"));
         assert!(KEEP_PLACE.contains("shiftKey"));
         assert!(!KEEP_PLACE.contains("metaKey"));
