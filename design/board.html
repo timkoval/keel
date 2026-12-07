@@ -16,64 +16,53 @@
 {{tokens}}
 main { max-width: none; padding: 0.75rem; }
 .top { align-items: center; }
-.hint { margin-left: auto; font-size: 0.75rem; }
+.hint { margin-left: auto; font-size: var(--meta-size); }
 .board { max-width: 52rem; }
 .card {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) 11.5rem minmax(8.5rem, 0.8fr);
-  column-gap: 0.8rem;
-  align-items: center;
-  margin: 0 0 0.45rem;
-  padding: 0.55rem 0.6rem 0.4rem;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  column-gap: 1rem;
+  row-gap: 0.35rem;
+  align-items: baseline;
+  margin: 0 0 0.75rem;
+  padding: 0.8rem 0.9rem;
   background: var(--bg);
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
 }
-.card h3, .card .state, .card .rail { grid-row: 1; }
+.card h3, .card .state, .card .stop { grid-row: 1; }
 .card h3 { grid-column: 1; }
-.card .state { grid-column: 2; margin: 0; }
-.card .rail { grid-column: 3; }
-.card > :not(h3):not(.state):not(.rail) { grid-column: 1 / -1; }
+.card .state { grid-column: 2; }
+.card .stop { grid-column: 3; }
+.card > :not(h3):not(.state):not(.stop) { grid-column: 1 / -1; }
 .card.wait { border-left: 3px solid var(--amber); }
 .card.bad { border-left: 3px solid var(--danger); }
-.card.dim { opacity: 0.55; }
-.state {
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
+.state, .stop, .tag {
+  margin: 0;
   color: var(--text-dim);
+  font-size: var(--meta-size);
+  font-weight: 400;
   overflow-wrap: anywhere;
 }
-.tag {
-  color: var(--amber);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  font-weight: 400;
-}
-.rail { display: flex; align-items: center; min-width: 0; }
-.rail .step {
-  width: 0.5rem;
-  height: 0.5rem;
-  border-radius: 50%;
-  background: var(--line);
-  flex: 0 0 auto;
-}
-.rail .step.on { background: var(--green); }
-.rail .step.here { background: var(--amber); }
-.rail .step.bad { background: var(--danger); }
-.rail .line { flex: 1 1 auto; height: 2px; background: var(--line); min-width: 0.45rem; }
-.rail .line.done { background: var(--green); }
+.card.dim .state,
+.card.dim .stop,
+.card.dim .tag,
+.card.dim .mono,
+.card.dim .latest,
+.card.dim summary,
+.card.dim .role,
+.card.dim .chip { color: var(--text-dim); }
 .compose { margin-top: 0.45rem; }
 .compose-row { display: flex; gap: 0.35rem; }
 .compose input[type="text"],
 .compose textarea,
 .compose select {
   width: 100%;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 0;
   background: var(--bg);
   color: var(--text);
   font: inherit;
-  font-size: 0.85rem;
-  padding: 0.3rem 0.4rem;
+  padding: 0.4rem 0.5rem;
 }
 .compose-row input { flex: 1; min-width: 0; }
 .compose textarea {
@@ -86,66 +75,52 @@ main { max-width: none; padding: 0.75rem; }
 .compose summary {
   cursor: pointer;
   color: var(--text-dim);
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--meta-size);
 }
 .compose label {
   display: block;
   margin-top: 0.4rem;
   color: var(--text-dim);
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--meta-size);
 }
 .compose .note,
-.compose .err { margin: 0.4rem 0 0; font-size: 0.75rem; }
+.compose .err { margin: 0.4rem 0 0; font-size: var(--meta-size); }
 .compose .note { color: var(--text-dim); }
 .compose .err { color: var(--danger); margin-top: 0; margin-bottom: 0.35rem; }
-.compose button {
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  padding: 0.25rem 0.55rem;
-  border: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-}
 .diff {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 0.4rem 0;
   font-family: var(--font-mono);
-  font-size: 0.75rem;
+  font-size: var(--meta-size);
 }
 .card h3 {
-  font-size: 0.95rem;
+  font-size: var(--title-size);
   font-weight: 650;
-  line-height: 1.35;
-  margin: 0 0 0.3rem;
+  line-height: 1.3;
+  margin: 0;
   overflow-wrap: anywhere;
 }
 .card a { color: var(--text); text-decoration: none; }
-.card a:hover { color: var(--green); }
-.card a:focus-visible { outline: 1px solid var(--green); outline-offset: 2px; }
+.card h3 a:hover { text-decoration: underline; }
 .card .plan {
   display: inline-block;
   margin: 0 0.7rem 0.4rem 0;
-  color: var(--green);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
+  color: var(--text);
+  font-size: var(--meta-size);
+  text-decoration: underline;
 }
 .card details.more { margin-top: 0.2rem; }
 .card details.more summary {
   cursor: pointer;
   color: var(--text-dim);
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--meta-size);
 }
 .board .jobs a.review {
   margin-left: 0.4rem;
-  color: var(--green);
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  color: var(--text);
+  font-size: var(--meta-size);
+  text-decoration: underline;
 }
 .board .jobs .acts {
   grid-column: 1 / -1;
@@ -156,28 +131,17 @@ main { max-width: none; padding: 0.75rem; }
 .board .jobs .acts form.act { margin: 0; }
 .worktree {
   margin: 0.35rem 0 0;
-  font-size: 0.75rem;
+  font-size: var(--meta-size);
   overflow-wrap: anywhere;
 }
 .latest {
   display: block;
   margin: 0.35rem 0 0.15rem;
   color: var(--text-dim);
-  font-size: 0.8rem;
+  font-size: var(--meta-size);
   overflow-wrap: anywhere;
 }
 .act { margin: 0.45rem 0 0.1rem; }
-.act button {
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  padding: 0.25rem 0.55rem;
-  border: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-}
-.act button.approve { border-color: var(--green); color: var(--green); }
 .board .jobs li {
   display: grid;
   grid-template-columns: 7.6rem minmax(0, 1fr);
@@ -193,8 +157,9 @@ main { max-width: none; padding: 0.75rem; }
   border: none;
   border-radius: 0;
   padding: 0;
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  color: var(--text-dim);
+  font-family: var(--font-body);
+  font-size: var(--meta-size);
   line-height: 1.35;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -210,7 +175,7 @@ main { max-width: none; padding: 0.75rem; }
 .jobs li.cancelled .chip { color: var(--text-dim); }
 @media (max-width: 700px) {
   .card { grid-template-columns: 1fr; }
-  .card h3, .card .state, .card .rail { grid-column: 1; grid-row: auto; }
+  .card h3, .card .state, .card .stop { grid-column: 1; grid-row: auto; }
 }
 </style>
 </head>
@@ -218,7 +183,7 @@ main { max-width: none; padding: 0.75rem; }
 <header class="top">
   <span class="brand">keel</span>
   <span class="chip">board</span>
-  <span class="dim mono hint">approve</span>
+  <span class="dim hint">approve</span>
 </header>
 <main>
 {{compose}}

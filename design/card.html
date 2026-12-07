@@ -21,17 +21,17 @@
 }
 .jobs .mono, .jobs .chip { align-self: start; }
 .jobs .grow, .jobs li > .dim { flex: none; }
-.thread { list-style: none; margin: 1.1rem 0 0.4rem; padding: 0; }
+.plan, .talk, .facts { margin-top: 2.25rem; }
+.thread { list-style: none; margin: 0 0 1rem; padding: 0; }
 .thread li {
-  margin: 0 0 0.7rem;
-  padding: 0.45rem 0 0.15rem;
-  border-top: 1px solid var(--line);
+  margin: 0;
+  padding: 0.8rem 0;
+  border-top: 1px solid var(--edge);
 }
 .thread .who {
   display: block;
   margin-bottom: 0.2rem;
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--meta-size);
   color: var(--text-dim);
 }
 .thread p { margin: 0; overflow-wrap: anywhere; }
@@ -41,39 +41,30 @@
 .act label {
   display: block;
   color: var(--text-dim);
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: var(--meta-size);
 }
 .act textarea,
-.act input {
+.act input:not([type="radio"]):not([type="checkbox"]) {
   display: block;
   width: 100%;
   max-width: var(--measure);
   box-sizing: border-box;
-  min-height: 4.5rem;
   margin: 0.3rem 0;
-  padding: 0.4rem 0.5rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 0;
   background: var(--bg-elev);
   color: var(--text);
   font: inherit;
+}
+.act textarea {
+  min-height: 4.5rem;
   resize: vertical;
 }
-.act input {
-  min-height: 0;
-  resize: none;
+.act input:not([type="radio"]):not([type="checkbox"]) {
+  min-height: 2.75rem;
 }
-.act button {
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  padding: 0.3rem 0.6rem;
-  border: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text);
-  cursor: pointer;
-}
+.facts { font-size: var(--meta-size); }
+.facts pre.body { font-size: var(--meta-size); }
 @media (max-width: 700px) {
   .points li { grid-template-columns: minmax(0, 1fr); }
 }
@@ -90,29 +81,28 @@
 <main>
   <h1>{{title}}</h1>
   {{plan}}
-  {{body_lead}}
-  {{ask}}
-  {{thread}}
-  {{reply}}
-  {{comment}}
-  <dl>
-    <dt>source</dt><dd>{{source}}</dd>
-    <dt>captured</dt><dd class="mono">{{created_at}}</dd>
-    <dt>repo</dt><dd class="mono">{{repo_branch}}</dd>
-    {{repo_form}}
-    {{passes}}
-    {{pr}}
-    {{failures}}
-    {{results}}
-    {{kind}}
-    {{link}}
-    {{reason}}
-    {{file_note}}
-  </dl>
-  {{body_rest}}
-  {{drop}}
-  {{diff}}
-  {{ops}}
+  {{talk}}
+  <section class="facts">
+    <h2>details</h2>
+    <dl>
+      <dt>source</dt><dd>{{source}}</dd>
+      <dt>captured</dt><dd class="mono">{{created_at}}</dd>
+      <dt>repo</dt><dd class="mono">{{repo_branch}}</dd>
+      {{repo_form}}
+      {{passes}}
+      {{pr}}
+      {{failures}}
+      {{results}}
+      {{kind}}
+      {{link}}
+      {{reason}}
+      {{file_note}}
+    </dl>
+    {{body_rest}}
+    {{drop}}
+    {{diff}}
+    {{ops}}
+  </section>
 </main>
 {{keep}}
 <script type="application/json" id="keel-doc">{{doc}}</script>

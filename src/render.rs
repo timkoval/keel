@@ -277,16 +277,9 @@ pub fn card_page_with(card: &CardView, drop_error: Option<&str>) -> String {
             ("diff", &diff_block(&card.diff)),
             ("ops", &ops_forms(card)),
             ("plan", &plan_block(card)),
-            ("body_lead", &body_lead(card)),
+            ("talk", &talk_html(card)),
             ("body_rest", &body_rest(card)),
             ("drop", &drop_form(card, drop_error)),
-            (
-                "ask",
-                &ask_html(&card.id, card.question.as_ref(), card.pane_wait.as_deref()),
-            ),
-            ("thread", &thread_html(card)),
-            ("reply", &reply_form(card)),
-            ("comment", &comment_form(card)),
             ("doc", &json_for_html(&doc)),
         ],
     )
@@ -343,7 +336,7 @@ fn question_form(id: &str, question: &Value) -> String {
         out.push_str(&escape(body));
         out.push_str("</p>\n");
         if multi {
-            out.push_str("<p class=\"mono dim\">select any</p>\n");
+            out.push_str("<p class=\"dim\">select any</p>\n");
         }
         let input = if multi { "checkbox" } else { "radio" };
         if let Some(options) = part.get("options").and_then(Value::as_array) {
@@ -383,7 +376,7 @@ fn question_form(id: &str, question: &Value) -> String {
         out.push_str("\" maxlength=\"4000\"></label>\n");
     }
     out.push_str(
-        "<label>notes<textarea name=\"notes\" maxlength=\"4000\"></textarea></label>\n<button type=\"submit\">answer</button>\n</form>\n",
+        "<label>notes<textarea name=\"notes\" maxlength=\"4000\"></textarea></label>\n<button class=\"go\" type=\"submit\">answer</button>\n</form>\n",
     );
     out
 }
@@ -509,7 +502,7 @@ fn file_note(card: &CardView) -> String {
     if card.state != "inbox" || card.summary.is_empty() {
         return String::new();
     }
-    format!("<p class=\"mono dim\">{}</p>\n", escape(&card.summary))
+    format!("<p class=\"dim\">{}</p>\n", escape(&card.summary))
 }
 
 fn reason_row(reason: &Option<String>) -> String {
@@ -600,7 +593,7 @@ fn plan_block(card: &CardView) -> String {
     let Some(summary) = &card.plan_summary else {
         return String::new();
     };
-    let mut out = String::new();
+    let mut out = String::from("<section class=\"plan\">\n<h2>plan</h2>\n");
     out.push_str("<pre class=\"body\">");
     out.push_str(&escape(summary));
     out.push_str("</pre>\n");
@@ -617,6 +610,31 @@ fn plan_block(card: &CardView) -> String {
         out.push_str(&(card.plan_rev - 1).to_string());
         out.push_str("</a></p>\n");
     }
+    out.push_str("</section>\n");
+    out
+}
+
+/// The filed text, when there is no plan yet, sits in the same group as the comment.
+fn talk_html(card: &CardView) -> String {
+    let lead = body_lead(card);
+    let ask = ask_html(&card.id, card.question.as_ref(), card.pane_wait.as_deref());
+    let thread = thread_html(card);
+    let reply = reply_form(card);
+    let comment = comment_form(card);
+    if lead.is_empty() && ask.is_empty() && thread.is_empty() && reply.is_empty() && comment.is_empty()
+    {
+        return String::new();
+    }
+    let mut out = String::from("<section class=\"talk\">\n");
+    out.push_str(&lead);
+    if !ask.is_empty() || !thread.is_empty() || !reply.is_empty() {
+        out.push_str("<h2>thread</h2>\n");
+    }
+    out.push_str(&ask);
+    out.push_str(&thread);
+    out.push_str(&reply);
+    out.push_str(&comment);
+    out.push_str("</section>\n");
     out
 }
 
@@ -646,7 +664,7 @@ fn comment_form(card: &CardView) -> String {
         return String::new();
     }
     format!(
-        "<form class=\"act\" method=\"post\" action=\"/i/{}/note\">\n<label>comment<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">comment</button>\n</form>\n",
+        "<form class=\"act\" method=\"post\" action=\"/i/{}/note\">\n<label>comment<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button class=\"go\" type=\"submit\">comment</button>\n</form>\n",
         escape(&card.id)
     )
 }
@@ -1026,7 +1044,7 @@ fn inbox_form_html(form: &InboxForm) -> String {
         "<textarea name=\"text\" maxlength=\"32768\" required placeholder=\"what should change\">",
     );
     out.push_str(&escape(&form.text));
-    out.push_str("</textarea>\n<p class=\"note\">A short run fills the repo and branch, then planning starts. No matching repo stays here.</p>\n<button type=\"submit\">add</button>\n</form>\n");
+    out.push_str("</textarea>\n<p class=\"note\">A short run fills the repo and branch, then planning starts. No matching repo stays here.</p>\n<button class=\"go\" type=\"submit\">add</button>\n</form>\n");
     out
 }
 
@@ -1069,45 +1087,24 @@ fn row_class(item: &BoardItemView) -> &'static str {
     }
 }
 
-/// Five stops stand in for the fifteen states. None means the card has left the flow.
-fn rail_at(state: &str) -> Option<usize> {
+/// One word for where the card is. Dropped has no stop. The exact state stays beside it.
+fn stop_name(state: &str) -> Option<&'static str> {
     match state {
-        "inbox" => Some(0),
-        "planning" | "awaiting_plan_review" | "revision_requested" | "revising" => Some(1),
-        "awaiting_implementation" | "implementing" => Some(2),
+        "inbox" => Some("inbox"),
+        "planning" | "awaiting_plan_review" | "revision_requested" | "revising" => Some("plan"),
+        "awaiting_implementation" | "implementing" => Some("build"),
         "awaiting_merge" | "merge_conflict" | "merged" | "preparing" | "awaiting_approval"
-        | "applying" => Some(3),
-        "done" => Some(4),
+        | "applying" => Some("merge"),
+        "done" => Some("done"),
         _ => None,
     }
 }
 
-fn rail_html(item: &BoardItemView) -> String {
-    let at = rail_at(&item.state);
-    let settled = matches!(item.state.as_str(), "merged" | "done");
-    let mut out = String::from("<div class=\"rail\" aria-hidden=\"true\">");
-    for step in 0..5 {
-        if step > 0 {
-            let done = at.is_some_and(|at| step <= at);
-            out.push_str(if done {
-                "<span class=\"line done\"></span>"
-            } else {
-                "<span class=\"line\"></span>"
-            });
-        }
-        let class = match at {
-            Some(at) if step < at || (step == at && settled) => "step on",
-            Some(at) if step == at && item.state == "merge_conflict" => "step bad",
-            Some(at) if step == at && attention_rank(item) < 5 => "step here",
-            Some(at) if step == at => "step on",
-            _ => "step",
-        };
-        out.push_str("<span class=\"");
-        out.push_str(class);
-        out.push_str("\"></span>");
-    }
-    out.push_str("</div>\n");
-    out
+fn stop_html(item: &BoardItemView) -> String {
+    let Some(name) = stop_name(&item.state) else {
+        return String::new();
+    };
+    format!("<p class=\"stop\">{name}</p>\n")
 }
 
 fn board_item_html(item: &BoardItemView) -> String {
@@ -1129,7 +1126,7 @@ fn board_item_html(item: &BoardItemView) -> String {
     out.push_str("</h3>\n<p class=\"state\">");
     out.push_str(&escape(&item.state));
     out.push_str("</p>\n");
-    out.push_str(&rail_html(item));
+    out.push_str(&stop_html(item));
     out.push_str(&ask_html(
         &item.id,
         item.question.as_ref(),
@@ -2284,8 +2281,14 @@ mod tests {
         assert!(html.contains("class=\"card wait\" data-state=\"inbox\""));
         assert!(html.contains("class=\"card dim\" data-state=\"merged\""));
         assert!(html.contains("class=\"card dim\" data-state=\"dropped\""));
-        assert!(html.contains("class=\"step bad\""));
-        assert!(html.contains("class=\"step here\""));
+        assert!(html.contains("<p class=\"stop\">merge</p>"));
+        assert!(html.contains("<p class=\"stop\">plan</p>"));
+        assert!(html.contains("<p class=\"stop\">inbox</p>"));
+        let dropped = html.find("data-state=\"dropped\"").unwrap();
+        let dropped_end = html[dropped..].find("</article>").unwrap();
+        assert!(!html[dropped..dropped + dropped_end].contains("class=\"stop\""));
+        assert!(!html.contains("class=\"rail\""));
+        assert!(!html.contains("class=\"step"));
         let stuck = html.find(">Stuck</a>").unwrap();
         let review = html.find(">Review me</a>").unwrap();
         let flag = html.find(">Flag</a>").unwrap();
