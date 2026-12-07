@@ -605,6 +605,21 @@ fn route_tcp(req: &Request, shared: &Arc<Shared>) -> Response {
     }
     match req.path.as_str() {
         "/health" => Response::json(200, json!({ "ok": true })),
+        "/manifest.webmanifest" => Response::text(
+            200,
+            "application/manifest+json",
+            include_str!("../design/manifest.webmanifest"),
+        ),
+        "/icon-192.png" => Response::bytes(
+            200,
+            "image/png",
+            include_bytes!("../design/icon-192.png").to_vec(),
+        ),
+        "/icon-512.png" => Response::bytes(
+            200,
+            "image/png",
+            include_bytes!("../design/icon-512.png").to_vec(),
+        ),
         "/board" => board_response(shared),
         "/queue/plan-review" => queue_response(shared, QueueKind::Plan),
         "/queue/feedback" => queue_response(shared, QueueKind::Feedback),
@@ -7184,6 +7199,28 @@ mod tests {
         let card = tcp(&cfg, "GET", &format!("/i/{short_id}/card"), None);
         assert!(String::from_utf8_lossy(&card.body)
             .contains("No repo matched. This stays in the inbox."));
+        drop(running);
+    }
+
+    #[test]
+    fn the_board_manifest_is_an_icon_and_not_a_worker() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let manifest = tcp(&cfg, "GET", "/manifest.webmanifest", None);
+        assert_eq!(manifest.status, 200);
+        let text = String::from_utf8(manifest.body).unwrap();
+        assert!(text.contains("\"start_url\": \"/board\""));
+        assert!(!text.contains("serviceWorker"));
+        let icon = tcp(&cfg, "GET", "/icon-192.png", None);
+        assert_eq!(icon.status, 200);
+        assert!(icon.body.starts_with(b"\x89PNG"));
+        let large = tcp(&cfg, "GET", "/icon-512.png", None);
+        assert_eq!(large.status, 200);
+        assert!(large.body.starts_with(b"\x89PNG"));
+        let board = String::from_utf8(tcp(&cfg, "GET", "/board", None).body).unwrap();
+        assert!(board.contains("href=\"/manifest.webmanifest\""));
+        assert!(board.contains("manifest-src 'self'"));
+        assert!(!board.contains("serviceWorker"));
         drop(running);
     }
 
