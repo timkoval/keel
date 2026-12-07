@@ -7,23 +7,6 @@
 <title>{{title}}</title>
 <style>
 {{tokens}}
-.points li {
-  display: grid;
-  grid-template-columns: minmax(0, 16rem) auto minmax(0, 1fr);
-  align-items: start;
-}
-.points .mono { min-width: 0; overflow-wrap: anywhere; }
-.jobs li {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0.2rem;
-}
-.jobs .mono, .jobs .chip { align-self: start; }
-.jobs .grow, .jobs li > .dim { flex: none; }
-@media (max-width: 700px) {
-  .points li { grid-template-columns: minmax(0, 1fr); }
-}
 </style>
 </head>
 <body>
@@ -36,7 +19,6 @@
 <main>
   <h1>{{title}}</h1>
   <pre class="body">{{summary}}</pre>
-  <h2>sections</h2>
 {{sections}}
   <h2>open points</h2>
   <ul class="points">

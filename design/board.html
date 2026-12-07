@@ -14,35 +14,68 @@
 <title>board</title>
 <style>
 {{tokens}}
-main { max-width: none; padding: 0.75rem; }
-.top { align-items: center; }
-.hint { margin-left: auto; font-size: var(--meta-size); }
-.board { max-width: 52rem; }
-.card {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  column-gap: 1rem;
-  row-gap: 0.35rem;
-  align-items: baseline;
-  margin: 0 0 0.75rem;
-  padding: 0.8rem 0.9rem;
-  background: var(--bg);
-  border: 1px solid var(--edge);
+.top {
+  padding-left: max(1rem, calc((100% - 72rem) / 2 + 1rem));
+  padding-right: max(1rem, calc((100% - 72rem) / 2 + 1rem));
 }
-.card h3, .card .state, .card .stop { grid-row: 1; }
-.card h3 { grid-column: 1; }
-.card .state { grid-column: 2; }
-.card .stop { grid-column: 3; }
-.card > :not(h3):not(.state):not(.stop) { grid-column: 1 / -1; }
-.card.wait { border-left: 3px solid var(--amber); }
-.card.bad { border-left: 3px solid var(--danger); }
-.state, .stop, .tag {
-  margin: 0;
+main { max-width: 72rem; padding: 0.75rem 1rem 2.5rem; }
+.compose {
+  width: min(36rem, 100%);
+  margin: 1rem auto 0;
+}
+.compose::before {
+  content: "new card";
+  display: block;
+  margin-bottom: 0.45rem;
   color: var(--text-dim);
-  font-size: var(--meta-size);
-  font-weight: 400;
-  overflow-wrap: anywhere;
 }
+.compose textarea { min-height: 4.5rem; max-width: none; }
+.compose .note, .compose .err { max-width: none; margin: 0.45rem 0 0.2rem; }
+.board {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 1.25rem;
+}
+.labels, .card {
+  display: grid;
+  grid-template-columns: 1.25rem minmax(0, 1fr) 24ch 5ch;
+  column-gap: 1rem;
+  row-gap: 0.15rem;
+  align-items: baseline;
+  padding-right: 0.75rem;
+  padding-left: 0.75rem;
+}
+.labels {
+  margin: 0;
+  padding-top: 0.35rem;
+  padding-bottom: 0.35rem;
+  color: var(--text-dim);
+  border-bottom: 1px solid var(--edge);
+}
+.labels span:nth-child(4) { text-align: right; }
+.card {
+  margin: 0;
+  padding-top: 0.55rem;
+  padding-bottom: 0.55rem;
+  background: transparent;
+  border: 1px solid var(--edge);
+  border-radius: 0;
+}
+.card:hover { background: var(--bg-elev); }
+.card::before { content: ""; grid-column: 1; grid-row: 1; }
+.card.wait::before { content: "*"; color: var(--amber); }
+.card.bad::before { content: "!"; color: var(--danger); }
+.card h3, .card .state, .card .stop { grid-row: 1; margin: 0; }
+.card h3 { grid-column: 2; overflow-wrap: anywhere; }
+.card .state { grid-column: 3; white-space: nowrap; }
+.card .stop { grid-column: 4; text-align: right; color: var(--text); }
+.card.wait .stop { color: var(--amber); }
+.card.bad .stop { color: var(--danger); }
+.card > :not(h3):not(.state):not(.stop) { grid-column: 2 / -1; }
+.card p { margin: 0.3rem 0; }
+.state, .tag { color: var(--text-dim); }
+.card.dim h3 a,
 .card.dim .state,
 .card.dim .stop,
 .card.dim .tag,
@@ -51,131 +84,75 @@ main { max-width: none; padding: 0.75rem; }
 .card.dim summary,
 .card.dim .role,
 .card.dim .chip { color: var(--text-dim); }
-.compose { margin-top: 0.45rem; }
-.compose-row { display: flex; gap: 0.35rem; }
-.compose input[type="text"],
-.compose textarea,
-.compose select {
-  width: 100%;
-  border: 1px solid var(--edge);
-  border-radius: 0;
-  background: var(--bg);
-  color: var(--text);
-  font: inherit;
-  padding: 0.4rem 0.5rem;
-}
-.compose-row input { flex: 1; min-width: 0; }
-.compose textarea {
-  display: block;
-  min-height: 4.5rem;
-  margin-top: 0.3rem;
-  resize: vertical;
-}
-.compose details { margin-top: 0.35rem; }
-.compose summary {
-  cursor: pointer;
-  color: var(--text-dim);
-  font-size: var(--meta-size);
-}
-.compose label {
-  display: block;
-  margin-top: 0.4rem;
-  color: var(--text-dim);
-  font-size: var(--meta-size);
-}
-.compose .note,
-.compose .err { margin: 0.4rem 0 0; font-size: var(--meta-size); }
-.compose .note { color: var(--text-dim); }
-.compose .err { color: var(--danger); margin-top: 0; margin-bottom: 0.35rem; }
 .diff {
+  max-height: 14rem;
+  overflow: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  margin: 0.4rem 0;
-  font-family: var(--font-mono);
-  font-size: var(--meta-size);
+  margin: 0.45rem 0;
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--edge);
+  scrollbar-color: var(--edge) transparent;
 }
-.card h3 {
-  font-size: var(--title-size);
-  font-weight: 650;
-  line-height: 1.3;
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-.card a { color: var(--text); text-decoration: none; }
-.card h3 a:hover { text-decoration: underline; }
-.card .plan {
-  display: inline-block;
-  margin: 0 0.7rem 0.4rem 0;
-  color: var(--text);
-  font-size: var(--meta-size);
-  text-decoration: underline;
-}
-.card details.more { margin-top: 0.2rem; }
-.card details.more summary {
-  cursor: pointer;
-  color: var(--text-dim);
-  font-size: var(--meta-size);
-}
-.board .jobs a.review {
-  margin-left: 0.4rem;
-  color: var(--text);
-  font-size: var(--meta-size);
-  text-decoration: underline;
-}
-.board .jobs .acts {
-  grid-column: 1 / -1;
-  display: flex;
-  gap: 0.4rem;
-  margin: 0.25rem 0 0.1rem;
-}
-.board .jobs .acts form.act { margin: 0; }
-.worktree {
-  margin: 0.35rem 0 0;
-  font-size: var(--meta-size);
-  overflow-wrap: anywhere;
-}
-.latest {
-  display: block;
-  margin: 0.35rem 0 0.15rem;
-  color: var(--text-dim);
-  font-size: var(--meta-size);
-  overflow-wrap: anywhere;
-}
-.act { margin: 0.45rem 0 0.1rem; }
+.card .plan, .board .jobs a.review { text-decoration: underline; }
+.card .plan { margin-right: 1rem; }
+.board .jobs a.review { margin-left: 0.75rem; }
+.worktree, .latest { margin: 0.3rem 0 0; color: var(--text-dim); overflow-wrap: anywhere; }
+.latest { display: block; }
+.board .jobs { margin: 0.25rem 0; }
 .board .jobs li {
-  display: grid;
-  grid-template-columns: 7.6rem minmax(0, 1fr);
-  column-gap: 0.55rem;
-  align-items: start;
-  padding-top: 0.28rem;
-  padding-bottom: 0.28rem;
-  border-bottom: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  border: 0;
+  padding: 0.3rem 0;
 }
+.board .jobs .grow { flex: 1 1 0; min-width: 0; }
 .board .jobs .chip,
-.board .jobs .role {
-  max-width: 100%;
-  border: none;
-  border-radius: 0;
-  padding: 0;
-  color: var(--text-dim);
-  font-family: var(--font-body);
-  font-size: var(--meta-size);
-  line-height: 1.35;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 .board .jobs .role { color: var(--text-dim); }
-.board .jobs .failure {
-  display: block;
-  margin-top: 0.15rem;
-  overflow-wrap: anywhere;
+.board .jobs .grow .mono { margin-left: 1rem; }
+.board .jobs .failure { display: block; margin-left: 0; overflow-wrap: anywhere; }
+.board .jobs .acts {
+  flex: 1 1 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.75rem;
+  align-items: center;
 }
-.jobs li.label { color: var(--text-dim); font-size: 0.85rem; }
+.board .jobs .acts form.act {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.75rem;
+  align-items: center;
+  margin: 0;
+}
+.board .jobs .acts form.act:has(input) { flex: 0 1 auto; max-width: 36rem; }
+.board .jobs .acts input:not([type="radio"]):not([type="checkbox"]) {
+  display: inline-block;
+  width: auto;
+  flex: 1 1 12rem;
+  min-width: 8rem;
+  max-width: 24rem;
+  margin: 0;
+}
+.board .jobs .acts button { margin: 0; }
+.jobs li.label,
 .jobs li.cancelled,
 .jobs li.cancelled .chip { color: var(--text-dim); }
+details.more { margin: 0.15rem 0; }
 @media (max-width: 700px) {
-  .card { grid-template-columns: 1fr; }
-  .card h3, .card .state, .card .stop { grid-column: 1; grid-row: auto; }
+  .labels { display: none; }
+  .card { grid-template-columns: 1.25rem minmax(0, 1fr); }
+  .card h3 { grid-column: 2; grid-row: 1; }
+  .card .state {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: start;
+    max-width: calc(100% - 6ch);
+    white-space: normal;
+  }
+  .card .stop { grid-column: 2; grid-row: 2; justify-self: end; }
+  .board .jobs li { flex-direction: row; flex-wrap: wrap; align-items: baseline; }
 }
 </style>
 </head>
@@ -183,11 +160,11 @@ main { max-width: none; padding: 0.75rem; }
 <header class="top">
   <span class="brand">keel</span>
   <span class="chip">board</span>
-  <span class="dim hint">approve</span>
 </header>
 <main>
 {{compose}}
   <div class="board">
+    <p class="labels"><span></span><span>title</span><span>state</span><span>stop</span></p>
 {{rows}}
   </div>
 </main>

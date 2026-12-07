@@ -94,7 +94,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
    `claude` starts the interactive session in the Herdr workspace named `keel`. It does not focus that workspace. A session that is already running can still `keel claim` and `keel submit` itself.
 
-2. Read the plan. `keel open ID` opens the card. The current plan is on that page, above the thread and the comment box. An older revision stays at `/i/ID/plan/r/N`. `keel url --board` opens the board.
+2. Read the plan. `keel open ID` opens the card. The card is details, then the current plan, then jobs, then the thread and the comment box. An older revision stays at `/i/ID/plan/r/N`. `keel url --board` opens the board.
 
 3. Send it back, or accept it.
 

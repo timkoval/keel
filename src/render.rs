@@ -277,6 +277,7 @@ pub fn card_page_with(card: &CardView, drop_error: Option<&str>) -> String {
             ("diff", &diff_block(&card.diff)),
             ("ops", &ops_forms(card)),
             ("plan", &plan_block(card)),
+            ("jobs", &jobs_block(card)),
             ("talk", &talk_html(card)),
             ("body_rest", &body_rest(card)),
             ("drop", &drop_form(card, drop_error)),
@@ -600,8 +601,6 @@ fn plan_block(card: &CardView) -> String {
     out.push_str(&sections_html(&card.sections));
     out.push_str("<h2>open points</h2>\n<ul class=\"points\">\n");
     out.push_str(&points_html(&card.open_points));
-    out.push_str("</ul>\n<h2>jobs</h2>\n<ul class=\"jobs\">\n");
-    out.push_str(&jobs_html(&card.plan_jobs));
     out.push_str("</ul>\n");
     if let Some(url) = &card.previous_plan_url {
         out.push_str("<p class=\"dim\">previous <a href=\"");
@@ -611,6 +610,17 @@ fn plan_block(card: &CardView) -> String {
         out.push_str("</a></p>\n");
     }
     out.push_str("</section>\n");
+    out
+}
+
+/// The work list, after the plan and before the thread. Empty until a plan exists.
+fn jobs_block(card: &CardView) -> String {
+    if card.plan_summary.is_none() {
+        return String::new();
+    }
+    let mut out = String::from("<section class=\"work\">\n<h2>jobs</h2>\n<ul class=\"jobs\">\n");
+    out.push_str(&jobs_html(&card.plan_jobs));
+    out.push_str("</ul>\n</section>\n");
     out
 }
 
@@ -1901,6 +1911,7 @@ mod tests {
         }];
         card.previous_plan_url = Some("http://127.0.0.1:7431/i/k_abc/plan/r/1".into());
         let html = card_page(&card);
+        let details = html.find("<h2>details</h2>").unwrap();
         let plan = html.find("One &lt;plan&gt;").unwrap();
         let section = html.find("Scope &lt;a&gt;").unwrap();
         let points = html.find("<h2>open points</h2>").unwrap();
@@ -1908,7 +1919,7 @@ mod tests {
         let thread = html.find("<ul class=\"thread\">").unwrap();
         let comment = html.find("action=\"/i/k_abc/note\"").unwrap();
         let filed = html.find("<pre class=\"body\">filed body</pre>").unwrap();
-        assert!(plan < section && section < points && points < jobs);
+        assert!(details < plan && plan < section && section < points && points < jobs);
         assert!(jobs < thread && thread < comment && comment < filed);
         assert!(html.contains("href=\"/i/k_abc/plan/r/1\""));
         assert!(!html.contains("href=\"/i/k_abc/plan\""));
