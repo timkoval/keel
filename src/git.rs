@@ -555,6 +555,11 @@ fn resume_leaves(
         })
         .collect();
     for leaf in &pending {
+        // Findings and manual leaves are not commits. Recording the ord still
+        // lets a later cleanup drop their worktree.
+        if leaf.kind != "code" {
+            continue;
+        }
         if leaf.branch.as_deref().unwrap_or("").is_empty() {
             return Err(Error::Invalid(format!("job {} has no branch", leaf.id)));
         }
@@ -575,6 +580,11 @@ fn resume_leaves(
         return Err(Error::Invalid("integrate worktree is dirty".into()));
     }
     for leaf in pending {
+        if leaf.kind != "code" {
+            let head = rev_parse(worktree, "HEAD")?;
+            store_integrate(db, item_id, facts, &head, Some(leaf.ord))?;
+            continue;
+        }
         let leaf_branch = leaf.branch.as_deref().unwrap_or("");
         match merge_ref(worktree, leaf_branch, true)? {
             MergeResult::Clean => {

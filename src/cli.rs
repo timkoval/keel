@@ -98,6 +98,8 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("claim") => claim_cmd(config, &args[1..]),
         Some("run") => run_cmd(config, &args[1..]),
         Some("permit") => permit_cmd(config, &args[1..]),
+        Some("answer") => answer_cmd(config, &args[1..]),
+        Some("ask-hook") => ask_hook_cmd(config, &args[1..]),
         Some("heartbeat") => heartbeat_cmd(config, &args[1..]),
         Some("release") => release_cmd(config, &args[1..]),
         Some("note") => note_cmd(config, &args[1..]),
@@ -130,7 +132,7 @@ usage:
   keel status
   keel doctor
   keel tui
-  keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] [--reply-to JSON] TITLE
+  keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] [--reply-to JSON] [--project NAME] TITLE
   keel inbox
   keel list [--state STATE]
   keel show ID
@@ -141,6 +143,8 @@ usage:
   keel claim ID --role plan|revise|implement|review|prepare|apply
   keel run ID --role plan|revise|implement|review|prepare|apply [--adapter fake|grok|claude]
   keel permit ID [--once|--deny|--always]
+  keel answer ID [--option LABEL]... [--notes TEXT]
+  keel ask-hook --id ID
   keel heartbeat ID --token TOKEN
   keel release ID [--force]
   keel note ID TEXT
@@ -216,13 +220,15 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
     let mut drop_reason = None;
     let mut link = None;
     let mut reply_to = None;
+    let mut project = None;
+    let mut project_set = false;
     let mut title = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
             "--repo" | "--branch" | "--body" | "--adapter" | "--source" | "--external-id"
-            | "--kind" | "--drop" | "--link" | "--reply-to" => {
+            | "--kind" | "--drop" | "--link" | "--reply-to" | "--project" => {
                 let flag = arg.as_str();
                 i += 1;
                 let value = args
@@ -238,6 +244,10 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
                     "--drop" => drop_reason = Some(value.clone()),
                     "--link" => link = Some(value.clone()),
                     "--reply-to" => reply_to = Some(value.clone()),
+                    "--project" => {
+                        project_set = true;
+                        project = Some(value.clone());
+                    }
                     _ => body = Some(value.clone()),
                 }
             }
@@ -254,6 +264,10 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
             s if s.starts_with("--link=") => link = Some(s["--link=".len()..].to_string()),
             s if s.starts_with("--reply-to=") => {
                 reply_to = Some(s["--reply-to=".len()..].to_string())
+            }
+            s if s.starts_with("--project=") => {
+                project_set = true;
+                project = Some(s["--project=".len()..].to_string());
             }
             s if s.starts_with('-') => {
                 return Err(Error::Invalid(format!("unknown flag {s}")));
@@ -278,7 +292,7 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
         Some(text) => serde_json::from_str(&text)
             .map_err(|err| Error::Invalid(format!("reply-to is not JSON: {err}")))?,
     };
-    let payload = json!({
+    let mut payload = json!({
         "source": source.unwrap_or_else(|| "cli".into()),
         "external_id": external_id,
         "title": title,
@@ -291,6 +305,9 @@ fn add(config: &Config, args: &[String]) -> Result<()> {
         "link": link,
         "reply_to": reply_to,
     });
+    if project_set {
+        payload["project"] = json!(project.unwrap_or_default());
+    }
     let created = daemon_json(
         config,
         "POST",
@@ -475,6 +492,134 @@ fn run_claude(config: &Config, id: String, role: String, worker: Option<String>)
     println!("{}", claimed["snapshot"]["head"].as_str().unwrap_or("-"));
     println!("{}", claimed["lease_until"].as_str().unwrap_or(""));
     Ok(())
+}
+
+fn answer_cmd(config: &Config, args: &[String]) -> Result<()> {
+    let (id, options, notes) = parse_answer(args)?;
+    let resolved = resolve(config, &id)?;
+    let full_id = resolved["id"].as_str().unwrap_or("");
+    let kind = resolved["kind"].as_str().unwrap_or("");
+    let answer = crate::ask::answer_from_flags(&options, &notes)?;
+    let path = match kind {
+        "item" => format!("/v1/items/{full_id}/answer"),
+        "job" => format!("/v1/jobs/{full_id}/answer"),
+        other => return Err(Error::Invalid(format!("unknown kind {other}"))),
+    };
+    let body = json!({
+        "picks": answer.picks,
+        "others": answer.others,
+        "notes": answer.notes,
+    });
+    daemon_json_timeout(
+        config,
+        "POST",
+        &path,
+        Some(body.to_string().into_bytes()),
+        Duration::from_secs(45),
+    )?;
+    println!("answered");
+    Ok(())
+}
+
+fn parse_answer(args: &[String]) -> Result<(String, Vec<String>, String)> {
+    let mut id = None;
+    let mut options = Vec::new();
+    let mut notes = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--option" {
+            let value = args
+                .get(index + 1)
+                .filter(|value| !value.starts_with('-'))
+                .ok_or_else(|| Error::Invalid("missing option label".into()))?;
+            options.push(value.clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--option=") {
+            if value.is_empty() {
+                return Err(Error::Invalid("missing option label".into()));
+            }
+            options.push(value.to_string());
+            index += 1;
+            continue;
+        }
+        if arg == "--notes" {
+            let value = args
+                .get(index + 1)
+                .filter(|value| !value.starts_with('-'))
+                .ok_or_else(|| Error::Invalid("missing notes".into()))?;
+            if notes.is_some() {
+                return Err(Error::Invalid("one notes value".into()));
+            }
+            notes = Some(value.clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--notes=") {
+            if notes.is_some() {
+                return Err(Error::Invalid("one notes value".into()));
+            }
+            notes = Some(value.to_string());
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return Err(Error::Invalid(format!("unknown flag {arg}")));
+        }
+        if id.is_some() {
+            return Err(Error::Invalid("unexpected extra argument".into()));
+        }
+        id = Some(arg.clone());
+        index += 1;
+    }
+    let id = id.ok_or_else(|| Error::Invalid("missing id".into()))?;
+    Ok((id, options, notes.unwrap_or_default()))
+}
+
+/// Claude PreToolUse hook. Deny immediately, then store the question if the id is claimed.
+fn ask_hook_cmd(config: &Config, args: &[String]) -> Result<()> {
+    let id = parse_ask_id(args)?;
+    let mut raw = String::new();
+    io::stdin().read_to_string(&mut raw)?;
+    if let Some(question) = crate::ask::normalize_hook(&raw) {
+        if let Ok(resolved) = resolve(config, &id) {
+            let full_id = resolved["id"].as_str().unwrap_or("");
+            let kind = resolved["kind"].as_str().unwrap_or("");
+            let path = match kind {
+                "item" => format!("/v1/items/{full_id}/ask"),
+                "job" => format!("/v1/jobs/{full_id}/ask"),
+                _ => String::new(),
+            };
+            if !path.is_empty() {
+                if let Err(err) = daemon_json(
+                    config,
+                    "POST",
+                    &path,
+                    Some(json!({ "question": question }).to_string().into_bytes()),
+                ) {
+                    eprintln!("ask-hook: {err}");
+                }
+            }
+        }
+    }
+    print!("{}", crate::ask::deny_stdout());
+    Ok(())
+}
+
+fn parse_ask_id(args: &[String]) -> Result<String> {
+    if args.len() == 2 && args[0] == "--id" {
+        return Ok(args[1].clone());
+    }
+    if args.len() == 1 {
+        if let Some(id) = args[0].strip_prefix("--id=") {
+            if !id.is_empty() {
+                return Ok(id.to_string());
+            }
+        }
+    }
+    Err(Error::Invalid("usage: keel ask-hook --id ID".into()))
 }
 
 fn permit_cmd(config: &Config, args: &[String]) -> Result<()> {

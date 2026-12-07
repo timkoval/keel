@@ -40,6 +40,8 @@ pub(crate) struct Row {
     pub title: String,
     pub permit_kind: Option<String>,
     pub permit_text: Option<String>,
+    /// Labels for a Claude question. Empty for a grok permit.
+    pub ask_options: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +85,11 @@ pub(crate) enum Effect {
         kind: Kind,
         id: String,
         choice: String,
+    },
+    Answer {
+        kind: Kind,
+        id: String,
+        label: String,
     },
 }
 
@@ -184,10 +191,10 @@ fn row_label(row: &Row) -> String {
         Kind::Item => "item",
         Kind::Job => "job",
     };
-    let permit = if row.permit_kind.is_some() {
-        " permit"
-    } else {
-        ""
+    let permit = match row.permit_kind.as_deref() {
+        Some("ask") => " question",
+        Some(_) => " permit",
+        None => "",
     };
     format!("{kind}  {}  {}  {}{permit}", row.state, row.id, row.title)
 }
@@ -266,7 +273,8 @@ fn apply_lease(rows: &mut Vec<Row>, body: &Value) {
             }
         }
         Some("item") => {
-            let Some((kind, text)) = waiting_permit(body) else {
+            let (kind, text, options) = lease_marks(body);
+            let Some(kind) = kind else {
                 return;
             };
             let Some(id) = body.get("id").and_then(Value::as_str) else {
@@ -277,7 +285,8 @@ fn apply_lease(rows: &mut Vec<Row>, body: &Value) {
                 .find(|row| row.kind == Kind::Item && row.id == id)
             {
                 row.permit_kind = Some(kind);
-                row.permit_text = Some(text);
+                row.permit_text = text;
+                row.ask_options = options;
             } else if render::safe_id(id) {
                 rows.push(Row {
                     kind: Kind::Item,
@@ -285,7 +294,8 @@ fn apply_lease(rows: &mut Vec<Row>, body: &Value) {
                     state: text_field(body, "state"),
                     title: text_field(body, "worker_id"),
                     permit_kind: Some(kind),
-                    permit_text: Some(text),
+                    permit_text: text,
+                    ask_options: options,
                 });
             }
         }
@@ -312,6 +322,7 @@ fn item_row(value: &Value) -> Option<Row> {
         title: text_field(value, "title"),
         permit_kind: None,
         permit_text: None,
+        ask_options: Vec::new(),
     })
 }
 
@@ -323,10 +334,7 @@ fn job_row(value: &Value) -> Option<Row> {
     if !render::safe_id(id) {
         return None;
     }
-    let (permit_kind, permit_text) = match waiting_permit(value) {
-        Some((kind, text)) => (Some(kind), Some(text)),
-        None => (None, None),
-    };
+    let (permit_kind, permit_text, ask_options) = lease_marks(value);
     let worker = value.get("worker_id").and_then(Value::as_str).unwrap_or("");
     Some(Row {
         kind: Kind::Job,
@@ -339,7 +347,19 @@ fn job_row(value: &Value) -> Option<Row> {
         },
         permit_kind,
         permit_text,
+        ask_options,
     })
+}
+
+fn lease_marks(value: &Value) -> (Option<String>, Option<String>, Vec<String>) {
+    if let Some((kind, text)) = waiting_permit(value) {
+        return (Some(kind), Some(text), Vec::new());
+    }
+    let Some(question) = value.get("question").filter(|question| !question.is_null()) else {
+        return (None, None, Vec::new());
+    };
+    let view = crate::ask::tui_view(question);
+    (Some("ask".into()), Some(view.text), view.options)
 }
 
 fn waiting_permit(value: &Value) -> Option<(String, String)> {
@@ -594,7 +614,7 @@ impl App {
         let Some(row) = self.rows.get(self.selected) else {
             return vec![];
         };
-        if row.permit_kind.is_none() {
+        if row.permit_kind.as_deref().is_none_or(|kind| kind == "ask") {
             return vec![];
         }
         let id = row.id.clone();
@@ -607,12 +627,23 @@ impl App {
     }
 
     fn permit_if_question(&mut self, choice: char) -> Vec<Effect> {
-        let is_question = self
-            .rows
-            .get(self.selected)
-            .and_then(|row| row.permit_kind.as_deref())
-            == Some("question");
-        if !is_question {
+        let Some(row) = self.rows.get(self.selected) else {
+            return vec![];
+        };
+        if row.permit_kind.as_deref() == Some("ask") {
+            let Some(index) = choice.to_digit(10) else {
+                return vec![];
+            };
+            let Some(label) = row.ask_options.get(index as usize - 1) else {
+                return vec![];
+            };
+            return vec![Effect::Answer {
+                kind: row.kind,
+                id: row.id.clone(),
+                label: label.clone(),
+            }];
+        }
+        if row.permit_kind.as_deref() != Some("question") {
             return vec![];
         }
         self.permit(choice)
@@ -693,6 +724,22 @@ pub(crate) fn effect_call(effect: &Effect) -> Option<Call> {
                 format!("/v1/{root}/{id}/permit"),
                 Some(json!({ "choice": choice })),
                 5,
+            )
+        }
+        Effect::Answer { kind, id, label } if render::safe_id(id) => {
+            let root = match kind {
+                Kind::Item => "items",
+                Kind::Job => "jobs",
+            };
+            (
+                "POST",
+                format!("/v1/{root}/{id}/answer"),
+                Some(json!({
+                    "picks": [[label]],
+                    "others": [""],
+                    "notes": ""
+                })),
+                45,
             )
         }
         Effect::Open { id } if render::safe_id(id) => ("GET", format!("/v1/items/{id}"), None, 5),
@@ -835,6 +882,7 @@ fn summarize(effect: &Effect, value: &Value) -> String {
             line
         }
         Effect::Permit { choice, .. } => format!("permit {choice}"),
+        Effect::Answer { label, .. } => format!("answered {label}"),
         _ => state.to_string(),
     }
 }
@@ -860,6 +908,7 @@ mod tests {
             title: "title".into(),
             permit_kind: None,
             permit_text: None,
+            ask_options: Vec::new(),
         }
     }
 
@@ -871,6 +920,7 @@ mod tests {
             title: "grok:w".into(),
             permit_kind: permit_kind.map(str::to_string),
             permit_text: permit_kind.map(|_| "y / n / A".into()),
+            ask_options: Vec::new(),
         }
     }
 
@@ -907,6 +957,7 @@ mod tests {
             source_adapters: std::collections::BTreeMap::new(),
             auto_plan: std::collections::BTreeSet::new(),
             default_adapter: None,
+            project: None,
             adapters: std::collections::BTreeMap::new(),
             teams: None,
         };
@@ -1268,6 +1319,54 @@ mod tests {
         );
         assert_eq!(view.rows.len(), 2);
         assert_eq!(view.rows[1].kind, Kind::Job);
+    }
+
+    #[test]
+    fn a_claude_question_posts_an_answer_and_a_grok_question_stays_a_permit() {
+        let mut rows = item_rows(&json!({
+            "items": [{"id": "k_1", "state": "planning", "title": "plan"}]
+        }));
+        apply_lease(
+            &mut rows,
+            &json!({
+                "id": "k_1",
+                "kind": "item",
+                "state": "planning",
+                "question": {
+                    "questions": [{
+                        "question": "Which?",
+                        "header": "Library",
+                        "multi": false,
+                        "options": [{"label": "React"}, {"label": "Vue"}]
+                    }]
+                }
+            }),
+        );
+        assert_eq!(rows[0].permit_kind.as_deref(), Some("ask"));
+        let mut view = app(rows);
+        let effects = view.on_key(Key::Char('1'));
+        assert_eq!(
+            effects,
+            vec![Effect::Answer {
+                kind: Kind::Item,
+                id: "k_1".into(),
+                label: "React".into(),
+            }]
+        );
+        let call = effect_call(&effects[0]).unwrap();
+        assert_eq!(call.path, "/v1/items/k_1/answer");
+        assert_eq!(call.body.unwrap()["picks"][0][0], "React");
+        assert!(view.on_key(Key::Char('y')).is_empty());
+        let mut grok = app(vec![job("j_ask", Some("question"))]);
+        let permit = grok.on_key(Key::Char('1'));
+        assert_eq!(
+            permit,
+            vec![Effect::Permit {
+                kind: Kind::Job,
+                id: "j_ask".into(),
+                choice: "1".into(),
+            }]
+        );
     }
 
     #[test]

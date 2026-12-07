@@ -206,6 +206,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_feedback(&shared);
                 sweep_auto_merge(&shared);
                 sweep_feature_prs(&shared);
+                sweep_pane_wait(&shared);
                 spawn_intake(&shared);
                 spawn_board_file(&shared);
             });
@@ -377,6 +378,8 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "retry"
             | "merge"
             | "reopen"
+            | "answer"
+            | "ask"
     ) {
         return None;
     }
@@ -541,6 +544,8 @@ fn mutate_response(
             Target::Job => job_submit_response(shared, id, req),
         },
         "permit" => permit_response(shared, target, id, req, surface_cli),
+        "ask" => ask_response(shared, target, id, req),
+        "answer" => answer_response(shared, target, id, req),
         "accept" => job_action(target, action, || accept_response(shared, id, surface_cli)),
         "reject" => job_action(target, action, || {
             reject_response(shared, id, req, surface_cli)
@@ -589,7 +594,7 @@ fn resolve_response(shared: &Shared, id: Option<&str>) -> Response {
 }
 
 /// The document port serves pages. The only writes are the board's comment,
-/// approve, apply, reject, resolve-pr, inbox, and reply forms. Tailscale
+/// repo, approve, apply, reject, resolve-pr, inbox, and reply forms. Tailscale
 /// Serve forwards the whole port, so nothing else on it accepts a POST.
 fn route_tcp(req: &Request, shared: &Arc<Shared>) -> Response {
     if req.method == "POST" {
@@ -623,7 +628,7 @@ fn board_post_route(path: &str) -> Option<(&str, &str)> {
     }
     if !matches!(
         action,
-        "note" | "approve" | "apply" | "reject" | "reply" | "resolve-pr"
+        "note" | "approve" | "apply" | "reject" | "reply" | "resolve-pr" | "repo" | "answer"
     ) {
         return None;
     }
@@ -640,7 +645,7 @@ fn board_job_route(path: &str) -> Option<(&str, &str, &str)> {
     }
     let job_id = parts.next()?;
     let action = parts.next()?;
-    if parts.next().is_some() || !matches!(action, "accept" | "fix") {
+    if parts.next().is_some() || !matches!(action, "accept" | "fix" | "return") {
         return None;
     }
     if !render::safe_id(item_id) || !render::safe_id(job_id) {
@@ -691,6 +696,7 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
         return match action {
             "accept" => board_accept(shared, item_id, job_id),
             "fix" => board_fix(shared, item_id, job_id),
+            "return" => board_return(shared, item_id, job_id, req),
             _ => method_not_allowed("GET"),
         };
     }
@@ -702,10 +708,12 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
     }
     match action {
         "note" => board_note(shared, id, req),
+        "repo" => board_repo(shared, id, req),
         "approve" => board_approve(shared, id),
         "apply" => board_apply(shared, id),
         "reject" => board_reject(shared, id, req),
         "reply" => board_reply(shared, id, req),
+        "answer" => board_answer(shared, id, req),
         "resolve-pr" => board_resolve_pr(shared, id),
         _ => method_not_allowed("GET"),
     }
@@ -740,6 +748,7 @@ fn board_inbox(shared: &Arc<Shared>, req: &Request) -> Response {
         link: None,
         adapter: resolved,
         reply_target: None,
+        project: shared.config.project.clone(),
     };
     let created = {
         let mut conn = match lock_db(&shared.db) {
@@ -793,6 +802,31 @@ fn board_form_response(shared: &Shared, status: u16, form: &render::InboxForm) -
     let mut response = Response::html(render::board_page_with(&view, form));
     response.status = status;
     response
+}
+
+fn board_repo(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
+    let repo = match form_field(&req.body, "repo") {
+        Ok(repo) => repo,
+        Err(err) => return board_fail(err),
+    };
+    let branch = match form_field(&req.body, "branch") {
+        Ok(branch) => branch,
+        Err(err) => return board_fail(err),
+    };
+    let stored = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::set_item_repo(&mut conn, id, &repo, &branch)
+    };
+    if let Err(err) = stored {
+        return board_fail(err);
+    }
+    if let Err(err) = publish_card(shared, id) {
+        return board_fail(err);
+    }
+    see_other(&format!("/i/{id}/card"))
 }
 
 fn board_note(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
@@ -1145,6 +1179,57 @@ fn fix_note(json: &str) -> Option<String> {
         text = text.chars().take(4000).collect();
     }
     Some(text)
+}
+
+/// Send a manual job back. The note is what the next run reads. Not a review.
+fn board_return(shared: &Arc<Shared>, item_id: &str, job_id: &str, req: &Request) -> Response {
+    let text = match form_field(&req.body, "text") {
+        Ok(text) => text,
+        Err(err) => return board_fail(err),
+    };
+    if text.trim().is_empty() {
+        return board_fail(Error::Invalid("reject text is empty".into()));
+    }
+    let loaded = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match conn.query_row(
+            "SELECT item_id, state FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ) {
+            Ok(row) => Ok(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(job_id.to_string())),
+            Err(err) => Err(Error::Sqlite(err)),
+        }
+    };
+    let (owner, state_name) = match loaded {
+        Ok(row) => row,
+        Err(err) => return board_fail(err),
+    };
+    if owner != item_id {
+        return board_fail(Error::NotFound(job_id.to_string()));
+    }
+    if state_name != "awaiting_accept" {
+        return board_fail(Error::Conflict {
+            state: state_name,
+            message: "send back requires awaiting_accept".into(),
+        });
+    }
+    let rejected = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        state::reject_job(&mut conn, job_id, text.trim())
+    };
+    if let Err(err) = rejected {
+        return board_fail(err);
+    }
+    maybe_auto_implement(shared, job_id);
+    see_other("/board")
 }
 
 fn see_other(location: &str) -> Response {
@@ -2815,10 +2900,23 @@ fn claim_parallel_leaves(shared: &Shared, primary: &claim::Prepared) -> Vec<Held
         let Ok(conn) = lock_db(&shared.db) else {
             return Vec::new();
         };
+        // A findings or manual job writes its own result. It does not share a
+        // code batch, whose prompt tells every leaf to commit.
+        let primary_kind: String = conn
+            .query_row(
+                "SELECT COALESCE(kind, 'code') FROM jobs WHERE id = ?1",
+                params![primary.id],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| "code".into());
+        if primary_kind != "code" {
+            return Vec::new();
+        }
         let mut stmt = match conn.prepare(
             "SELECT id FROM jobs
              WHERE item_id = ?1 AND id != ?2 AND state = 'queued' AND claim_token IS NULL
                AND COALESCE(blocked_reason, '') = ''
+               AND COALESCE(kind, 'code') = 'code'
                AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = jobs.id)
              ORDER BY ord, id",
         ) {
@@ -3097,6 +3195,28 @@ fn board_message(status: u16, message: &str) -> Response {
     response
 }
 
+fn form_values(body: &[u8], name: &str) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for pair in text.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_form(key).ok().as_deref() == Some(name) {
+            if let Ok(decoded) = decode_form(value) {
+                let decoded = decoded.trim().to_string();
+                if !decoded.is_empty() {
+                    values.push(decoded);
+                }
+            }
+        }
+    }
+    values
+}
+
 fn form_optional(body: &[u8], name: &str) -> Result<String> {
     match form_field(body, name) {
         Ok(value) => Ok(value),
@@ -3366,6 +3486,179 @@ fn job_view(conn: &Connection, id: &str) -> Result<(String, String, String)> {
     .ok_or_else(|| Error::NotFound(id.to_string()))
 }
 
+fn ask_response(shared: &Shared, target: Target, id: &str, req: &Request) -> Response {
+    let obj = match json_object(&req.body) {
+        Ok(obj) => obj,
+        Err(err) => return fail(err),
+    };
+    let question = match obj.get("question") {
+        Some(value) => match crate::ask::require_question(value) {
+            Ok(text) => text,
+            Err(err) => return fail(err),
+        },
+        None => return fail(Error::Invalid("question is required".into())),
+    };
+    let item_id = {
+        let mut conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return fail(err),
+        };
+        match state::record_question(&mut conn, target == Target::Job, id, &question) {
+            Ok(item_id) => item_id,
+            Err(err) => return fail(err),
+        }
+    };
+    if let Err(err) = publish_card(shared, &item_id) {
+        eprintln!("keel: card {item_id} not published: {err}");
+    }
+    Response::json(200, json!({ "id": id, "ok": true }))
+}
+
+fn answer_response(shared: &Shared, target: Target, id: &str, req: &Request) -> Response {
+    let obj = match json_object(&req.body) {
+        Ok(obj) => obj,
+        Err(err) => return fail(err),
+    };
+    let answer = match crate::ask::answer_from_json(&obj) {
+        Ok(answer) => answer,
+        Err(err) => return fail(err),
+    };
+    match deliver_answer(shared, target == Target::Job, id, &answer) {
+        Ok(()) => Response::json(200, json!({ "id": id, "ok": true })),
+        Err(err) => fail(err),
+    }
+}
+
+fn board_answer(shared: &Shared, id: &str, req: &Request) -> Response {
+    let hold = {
+        let conn = match lock_db(&shared.db) {
+            Ok(conn) => conn,
+            Err(err) => return board_fail(err),
+        };
+        match state::question_hold(&conn, false, id) {
+            Ok(hold) => hold,
+            Err(err) => return board_fail(err),
+        }
+    };
+    let question = match crate::ask::stored_question(Some(&hold.question)) {
+        Some(question) => question,
+        None => return board_fail(Error::Invalid("question is not readable".into())),
+    };
+    let parts = question
+        .get("questions")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let mut picks = Vec::new();
+    let mut others = Vec::new();
+    for index in 0..parts {
+        picks.push(form_values(&req.body, &format!("q{index}")));
+        others.push(match form_optional(&req.body, &format!("other{index}")) {
+            Ok(text) => text,
+            Err(err) => return board_fail(err),
+        });
+    }
+    let notes = match form_optional(&req.body, "notes") {
+        Ok(text) => text,
+        Err(err) => return board_fail(err),
+    };
+    let answer = crate::ask::AnswerIn {
+        picks,
+        others,
+        notes,
+    };
+    match deliver_answer(shared, false, id, &answer) {
+        Ok(()) => see_other(&format!("/i/{id}/card")),
+        Err(err) => board_fail(err),
+    }
+}
+
+fn deliver_answer(
+    shared: &Shared,
+    on_job: bool,
+    id: &str,
+    answer: &crate::ask::AnswerIn,
+) -> Result<()> {
+    let hold = {
+        let conn = lock_db(&shared.db)?;
+        state::question_hold(&conn, on_job, id)?
+    };
+    let question = crate::ask::stored_question(Some(&hold.question))
+        .ok_or_else(|| Error::Invalid("question is not readable".into()))?;
+    let text = crate::ask::format_answer(&question, answer)?;
+    let mode = hold
+        .permission_mode
+        .as_deref()
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or("auto");
+    let agent = crate::herdr::agent_name(&hold.item_id, &claude::session_suffix(hold.role, mode));
+    let bin = crate::herdr::ensure_herdr_on_path()?;
+    crate::herdr::prompt_settled(&bin, &shared.config.data_dir, &agent, &text)?;
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::clear_answered(&mut conn, &hold)?;
+    }
+    if let Err(err) = publish_card(shared, &hold.item_id) {
+        eprintln!("keel: card {} not published: {err}", hold.item_id);
+    }
+    Ok(())
+}
+
+/// Claimed Claude panes. A blocked pane with no stored question leaves its text
+/// on the card. A question, or a pane that is not blocked, clears that text.
+fn sweep_pane_wait(shared: &Shared) {
+    let watches = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match state::pane_watches(&conn) {
+            Ok(watches) => watches,
+            Err(_) => return,
+        }
+    };
+    if watches.is_empty() {
+        return;
+    }
+    let Ok(bin) = crate::herdr::ensure_herdr_on_path() else {
+        return;
+    };
+    for watch in watches {
+        let agent = crate::herdr::agent_name(
+            &watch.item_id,
+            &claude::session_suffix(watch.role, &watch.mode),
+        );
+        let Ok(snap) = crate::herdr::agent_snap(&bin, &agent) else {
+            continue;
+        };
+        let write = if snap.absent {
+            crate::ask::PaneWrite::Clear
+        } else if snap.blocked && !watch.has_question {
+            match snap.pane_id.as_deref() {
+                Some(pane) => match crate::herdr::pane_text(&bin, pane, 40) {
+                    Ok(text) => {
+                        let note = crate::ask::pane_note(pane, &text);
+                        let Ok(mut conn) = lock_db(&shared.db) else {
+                            continue;
+                        };
+                        let _ = state::note_pane(&mut conn, &watch.item_id, Some(&note));
+                        continue;
+                    }
+                    Err(_) => crate::ask::PaneWrite::Leave,
+                },
+                None => crate::ask::PaneWrite::Leave,
+            }
+        } else {
+            crate::ask::pane_write(snap.blocked, watch.has_question, false)
+        };
+        if write == crate::ask::PaneWrite::Clear {
+            let Ok(mut conn) = lock_db(&shared.db) else {
+                continue;
+            };
+            let _ = state::note_pane(&mut conn, &watch.item_id, None);
+        }
+    }
+}
+
 fn permit_response(
     shared: &Shared,
     target: Target,
@@ -3421,17 +3714,20 @@ fn lease_row(conn: &Connection, target: Target, id: &str) -> Result<Value> {
     match target {
         Target::Job => conn
             .query_row(
-                "SELECT state, blocked_reason, pending_permit, claim_token IS NOT NULL, claim_worker
+                "SELECT state, blocked_reason, pending_permit, claim_token IS NOT NULL, claim_worker,
+                        question_json
                  FROM jobs WHERE id = ?1",
                 params![id],
                 |row| {
                     let pending = row.get::<_, Option<String>>(2)?;
+                    let question = row.get::<_, Option<String>>(5)?;
                     Ok(json!({
                         "id": id,
                         "kind": "job",
                         "state": row.get::<_, String>(0)?,
                         "blocked_reason": row.get::<_, Option<String>>(1)?,
                         "pending_permit": parse_permit(&pending),
+                        "question": crate::ask::stored_question(question.as_deref()),
                         "claimed": row.get::<_, i64>(3)? != 0,
                         "worker_id": row.get::<_, Option<String>>(4)?,
                     }))
@@ -3441,15 +3737,18 @@ fn lease_row(conn: &Connection, target: Target, id: &str) -> Result<Value> {
             .ok_or_else(|| Error::NotFound(id.to_string())),
         Target::Item => conn
             .query_row(
-                "SELECT state, claim_token IS NOT NULL, claim_worker FROM items WHERE id = ?1",
+                "SELECT state, claim_token IS NOT NULL, claim_worker, question_json
+                 FROM items WHERE id = ?1",
                 params![id],
                 |row| {
+                    let question = row.get::<_, Option<String>>(3)?;
                     Ok(json!({
                         "id": id,
                         "kind": "item",
                         "state": row.get::<_, String>(0)?,
                         "blocked_reason": Value::Null,
                         "pending_permit": Value::Null,
+                        "question": crate::ask::stored_question(question.as_deref()),
                         "claimed": row.get::<_, i64>(1)? != 0,
                         "worker_id": row.get::<_, Option<String>>(2)?,
                     }))
@@ -3526,7 +3825,8 @@ fn finish_worker(
     }
     if launch.role == state::Role::Implement {
         for leaf in &launch.cohort {
-            if let Err(err) = settle_implement(shared, &leaf.as_worker(), failure.as_deref()) {
+            if let Err(err) = settle_implement(shared, &leaf.as_worker(), failure.as_deref(), None)
+            {
                 note_log(
                     &shared.config.data_dir,
                     &leaf.id,
@@ -3554,7 +3854,7 @@ fn finish_worker(
         // A crash after the commit still counts. Local noise is restored first.
         let reason = err.to_string();
         if launch.role == state::Role::Implement {
-            match settle_implement(shared, launch, Some(&reason)) {
+            match settle_implement(shared, launch, Some(&reason), None) {
                 Ok(true) => {
                     start_ready_reviews(shared, &launch.id);
                     return;
@@ -3632,7 +3932,7 @@ fn apply_outcome(
             }
             Ok(())
         }
-        state::Role::Implement => settle_implement(shared, launch, None).map(|_| ()),
+        state::Role::Implement => settle_implement(shared, launch, None, output).map(|_| ()),
         state::Role::Review => {
             let document = output.ok_or_else(|| {
                 Error::Invalid(format!("{} did not write a review", launch.adapter))
@@ -3766,10 +4066,18 @@ fn detached_tree(path: &Path, expected_head: &str) -> Result<state::DetachedWork
 struct ImplementFacts {
     tree: state::ImplementWorktree,
     head: String,
+    kind: String,
 }
 
-/// `Ok(true)` when the commit was submitted. Local-only dirt is restored first.
-fn settle_implement(shared: &Shared, launch: &WorkerLaunch, reason: Option<&str>) -> Result<bool> {
+/// `Ok(true)` when the job moved forward. A code job needs a new commit.
+/// Findings are accepted with no commit. Manual waits for a person.
+/// Local-only dirt is restored first.
+fn settle_implement(
+    shared: &Shared,
+    launch: &WorkerLaunch,
+    reason: Option<&str>,
+    output: Option<&str>,
+) -> Result<bool> {
     if let Some(path) = launch.worktree.as_ref() {
         if let Err(err) = crate::git::restore_local_noise(path) {
             note_log(
@@ -3780,39 +4088,84 @@ fn settle_implement(shared: &Shared, launch: &WorkerLaunch, reason: Option<&str>
         }
     }
     let facts = implement_facts(shared, launch)?;
-    let submitted = facts.tree.clean && facts.tree.on_branch && !facts.tree.head_is_base;
-    let mut conn = lock_db(&shared.db)?;
-    if submitted {
-        state::submit_implement(
-            &mut conn,
-            &launch.id,
-            &launch.token,
-            &facts.head,
-            facts.tree,
-        )?;
-    } else {
-        state::fail_implement(
-            &mut conn,
-            &launch.id,
-            &launch.token,
-            !facts.tree.clean,
-            reason,
-        )?;
+    if facts.kind == "code" {
+        let submitted = facts.tree.clean && facts.tree.on_branch && !facts.tree.head_is_base;
+        let mut conn = lock_db(&shared.db)?;
+        if submitted {
+            state::submit_implement(
+                &mut conn,
+                &launch.id,
+                &launch.token,
+                &facts.head,
+                facts.tree,
+            )?;
+        } else {
+            state::fail_implement(
+                &mut conn,
+                &launch.id,
+                &launch.token,
+                !facts.tree.clean,
+                reason,
+            )?;
+        }
+        return Ok(submitted);
     }
-    Ok(submitted)
+    settle_written(shared, launch, &facts, reason, output)
+}
+
+/// Findings and manual must not land a commit. A worker error does not accept.
+fn settle_written(
+    shared: &Shared,
+    launch: &WorkerLaunch,
+    facts: &ImplementFacts,
+    reason: Option<&str>,
+    output: Option<&str>,
+) -> Result<bool> {
+    let fail = |dirty: bool, detail: Option<&str>| {
+        let mut conn = lock_db(&shared.db)?;
+        state::fail_implement(&mut conn, &launch.id, &launch.token, dirty, detail)?;
+        Ok(false)
+    };
+    if !facts.tree.clean {
+        return fail(true, reason.or(Some("dirty")));
+    }
+    if !facts.tree.on_branch {
+        return fail(false, Some("not on the job branch"));
+    }
+    if !facts.tree.head_is_base {
+        return fail(false, Some("HEAD moved"));
+    }
+    if let Some(reason) = reason {
+        return fail(false, Some(reason));
+    }
+    let Some(output) = output else {
+        return fail(false, Some("no result"));
+    };
+    if let Err(err) = state::written_result(output, &facts.kind) {
+        return fail(false, Some(&err.to_string()));
+    }
+    let mut conn = lock_db(&shared.db)?;
+    if facts.kind == "findings" {
+        state::submit_findings(&mut conn, &launch.id, &launch.token, output, facts.tree)?;
+    } else {
+        state::submit_manual(&mut conn, &launch.id, &launch.token, output, facts.tree)?;
+    }
+    Ok(true)
 }
 
 fn implement_facts(shared: &Shared, launch: &WorkerLaunch) -> Result<ImplementFacts> {
-    let (base, item_id, branch) = {
+    let (base, item_id, branch, kind) = {
         let conn = lock_db(&shared.db)?;
         conn.query_row(
-            "SELECT j.base_sha, j.item_id, j.branch FROM jobs j WHERE j.id = ?1",
+            "SELECT j.base_sha, j.item_id, j.branch, COALESCE(j.kind, 'code')
+             FROM jobs j WHERE j.id = ?1",
             params![launch.id],
             |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
                 ))
             },
         )?
@@ -3824,8 +4177,13 @@ fn implement_facts(shared: &Shared, launch: &WorkerLaunch) -> Result<ImplementFa
     let snap = crate::git::snapshot(path)?;
     let branch = branch.unwrap_or_else(|| format!("keel/{item_id}/{}", launch.id));
     let base = base.unwrap_or_default();
+    let kind = match kind.as_str() {
+        "findings" | "manual" => kind,
+        _ => "code".into(),
+    };
     Ok(ImplementFacts {
         head: snap.head.clone(),
+        kind,
         tree: state::ImplementWorktree {
             clean: snap.porcelain.is_empty(),
             on_branch: snap.branch == branch,
@@ -3942,7 +4300,7 @@ enum QueueKind {
 }
 
 fn create_response(shared: &Shared, body: &[u8]) -> Response {
-    let (mut raw, explicit) = match intake_from_json(body) {
+    let (mut raw, explicit, project_omitted) = match intake_from_json(body) {
         Ok(parsed) => parsed,
         Err(err) => return fail(err),
     };
@@ -3953,6 +4311,11 @@ fn create_response(shared: &Shared, body: &[u8]) -> Response {
         Ok(adapter) => adapter,
         Err(err) => return fail(err),
     };
+    // An omitted tag uses the profile default. An explicit empty tag stays empty,
+    // including on a later restart. A duplicate source id does not overwrite it.
+    if project_omitted {
+        raw.project = shared.config.project.clone();
+    }
     let id = {
         let mut conn = match lock_db(&shared.db) {
             Ok(conn) => conn,
@@ -3975,7 +4338,7 @@ fn create_response(shared: &Shared, body: &[u8]) -> Response {
     Response::json(200, body)
 }
 
-fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
+fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>, bool)> {
     let value: Value =
         serde_json::from_slice(body).map_err(|err| Error::Invalid(format!("json: {err}")))?;
     let obj = value
@@ -3999,6 +4362,11 @@ fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
             value,
         )?)),
     };
+    let project_omitted = !obj.contains_key("project");
+    let project = match optional_string(obj, "project")? {
+        None => None,
+        Some(value) => state::normalize_project(&value)?,
+    };
     Ok((
         RawIntake {
             source,
@@ -4012,8 +4380,10 @@ fn intake_from_json(body: &[u8]) -> Result<(RawIntake, Option<String>)> {
             link,
             adapter: None,
             reply_target,
+            project,
         },
         adapter,
+        project_omitted,
     ))
 }
 
@@ -4106,7 +4476,7 @@ fn board_response(shared: &Shared) -> Response {
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     let mut stmt = conn.prepare(
         "SELECT id, title, state, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason,
-                summary, conflict_kind
+                summary, conflict_kind, project
              FROM items ORDER BY updated_at, id",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -4122,6 +4492,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             row.get::<_, Option<String>>(8)?,
             row.get::<_, String>(9)?,
             row.get::<_, Option<String>>(10)?,
+            row.get::<_, Option<String>>(11)?,
         ))
     })?;
     let mut items = Vec::new();
@@ -4138,6 +4509,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             drop_reason,
             summary,
             conflict_kind,
+            project,
         ) = row?;
         if !render::safe_id(&id) {
             continue;
@@ -4183,7 +4555,15 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             link: link.filter(|url| state::https_url(url)),
             reason: drop_reason.filter(|text| !text.is_empty()),
             note,
+            project: project.filter(|text| !text.is_empty()),
+            question: None,
+            pane_wait: None,
         });
+        if let Ok((question, pane_wait)) = state::visible_ask(conn, &id) {
+            let last = items.last_mut().unwrap();
+            last.question = crate::ask::stored_question(question.as_deref());
+            last.pane_wait = pane_wait;
+        }
     }
     Ok(BoardView {
         columns: ITEM_STATES
@@ -4231,7 +4611,8 @@ fn ops_fields(
 
 fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<Vec<BoardJobView>> {
     let mut stmt = conn.prepare(
-        "SELECT id, parent_job_id, title, state, review_rev, review_json
+        "SELECT id, parent_job_id, title, state, review_rev, review_json,
+                COALESCE(kind, 'code'), result_json
          FROM jobs WHERE item_id = ?1 ORDER BY ord, id",
     )?;
     let rows = stmt.query_map(params![item_id], |row| {
@@ -4239,6 +4620,8 @@ fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<
         let state_name: String = row.get(3)?;
         let review_rev: i64 = row.get(4)?;
         let review_json: Option<String> = row.get(5)?;
+        let kind: String = row.get(6)?;
+        let result_json: Option<String> = row.get(7)?;
         let verdict = review_json
             .as_deref()
             .and_then(render::review_feedback)
@@ -4248,15 +4631,24 @@ fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<
             reviewed && state_name == "feedback_pending" && verdict.as_deref() == Some("approve");
         let risk = review_json.as_deref().is_some_and(render::review_has_risk);
         let fixable = approved || (reviewed && state_name == "feedback_pending" && risk);
+        let manual = kind == "manual" && state_name == "awaiting_accept";
+        let outcome = result_json
+            .as_deref()
+            .filter(|_| state_name == "accepted" || state_name == "awaiting_accept")
+            .and_then(state::written_outcome);
         Ok(BoardJobView {
             id: id.clone(),
             title: row.get(2)?,
             state: state_name,
             parent_id: row.get(1)?,
             container: false,
+            kind,
             review_url: reviewed.then(|| config.review_url(item_id, &id)),
-            accept_path: (approved && !risk).then(|| format!("/i/{item_id}/jobs/{id}/accept")),
+            accept_path: (manual || (approved && !risk))
+                .then(|| format!("/i/{item_id}/jobs/{id}/accept")),
             fix_path: fixable.then(|| format!("/i/{item_id}/jobs/{id}/fix")),
+            return_path: manual.then(|| format!("/i/{item_id}/jobs/{id}/return")),
+            outcome,
             failure: None,
         })
     })?;
@@ -4313,6 +4705,27 @@ fn job_failure(conn: &Connection, job_id: &str) -> Result<Option<String>> {
         return Ok(None);
     }
     Ok(detail.filter(|text| !text.is_empty() && text != "dirty" && text != "local noise"))
+}
+
+/// Findings and manual summaries, while the result is still the close of that job.
+fn load_card_results(conn: &Connection, item_id: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT title, result_json FROM jobs
+         WHERE item_id = ?1 AND result_json IS NOT NULL
+           AND state IN ('accepted', 'awaiting_accept')
+         ORDER BY ord, id",
+    )?;
+    let rows = stmt.query_map(params![item_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut results = Vec::new();
+    for row in rows {
+        let (title, json) = row?;
+        if let Some(outcome) = state::written_outcome(&json) {
+            results.push((title, outcome));
+        }
+    }
+    Ok(results)
 }
 
 fn load_latest_note(conn: &Connection, item_id: &str) -> Result<Option<String>> {
@@ -4417,7 +4830,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
         .query_row(
             "SELECT id, title, body, source, repo, target_branch, state, summary,
                     plan_rev, created_at, updated_at, pr_url, kind, prepare_json,
-                    link, drop_reason, apply_json, reply_draft, reply_sent
+                    link, drop_reason, apply_json, reply_draft, reply_sent, project
              FROM items WHERE id = ?1",
             params![id],
             |row| {
@@ -4448,6 +4861,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     fixer: None,
                     pr_url: row.get(11)?,
                     failures: Vec::new(),
+                    results: Vec::new(),
                     kind: row.get(12)?,
                     diff,
                     ops_ready,
@@ -4457,6 +4871,9 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     reply_draft,
                     reply_sent,
                     reply_can_send,
+                    project: row.get(19)?,
+                    question: None,
+                    pane_wait: None,
                 })
             },
         )
@@ -4468,6 +4885,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     card.turns = load_discussion(conn, config, &card)?;
     card.fixer = fixer_count(conn, id, &card.state)?;
     card.failures = load_card_failures(conn, id)?;
+    card.results = load_card_results(conn, id)?;
     if !card.pr_url.as_deref().is_some_and(state::https_url) {
         card.pr_url = None;
     }
@@ -4477,6 +4895,9 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     if card.drop_reason.as_deref().is_some_and(str::is_empty) {
         card.drop_reason = None;
     }
+    let (question, pane_wait) = state::visible_ask(conn, id)?;
+    card.question = crate::ask::stored_question(question.as_deref());
+    card.pane_wait = pane_wait;
     Ok(card)
 }
 
@@ -4582,7 +5003,8 @@ fn summary_from_plan_html(html: &str) -> Option<String> {
 
 fn list_items(conn: &Connection, state: Option<&str>) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, state, source, summary, repo, target_branch, created_at, updated_at
+        "SELECT id, title, state, source, summary, repo, target_branch, created_at, updated_at,
+                project
          FROM items
          WHERE (?1 IS NULL OR state = ?1)
          ORDER BY updated_at DESC, id DESC",
@@ -4598,6 +5020,7 @@ fn list_items(conn: &Connection, state: Option<&str>) -> Result<Vec<Value>> {
             "target_branch": row.get::<_, Option<String>>(6)?,
             "created_at": row.get::<_, String>(7)?,
             "updated_at": row.get::<_, String>(8)?,
+            "project": row.get::<_, Option<String>>(9)?,
         }))
     })?;
     let mut items = Vec::new();
@@ -4611,7 +5034,8 @@ fn load_item_json(conn: &Connection, id: &str, config: &Config) -> Result<Value>
     let row = conn
         .query_row(
             "SELECT id, title, body, source, external_id, repo, target_branch, state,
-                    summary, plan_rev, created_at, updated_at, kind, link, drop_reason
+                    summary, plan_rev, created_at, updated_at, kind, link, drop_reason,
+                    project
              FROM items WHERE id = ?1",
             params![id],
             |row| {
@@ -4631,6 +5055,7 @@ fn load_item_json(conn: &Connection, id: &str, config: &Config) -> Result<Value>
                     "kind": row.get::<_, String>(12)?,
                     "link": row.get::<_, Option<String>>(13)?,
                     "drop_reason": row.get::<_, Option<String>>(14)?,
+                    "project": row.get::<_, Option<String>>(15)?,
                 }))
             },
         )
@@ -5732,6 +6157,7 @@ fn views_from_plan(jobs: &[state::PlanJob]) -> Vec<PlanJobView> {
             parent_id: None,
             title: job.title.clone(),
             acceptance: job.acceptance.clone(),
+            kind: job.kind.clone(),
             container,
         });
         // No row id yet. The title is what the child points at so the page can indent.
@@ -5741,6 +6167,7 @@ fn views_from_plan(jobs: &[state::PlanJob]) -> Vec<PlanJobView> {
                 parent_id: Some(job.title.clone()),
                 title: child.title.clone(),
                 acceptance: child.acceptance.clone(),
+                kind: child.kind.clone(),
                 container: false,
             });
         }
@@ -5750,7 +6177,7 @@ fn views_from_plan(jobs: &[state::PlanJob]) -> Vec<PlanJobView> {
 
 fn load_job_views(conn: &Connection, id: &str) -> Result<Vec<PlanJobView>> {
     let mut stmt = conn.prepare(
-        "SELECT id, parent_job_id, title, acceptance
+        "SELECT id, parent_job_id, title, acceptance, COALESCE(kind, 'code')
          FROM jobs WHERE item_id = ?1 ORDER BY ord, id",
     )?;
     let rows = stmt.query_map(params![id], |row| {
@@ -5759,6 +6186,7 @@ fn load_job_views(conn: &Connection, id: &str) -> Result<Vec<PlanJobView>> {
             parent_id: row.get(1)?,
             title: row.get(2)?,
             acceptance: row.get(3)?,
+            kind: row.get(4)?,
             container: false,
         })
     })?;
@@ -6069,6 +6497,7 @@ mod tests {
             link: None,
             adapter: None,
             reply_target: None,
+            project: None,
         };
         let id = state::create_item(&mut conn, raw.clone()).unwrap();
         let teams = BTreeSet::from(["teams".to_string()]);
@@ -6104,6 +6533,87 @@ mod tests {
             .unwrap();
         let board_sources = BTreeSet::from(["board".to_string()]);
         assert!(wants_auto_plan(&conn, &unfiled, &board_sources).unwrap());
+    }
+
+    #[test]
+    fn an_omitted_project_uses_config_and_an_explicit_tag_wins() {
+        let _rm = Rm(scratch_dir());
+        let mut cfg = isolated(&_rm.0, free_port());
+        cfg.project = Some("plant".into());
+        let running = Running::start(cfg.clone()).unwrap();
+
+        let created = api(
+            &cfg,
+            "POST",
+            "/v1/items",
+            Some(br#"{"title":"From config","body":"b"}"#),
+        );
+        assert_eq!(
+            created.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&created.body)
+        );
+        let created: Value = serde_json::from_slice(&created.body).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let shown = api(&cfg, "GET", &format!("/v1/items/{id}"), None);
+        let shown: Value = serde_json::from_slice(&shown.body).unwrap();
+        assert_eq!(shown["project"], "plant");
+        let card =
+            String::from_utf8(tcp(&cfg, "GET", &format!("/i/{id}/card"), None).body).unwrap();
+        assert!(card.contains("<span class=\"chip\">#plant</span>"));
+        let board = String::from_utf8(tcp(&cfg, "GET", "/board", None).body).unwrap();
+        assert!(board.contains("<p class=\"mono dim\">#plant</p>"));
+
+        let named = api(
+            &cfg,
+            "POST",
+            "/v1/items",
+            Some(b"{\"title\":\"Named\",\"body\":\"b\",\"project\":\"#Other\"}"),
+        );
+        assert_eq!(
+            named.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&named.body)
+        );
+        let named: Value = serde_json::from_slice(&named.body).unwrap();
+        let named_id = named["id"].as_str().unwrap();
+        let shown = api(&cfg, "GET", &format!("/v1/items/{named_id}"), None);
+        let shown: Value = serde_json::from_slice(&shown.body).unwrap();
+        assert_eq!(shown["project"], "other");
+
+        let cleared = api(
+            &cfg,
+            "POST",
+            "/v1/items",
+            Some(br#"{"title":"Clear","body":"b","project":""}"#),
+        );
+        assert_eq!(
+            cleared.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&cleared.body)
+        );
+        let cleared: Value = serde_json::from_slice(&cleared.body).unwrap();
+        let cleared_id = cleared["id"].as_str().unwrap();
+        let shown = api(&cfg, "GET", &format!("/v1/items/{cleared_id}"), None);
+        let shown: Value = serde_json::from_slice(&shown.body).unwrap();
+        assert!(shown["project"].is_null());
+        let card = String::from_utf8(tcp(&cfg, "GET", &format!("/i/{cleared_id}/card"), None).body)
+            .unwrap();
+        assert!(!card.contains("#plant"));
+        assert!(!card.contains("#other"));
+
+        let bad = api(
+            &cfg,
+            "POST",
+            "/v1/items",
+            Some(b"{\"title\":\"Bad\",\"body\":\"b\",\"project\":\"##no\"}"),
+        );
+        assert_eq!(bad.status, 400, "{}", String::from_utf8_lossy(&bad.body));
+        assert!(String::from_utf8_lossy(&bad.body).contains("project"));
+        drop(running);
     }
 
     fn api(cfg: &Config, method: &str, path: &str, body: Option<&[u8]>) -> Response {
@@ -7368,6 +7878,7 @@ mod tests {
                     link: None,
                     adapter: Some("grok".into()),
                     reply_target: None,
+                    project: None,
                 },
             )
             .unwrap();
@@ -8114,6 +8625,7 @@ mod tests {
                     link: None,
                     adapter: None,
                     reply_target: None,
+                    project: None,
                 },
             )
             .unwrap();

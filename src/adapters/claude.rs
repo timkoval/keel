@@ -191,7 +191,16 @@ pub(crate) fn execute(
         // reload this until it is started again.
         accept_repository(Path::new(repo))?;
     }
-    crate::herdr::prompt_claude(&herdr_bin, &agent, &cwd, &mode, &text, &allowed)?;
+    let settings = crate::ask::write_hook_settings(data_dir, &launch.id)?;
+    crate::herdr::prompt_claude(
+        &herdr_bin,
+        &agent,
+        &cwd,
+        &mode,
+        &text,
+        &allowed,
+        Some(settings.as_path()),
+    )?;
     let stop = Arc::new(AtomicBool::new(false));
     let output = thread::scope(|scope| {
         let flag = Arc::clone(&stop);

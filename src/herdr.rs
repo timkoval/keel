@@ -74,6 +74,7 @@ pub(crate) fn prompt_claude(
     mode: &str,
     prompt: &str,
     tools: &[String],
+    settings: Option<&Path>,
 ) -> Result<()> {
     check_name(agent)?;
     if mode.is_empty() || mode.chars().any(|ch| !(ch.is_ascii_alphanumeric())) {
@@ -126,10 +127,113 @@ pub(crate) fn prompt_claude(
         args.push("--allowedTools".into());
         args.push(tool.clone());
     }
+    if let Some(settings) = settings {
+        let path = settings
+            .to_str()
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| Error::Invalid("settings path is not utf-8".into()))?;
+        args.push("--settings".into());
+        args.push(path.into());
+    }
     herdr(bin, cwd, &args)?;
     args.clear();
     prompt_agent(bin, cwd, agent, prompt)?;
     Ok(())
+}
+
+/// Prompt a session that is already running. A busy pane is an error.
+/// This does not close the agent or start another one.
+pub(crate) fn prompt_settled(bin: &Path, cwd: &Path, agent: &str, prompt: &str) -> Result<()> {
+    check_name(agent)?;
+    if !agent_listed(bin, agent)? {
+        return Err(Error::Invalid("session is not running".into()));
+    }
+    match turn(bin, agent)? {
+        Turn::Absent => Err(Error::Invalid("session is not running".into())),
+        Turn::Unknown => prompt_agent(bin, cwd, agent, prompt),
+        Turn::Settled => {
+            if deliver(bin, cwd, agent, prompt)? {
+                Ok(())
+            } else {
+                Err(Error::Invalid("prompt was not accepted".into()))
+            }
+        }
+        Turn::Running => match wait_settled(bin, agent)? {
+            Settled::Ready => {
+                if deliver(bin, cwd, agent, prompt)? {
+                    Ok(())
+                } else {
+                    Err(Error::Invalid("prompt was not accepted".into()))
+                }
+            }
+            Settled::GiveUp => Err(Error::Invalid("session is still busy".into())),
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentSnap {
+    pub absent: bool,
+    pub blocked: bool,
+    pub pane_id: Option<String>,
+}
+
+pub(crate) fn agent_snap(bin: &Path, agent: &str) -> Result<AgentSnap> {
+    check_name(agent)?;
+    match herdr_value(
+        bin,
+        Path::new("."),
+        &["agent".into(), "get".into(), agent.into()],
+    ) {
+        Err(err) if err.to_string().contains("agent_not_found") => Ok(AgentSnap {
+            absent: true,
+            blocked: false,
+            pane_id: None,
+        }),
+        Err(err) => Err(err),
+        Ok(value) => {
+            let agent = value.get("result").and_then(|result| result.get("agent"));
+            let status = agent
+                .and_then(|agent| agent.get("agent_status"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let pane_id = agent
+                .and_then(|agent| agent.get("pane_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok(AgentSnap {
+                absent: false,
+                blocked: status == "blocked",
+                pane_id,
+            })
+        }
+    }
+}
+
+/// `herdr pane read` is plain text. Do not parse it as JSON.
+pub(crate) fn pane_text(bin: &Path, pane_id: &str, lines: u32) -> Result<String> {
+    if pane_id.is_empty()
+        || pane_id.len() > 80
+        || !pane_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == ':' || ch == '_' || ch == '-')
+    {
+        return Err(Error::Invalid("pane id is not a token".into()));
+    }
+    let count = lines.to_string();
+    herdr_text(
+        bin,
+        Path::new("."),
+        &[
+            "pane".into(),
+            "read".into(),
+            "--lines".into(),
+            count,
+            "--format".into(),
+            "text".into(),
+            pane_id.into(),
+        ],
+    )
 }
 
 pub(crate) fn agent_alive(bin: &Path, agent: &str) -> Result<bool> {
@@ -510,7 +614,29 @@ fn herdr(bin: &Path, cwd: &Path, args: &[String]) -> Result<Value> {
     herdr_value(bin, cwd, args)
 }
 
+fn herdr_text(bin: &Path, cwd: &Path, args: &[String]) -> Result<String> {
+    let output = herdr_output(bin, cwd, args)?;
+    String::from_utf8(output.stdout).map_err(|_| Error::Invalid("herdr output is not utf-8".into()))
+}
+
 fn herdr_value(bin: &Path, cwd: &Path, args: &[String]) -> Result<Value> {
+    if args.iter().any(|arg| arg == "--focus") {
+        return Err(Error::Invalid("refusing to focus a herdr workspace".into()));
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "-p" || arg == "--message" || arg == "bypassPermissions")
+    {
+        return Err(Error::Invalid("refusing a headless claude flag".into()));
+    }
+    let output = herdr_output(bin, cwd, args)?;
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Invalid("herdr output is not utf-8".into()))?;
+    serde_json::from_str(&text)
+        .map_err(|err| Error::Invalid(format!("herdr {} is not JSON: {err}", label(args))))
+}
+
+fn herdr_output(bin: &Path, cwd: &Path, args: &[String]) -> Result<std::process::Output> {
     if args.iter().any(|arg| arg == "--focus") {
         return Err(Error::Invalid("refusing to focus a herdr workspace".into()));
     }
@@ -537,10 +663,7 @@ fn herdr_value(bin: &Path, cwd: &Path, args: &[String]) -> Result<Value> {
             err.trim()
         )));
     }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|_| Error::Invalid("herdr output is not utf-8".into()))?;
-    serde_json::from_str(&text)
-        .map_err(|err| Error::Invalid(format!("herdr {} is not JSON: {err}", label(args))))
+    Ok(output)
 }
 
 fn label(args: &[String]) -> String {
@@ -553,7 +676,10 @@ fn label(args: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_name, agent_presence, close_agent, prompt_claude, AgentPresence};
+    use super::{
+        agent_name, agent_presence, agent_snap, close_agent, pane_text, prompt_claude,
+        prompt_settled, AgentPresence,
+    };
 
     fn scratch() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -652,11 +778,11 @@ esac
         use std::os::unix::fs::PermissionsExt;
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin, perms).unwrap();
-        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
-        prompt_claude(&bin, "kabc", &work, "plan", "second", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[], None).unwrap();
+        prompt_claude(&bin, "kabc", &work, "plan", "second", &[], None).unwrap();
         let other = dir.join("other");
         std::fs::create_dir_all(&other).unwrap();
-        prompt_claude(&bin, "kdef", &other, "auto", "third", &[]).unwrap();
+        prompt_claude(&bin, "kdef", &other, "auto", "third", &[], None).unwrap();
         let log = std::fs::read_to_string(state.join("log")).unwrap();
         assert!(log.contains("workspace create --label keel"), "{log}");
         assert!(log.contains("--no-focus"), "{log}");
@@ -764,8 +890,8 @@ esac
     fn a_busy_session_is_prompted_only_after_it_is_idle() {
         let dir = scratch();
         let (bin, work) = status_herdr(&dir);
-        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
-        prompt_claude(&bin, "kabc", &work, "auto", "second", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[], None).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "second", &[], None).unwrap();
         let log = std::fs::read_to_string(dir.join("state").join("log")).unwrap();
         let wait_at = log.find("agent wait").expect(&log);
         let second_prompt = log.rfind("agent prompt").expect(&log);
@@ -781,8 +907,8 @@ esac
         let (bin, work) = status_herdr(&dir);
         std::fs::write(dir.join("state").join("status"), "idle\n").unwrap();
         std::fs::write(dir.join("state").join("ignore-prompt"), "1\n").unwrap();
-        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
-        prompt_claude(&bin, "kabc", &work, "auto", "second", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[], None).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "second", &[], None).unwrap();
         let log = std::fs::read_to_string(dir.join("state").join("log")).unwrap();
         assert_eq!(log.matches("pane close").count(), 1, "{log}");
         assert_eq!(log.matches("agent start").count(), 2, "{log}");
@@ -794,10 +920,10 @@ esac
     fn a_session_that_stays_busy_is_replaced() {
         let dir = scratch();
         let (bin, work) = status_herdr(&dir);
-        prompt_claude(&bin, "kabc", &work, "auto", "first", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[], None).unwrap();
         std::fs::write(dir.join("state").join("wait-timeout"), "1\n").unwrap();
         std::fs::write(dir.join("state").join("status"), "working\n").unwrap();
-        prompt_claude(&bin, "kabc", &work, "auto", "second", &[]).unwrap();
+        prompt_claude(&bin, "kabc", &work, "auto", "second", &[], None).unwrap();
         let log = std::fs::read_to_string(dir.join("state").join("log")).unwrap();
         assert!(log.contains("agent wait"), "{log}");
         assert_eq!(log.matches("pane close").count(), 1, "{log}");
@@ -890,6 +1016,69 @@ esac
         let log = std::fs::read_to_string(state.join("log")).unwrap();
         assert!(log.contains("pane close wR:p9"), "{log}");
         assert!(log.contains("workspace close wR"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_answer_prompt_waits_and_does_not_close_the_pane() {
+        let dir = scratch();
+        let (bin, work) = status_herdr(&dir);
+        let settings = dir.join("hook.json");
+        std::fs::write(&settings, "{}\n").unwrap();
+        prompt_claude(
+            &bin,
+            "kabc",
+            &work,
+            "auto",
+            "first",
+            &[],
+            Some(settings.as_path()),
+        )
+        .unwrap();
+        prompt_settled(&bin, &work, "kabc", "Keel board answer").unwrap();
+        std::fs::write(dir.join("state").join("wait-timeout"), "1\n").unwrap();
+        std::fs::write(dir.join("state").join("status"), "blocked\n").unwrap();
+        let err = prompt_settled(&bin, &work, "kabc", "again").unwrap_err();
+        assert!(err.to_string().contains("still busy"), "{err}");
+        let log = std::fs::read_to_string(dir.join("state").join("log")).unwrap();
+        assert!(log.contains("--settings"), "{log}");
+        assert!(log.contains("agent wait"), "{log}");
+        assert!(!log.contains("pane close"), "{log}");
+        assert_eq!(log.matches("agent start").count(), 1, "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pane_read_stays_text_and_a_blocked_agent_is_blocked() {
+        let dir = scratch();
+        let bin = dir.join("herdr");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+  'agent get')
+    printf '%s\n' '{"result":{"agent":{"agent_status":"blocked","pane_id":"wKeel:p1"}}}'
+    ;;
+  'pane read')
+    printf '%s\n' 'Ask the human'
+    ;;
+  *)
+    echo "unexpected $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        let snap = agent_snap(&bin, "kabc").unwrap();
+        assert!(snap.blocked);
+        assert_eq!(snap.pane_id.as_deref(), Some("wKeel:p1"));
+        assert_eq!(pane_text(&bin, "wKeel:p1", 40).unwrap(), "Ask the human\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

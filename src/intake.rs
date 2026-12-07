@@ -148,7 +148,7 @@ pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSourc
         &cursor,
         &output,
     );
-    herdr::prompt_claude(&herdr_bin, &agent, &scratch, "auto", &prompt, &[])?;
+    herdr::prompt_claude(&herdr_bin, &agent, &scratch, "auto", &prompt, &[], None)?;
     let text = wait_for_result(&herdr_bin, &agent, &output)?;
     let parsed = cursor_from_result(&text);
     if let Ok(Some(next)) = &parsed {
@@ -362,7 +362,7 @@ fn run_board_file_claude(
         Err(err) => return Err(err.into()),
     }
     let prompt = board_file_prompt(draft, &output, &skill);
-    herdr::prompt_claude(&herdr_bin, &agent, &scratch, "auto", &prompt, &[])?;
+    herdr::prompt_claude(&herdr_bin, &agent, &scratch, "auto", &prompt, &[], None)?;
     let text = wait_for_result(&herdr_bin, &agent, &output);
     let _ = herdr::close_agent(&herdr_bin, &agent);
     let text = text?;

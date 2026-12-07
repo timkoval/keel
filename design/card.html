@@ -30,7 +30,8 @@
   font-family: var(--font-mono);
   font-size: 0.72rem;
 }
-.act textarea {
+.act textarea,
+.act input {
   display: block;
   width: 100%;
   max-width: var(--measure);
@@ -44,6 +45,10 @@
   color: var(--text);
   font: inherit;
   resize: vertical;
+}
+.act input {
+  min-height: 0;
+  resize: none;
 }
 .act button {
   font-family: var(--font-mono);
@@ -62,6 +67,7 @@
   <span class="brand">keel</span>
   <span class="mono id">{{item_id}}</span>
   <span class="chip">{{state}}</span>
+  {{project}}
   <span class="mono dim">r{{rev}}</span>
 </header>
 <main>
@@ -70,9 +76,11 @@
     <dt>source</dt><dd>{{source}}</dd>
     <dt>captured</dt><dd class="mono">{{created_at}}</dd>
     <dt>repo</dt><dd class="mono">{{repo_branch}}</dd>
+    {{repo_form}}
     {{passes}}
     {{pr}}
     {{failures}}
+    {{results}}
     {{kind}}
     {{link}}
     {{reason}}
@@ -81,6 +89,7 @@
   <pre class="body">{{body}}</pre>
   {{diff}}
   {{ops}}
+  {{ask}}
   {{thread}}
   {{reply}}
   {{comment}}

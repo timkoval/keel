@@ -219,8 +219,7 @@ pub(crate) fn execute(
         if let Err(err) = recorded {
             return stop_held(&mut held, err);
         }
-        if let Err(err) = attach_cohort(db, data_dir, launch, previous_pid, pid, pgid, &starttime)
-        {
+        if let Err(err) = attach_cohort(db, data_dir, launch, previous_pid, pid, pgid, &starttime) {
             return stop_held(&mut held, err);
         }
         // A dead leader is a failed bind. Kill it, and pick another port only
@@ -1453,6 +1452,7 @@ mod tests {
             fixer: None,
             pr_url: None,
             failures: vec![],
+            results: vec![],
             kind: "code".into(),
             diff: None,
             ops_ready: true,
@@ -1462,6 +1462,9 @@ mod tests {
             reply_draft: None,
             reply_sent: None,
             reply_can_send: false,
+            project: None,
+            question: None,
+            pane_wait: None,
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));
