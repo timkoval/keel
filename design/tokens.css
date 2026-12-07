@@ -5,12 +5,15 @@
   --text: #E7E4DC;        /* Keel */
   --text-dim: #9AA3AD;    /* Keel */
   --line: #2A3138;        /* Keel */
+  --edge: #5C6770;        /* row and control edge, 3:1 on --bg */
   --green: #B6D96A;       /* Keel, muted */
   --amber: #E0A45A;       /* Keel, muted */
   --danger: #E06B6B;      /* Keel */
   --font-body: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", "Iosevka", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --text-size: 1.0625rem;
+  --title-size: 1.35rem;
+  --meta-size: 0.875rem;
   --measure: 40rem;
   --pad: 1rem;
   --row: 2.25rem;
@@ -46,7 +49,7 @@ body {
 
 .mono, .id {
   font-family: var(--font-mono);
-  font-size: 0.85rem;
+  font-size: var(--meta-size);
 }
 
 .dim { color: var(--text-dim); }
@@ -55,13 +58,57 @@ body {
   flex: 0 0 auto;
   align-self: start;
   max-width: 100%;
-  color: var(--amber);
-  border: 1px solid var(--line);
+  color: var(--text-dim);
+  border: 1px solid var(--edge);
   border-radius: 999px;
   padding: 0 0.45rem;
-  font-size: 0.8rem;
+  font-size: var(--meta-size);
   line-height: 1.4;
   white-space: nowrap;
+}
+
+button {
+  font-family: var(--font-body);
+  font-size: var(--text-size);
+  min-height: 2.75rem;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--edge);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+
+button.go,
+button.approve {
+  background: var(--green);
+  border-color: var(--green);
+  color: var(--bg);
+  font-weight: 650;
+}
+
+textarea,
+input[type="text"],
+input:not([type]) {
+  border: 1px solid var(--edge);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  padding: 0.4rem 0.5rem;
+}
+
+textarea { min-height: 4.5rem; }
+
+input[type="text"],
+input:not([type]) { min-height: 2.75rem; }
+
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
 }
 
 main {
@@ -71,16 +118,16 @@ main {
 }
 
 h1 {
-  font-size: 1.35rem;
-  font-weight: 700;
+  font-size: var(--title-size);
+  font-weight: 650;
   line-height: 1.25;
   margin: 0 0 0.8rem;
 }
 
 h2 {
-  font-size: 1rem;
-  font-weight: 700;
-  margin: 1.1rem 0 0.35rem;
+  font-size: var(--text-size);
+  font-weight: 650;
+  margin: 0 0 0.6rem;
 }
 
 dl {
@@ -90,7 +137,10 @@ dl {
   margin: 0 0 1rem;
 }
 
-dt { color: var(--text-dim); }
+dt {
+  color: var(--text-dim);
+  font-size: var(--meta-size);
+}
 
 dd { margin: 0; }
 

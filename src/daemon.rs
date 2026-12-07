@@ -7020,7 +7020,7 @@ mod tests {
         let conflict = html.find("data-state=\"merge_conflict\"").unwrap();
         let inbox = html.find("data-state=\"inbox\"").unwrap();
         assert!(conflict < inbox, "a conflict stays above a moving card");
-        assert!(html.contains("class=\"rail\""));
+        assert!(html.contains("class=\"stop\""));
         assert!(html.contains("Pin &lt;walk&gt;"));
         assert!(html.contains(&format!("/i/{id}/card")));
         assert!(html.contains("Leaf &lt;x&gt;"));
