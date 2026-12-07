@@ -2705,6 +2705,46 @@ pub fn reject_job(conn: &mut Connection, job_id: &str, text: &str) -> Result<()>
     })
 }
 
+fn drop_needs_force(state: ItemState, claimed: bool, jobs: &[JobFlag]) -> bool {
+    claimed
+        || jobs.iter().any(|job| {
+            job.claimed || matches!(job.state, JobState::Implementing | JobState::InReview)
+        })
+        || matches!(
+            state,
+            ItemState::Planning
+                | ItemState::Revising
+                | ItemState::Implementing
+                | ItemState::Preparing
+                | ItemState::Applying
+        )
+}
+
+/// The word the card asks for. None when the item is already finished.
+pub fn drop_confirm_word(conn: &Connection, item_id: &str) -> Result<Option<&'static str>> {
+    let (state_name, claimed): (String, i64) = conn
+        .query_row(
+            "SELECT state, claim_token IS NOT NULL FROM items WHERE id = ?1",
+            params![item_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(item_id.to_string()))?;
+    let state = ItemState::parse(&state_name)?;
+    if is_terminal(state) {
+        return Ok(None);
+    }
+    let hot: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM jobs
+         WHERE item_id = ?1
+           AND (claim_token IS NOT NULL OR state IN ('implementing', 'in_review'))",
+        params![item_id],
+        |row| row.get(0),
+    )?;
+    let needs = drop_needs_force(state, claimed != 0, &[]) || hot > 0;
+    Ok(Some(if needs { "drop force" } else { "drop" }))
+}
+
 pub fn drop_item(conn: &mut Connection, item_id: &str, force: bool) -> Result<()> {
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
@@ -2712,18 +2752,7 @@ pub fn drop_item(conn: &mut Connection, item_id: &str, force: bool) -> Result<()
             return Err(conflict(item.state, "terminal items cannot be dropped"));
         }
         let jobs = job_flags(tx, item_id)?;
-        let needs_force = item.claim_token.is_some()
-            || jobs.iter().any(|job| {
-                job.claimed || matches!(job.state, JobState::Implementing | JobState::InReview)
-            })
-            || matches!(
-                item.state,
-                ItemState::Planning
-                    | ItemState::Revising
-                    | ItemState::Implementing
-                    | ItemState::Preparing
-                    | ItemState::Applying
-            );
+        let needs_force = drop_needs_force(item.state, item.claim_token.is_some(), &jobs);
         if needs_force && !force {
             return Err(conflict(item.state, "drop requires --force"));
         }

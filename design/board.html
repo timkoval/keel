@@ -9,7 +9,18 @@
 {{tokens}}
 main { max-width: none; padding: 0.75rem; }
 .top { align-items: center; }
-.hint { margin-left: auto; font-size: 0.75rem; }
+.nudge-row { margin-left: auto; display: flex; gap: 0.35rem; align-items: center; }
+.hint { margin-left: 0.75rem; font-size: 0.75rem; }
+.nudge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 0.2rem 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
 .board {
   display: flex;
   gap: 0.6rem;
@@ -235,7 +246,7 @@ main { max-width: none; padding: 0.75rem; }
 @media (max-width: 700px) {
   .board { flex-direction: column; }
   .col { flex: none; width: 100%; min-height: 0; max-height: none; }
-  .hint { display: none; }
+  .hint, .nudge-row { display: none; }
 }
 </style>
 </head>
@@ -243,6 +254,11 @@ main { max-width: none; padding: 0.75rem; }
 <header class="top">
   <span class="brand">keel</span>
   <span class="chip">board</span>
+  <span class="nudge-row">
+    <button type="button" class="nudge" data-nudge="-1">previous</button>
+    <button type="button" class="nudge" data-nudge="1">next</button>
+    <span class="dim">shift+scroll</span>
+  </span>
   <span class="dim mono hint">approve</span>
 </header>
 <main>
