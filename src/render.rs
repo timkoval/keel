@@ -1,6 +1,6 @@
 //! Card, plan, queue, and board shells. The daemon is the only writer. Text is escaped.
 //! There is no markdown twin. The board and the card carry one pinned script that
-//! restores scroll and steps the board sideways. Every other document stays `script-src 'none'`.
+//! restores scroll. Every other document stays `script-src 'none'`.
 
 use serde_json::{json, Value};
 
@@ -65,6 +65,13 @@ pub struct CardView {
     pub pane_wait: Option<String>,
     /// `drop`, or `drop force` while an agent is holding the card. None hides the form.
     pub drop_word: Option<String>,
+    /// Summary from the stored plan. None until that document exists.
+    pub plan_summary: Option<String>,
+    pub sections: Vec<PlanSection>,
+    /// Jobs from the current plan. Empty before a plan exists.
+    pub plan_jobs: Vec<PlanJobView>,
+    /// The revision before this one. None on the first plan.
+    pub previous_plan_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +162,8 @@ pub struct BoardItemView {
     pub id: String,
     pub title: String,
     pub state: String,
+    /// Used to order rows that share an attention rank. Newest first.
+    pub updated_at: String,
     pub card_url: String,
     pub plan_url: Option<String>,
     /// Pull request into `main` for this item's feature branch.
@@ -267,7 +276,9 @@ pub fn card_page_with(card: &CardView, drop_error: Option<&str>) -> String {
             ("file_note", &file_note(card)),
             ("diff", &diff_block(&card.diff)),
             ("ops", &ops_forms(card)),
-            ("body", &escape(&card.body)),
+            ("plan", &plan_block(card)),
+            ("body_lead", &body_lead(card)),
+            ("body_rest", &body_rest(card)),
             ("drop", &drop_form(card, drop_error)),
             (
                 "ask",
@@ -584,6 +595,52 @@ fn drop_form(card: &CardView, error: Option<&str>) -> String {
     out
 }
 
+/// Current plan, above the thread. Empty until a plan document is stored.
+fn plan_block(card: &CardView) -> String {
+    let Some(summary) = &card.plan_summary else {
+        return String::new();
+    };
+    let mut out = String::new();
+    out.push_str("<pre class=\"body\">");
+    out.push_str(&escape(summary));
+    out.push_str("</pre>\n");
+    out.push_str(&sections_html(&card.sections));
+    out.push_str("<h2>open points</h2>\n<ul class=\"points\">\n");
+    out.push_str(&points_html(&card.open_points));
+    out.push_str("</ul>\n<h2>jobs</h2>\n<ul class=\"jobs\">\n");
+    out.push_str(&jobs_html(&card.plan_jobs));
+    out.push_str("</ul>\n");
+    if let Some(url) = &card.previous_plan_url {
+        out.push_str("<p class=\"dim\">previous <a href=\"");
+        out.push_str(&escape(link_path(url)));
+        out.push_str("\">r");
+        out.push_str(&(card.plan_rev - 1).to_string());
+        out.push_str("</a></p>\n");
+    }
+    out
+}
+
+/// The filed text sits above the thread only when there is nothing else to comment on.
+fn body_lead(card: &CardView) -> String {
+    if card.plan_summary.is_some() {
+        String::new()
+    } else {
+        filed_body(card)
+    }
+}
+
+fn body_rest(card: &CardView) -> String {
+    if card.plan_summary.is_some() {
+        filed_body(card)
+    } else {
+        String::new()
+    }
+}
+
+fn filed_body(card: &CardView) -> String {
+    format!("<pre class=\"body\">{}</pre>\n", escape(&card.body))
+}
+
 fn comment_form(card: &CardView) -> String {
     if card.state == "merged" || card.state == "dropped" || card.state == "done" {
         return String::new();
@@ -874,39 +931,20 @@ pub fn board_page(board: &BoardView) -> String {
 }
 
 pub fn board_page_with(board: &BoardView, form: &InboxForm) -> String {
-    let mut columns = String::new();
-    for column in &board.columns {
-        // `dropped` stays on the board but is not an active flow step.
-        columns.push_str("<section class=\"");
-        columns.push_str(column_class(column));
-        columns.push_str("\" data-state=\"");
-        columns.push_str(&escape(column));
-        columns.push_str("\">\n");
-        let rows: Vec<&BoardItemView> = board
-            .items
-            .iter()
-            .filter(|item| item.state == *column)
-            .collect();
-        let mut header = String::from("<header class=\"colhead\"><h2>");
-        header.push_str(&escape(column));
-        header.push_str("</h2><span class=\"n\">");
-        header.push_str(&rows.len().to_string());
-        header.push_str("</span></header>\n");
-        if column == "inbox" {
-            columns.push_str("<div class=\"colstick\">\n");
-            columns.push_str(&header);
-            columns.push_str(&inbox_form_html(form));
-            columns.push_str("</div>\n");
-        } else {
-            columns.push_str(&header);
-        }
-        if rows.is_empty() {
-            columns.push_str("<p class=\"empty\">empty</p>\n");
-        }
-        for item in rows {
-            columns.push_str(&board_item_html(item));
-        }
-        columns.push_str("</section>\n");
+    let mut order: Vec<usize> = (0..board.items.len()).collect();
+    order.sort_by(|&left, &right| {
+        attention_rank(&board.items[left])
+            .cmp(&attention_rank(&board.items[right]))
+            .then_with(|| {
+                board.items[right]
+                    .updated_at
+                    .cmp(&board.items[left].updated_at)
+            })
+            .then(left.cmp(&right))
+    });
+    let mut rows = String::new();
+    for index in order {
+        rows.push_str(&board_item_html(&board.items[index]));
     }
     let items: Vec<Value> = board
         .items
@@ -957,7 +995,8 @@ pub fn board_page_with(board: &BoardView, form: &InboxForm) -> String {
             ("tokens", TOKENS),
             ("policy", &live_policy_meta()),
             ("keep", &keep_tag()),
-            ("columns", &columns),
+            ("compose", &inbox_form_html(form)),
+            ("rows", &rows),
             ("doc", &json_for_html(&doc)),
         ],
     )
@@ -991,27 +1030,106 @@ fn inbox_form_html(form: &InboxForm) -> String {
     out
 }
 
-fn column_class(column: &str) -> &'static str {
-    match column {
-        "dropped" => "col dropped",
-        "merge_conflict" => "col conflict",
-        "merged" | "done" => "col done",
-        _ => "col",
+/// Lower comes first. Waiting on a person outranks a card that is only moving.
+/// Finished and dropped rows stay at the bottom. The exact state is not a column.
+fn attention_rank(item: &BoardItemView) -> u8 {
+    if item.state == "merge_conflict" {
+        return 0;
     }
+    if item.question.is_some() || item.pane_wait.is_some() {
+        return 1;
+    }
+    if item.state == "awaiting_plan_review" {
+        return 2;
+    }
+    if item.state == "awaiting_approval" {
+        return 3;
+    }
+    if item.jobs.iter().any(|job| job.accept_path.is_some()) {
+        return 4;
+    }
+    if item.state == "merged" || item.state == "done" {
+        return 6;
+    }
+    if item.state == "dropped" {
+        return 7;
+    }
+    5
+}
+
+fn row_class(item: &BoardItemView) -> &'static str {
+    if item.state == "merge_conflict" {
+        "card bad"
+    } else if item.state == "merged" || item.state == "done" || item.state == "dropped" {
+        "card dim"
+    } else if attention_rank(item) < 5 {
+        "card wait"
+    } else {
+        "card"
+    }
+}
+
+/// Five stops stand in for the fifteen states. None means the card has left the flow.
+fn rail_at(state: &str) -> Option<usize> {
+    match state {
+        "inbox" => Some(0),
+        "planning" | "awaiting_plan_review" | "revision_requested" | "revising" => Some(1),
+        "awaiting_implementation" | "implementing" => Some(2),
+        "awaiting_merge" | "merge_conflict" | "merged" | "preparing" | "awaiting_approval"
+        | "applying" => Some(3),
+        "done" => Some(4),
+        _ => None,
+    }
+}
+
+fn rail_html(item: &BoardItemView) -> String {
+    let at = rail_at(&item.state);
+    let settled = matches!(item.state.as_str(), "merged" | "done");
+    let mut out = String::from("<div class=\"rail\" aria-hidden=\"true\">");
+    for step in 0..5 {
+        if step > 0 {
+            let done = at.is_some_and(|at| step <= at);
+            out.push_str(if done {
+                "<span class=\"line done\"></span>"
+            } else {
+                "<span class=\"line\"></span>"
+            });
+        }
+        let class = match at {
+            Some(at) if step < at || (step == at && settled) => "step on",
+            Some(at) if step == at && item.state == "merge_conflict" => "step bad",
+            Some(at) if step == at && attention_rank(item) < 5 => "step here",
+            Some(at) if step == at => "step on",
+            _ => "step",
+        };
+        out.push_str("<span class=\"");
+        out.push_str(class);
+        out.push_str("\"></span>");
+    }
+    out.push_str("</div>\n");
+    out
 }
 
 fn board_item_html(item: &BoardItemView) -> String {
     let mut out = String::new();
-    out.push_str("<article class=\"card\">\n<h3><a href=\"");
+    out.push_str("<article class=\"");
+    out.push_str(row_class(item));
+    out.push_str("\" data-state=\"");
+    out.push_str(&escape(&item.state));
+    out.push_str("\">\n<h3><a href=\"");
     out.push_str(&escape(link_path(&item.card_url)));
     out.push_str("\">");
     out.push_str(&escape(&item.title));
-    out.push_str("</a></h3>\n");
+    out.push_str("</a>");
     if let Some(name) = item.project.as_deref().filter(|name| !name.is_empty()) {
-        out.push_str("<p class=\"mono dim\">#");
+        out.push_str(" <span class=\"tag\">#");
         out.push_str(&escape(name));
-        out.push_str("</p>\n");
+        out.push_str("</span>");
     }
+    out.push_str("</h3>\n<p class=\"state\">");
+    out.push_str(&escape(&item.state));
+    out.push_str("</p>\n");
+    out.push_str(&rail_html(item));
     out.push_str(&ask_html(
         &item.id,
         item.question.as_ref(),
@@ -1022,11 +1140,7 @@ fn board_item_html(item: &BoardItemView) -> String {
         out.push_str(&escape(note));
         out.push_str("</p>\n");
     }
-    if let Some(plan) = &item.plan_url {
-        out.push_str("<a class=\"plan\" href=\"");
-        out.push_str(&escape(link_path(plan)));
-        out.push_str("\">plan</a>\n");
-    }
+    // The current plan is on the card. The title already opens that page.
     out.push_str(&pr_link(&item.pr_url));
     if item.state == "merged" && item.pr_url.as_deref().is_some_and(crate::state::https_url) {
         out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
@@ -1249,19 +1363,6 @@ fn plan_doc(plan: &PlanView) -> Value {
             })
         })
         .collect();
-    let jobs: Vec<Value> = plan
-        .jobs
-        .iter()
-        .map(|job| {
-            json!({
-                "id": job.id,
-                "parent_id": job.parent_id,
-                "title": job.title,
-                "acceptance": job.acceptance,
-                "kind": job.kind,
-            })
-        })
-        .collect();
     json!({
         "keel": 1,
         "kind": "plan",
@@ -1273,10 +1374,24 @@ fn plan_doc(plan: &PlanView) -> Value {
         "updated_at": plan.updated_at,
         "summary": plan.summary,
         "open_points": points,
-        "jobs": jobs,
+        "jobs": jobs_json(&plan.jobs),
         "diff": Value::Null,
         "verdict": Value::Null,
     })
+}
+
+fn jobs_json(jobs: &[PlanJobView]) -> Vec<Value> {
+    jobs.iter()
+        .map(|job| {
+            json!({
+                "id": job.id,
+                "parent_id": job.parent_id,
+                "title": job.title,
+                "acceptance": job.acceptance,
+                "kind": job.kind,
+            })
+        })
+        .collect()
 }
 
 fn sections_html(sections: &[PlanSection]) -> String {
@@ -1356,9 +1471,9 @@ fn card_doc(card: &CardView) -> Value {
         "state": card.state,
         "title": card.title,
         "updated_at": card.updated_at,
-        "summary": card.summary,
+        "summary": card.plan_summary.as_deref().unwrap_or(&card.summary),
         "open_points": points,
-        "jobs": [],
+        "jobs": jobs_json(&card.plan_jobs),
         "verdict": Value::Null,
         "fixer_passes": card.fixer.map(|count| count.passes),
         "fixer_cap": card.fixer.map(|count| count.cap),
@@ -1627,6 +1742,10 @@ mod tests {
             question: None,
             pane_wait: None,
             drop_word: Some("drop".into()),
+            plan_summary: None,
+            sections: vec![],
+            plan_jobs: vec![],
+            previous_plan_url: None,
         }
     }
 
@@ -1694,6 +1813,10 @@ mod tests {
         assert!(html.contains("class=\"dim\""));
         assert!(html.contains("Pin &lt;walk&gt;"));
         assert!(html.contains("&lt;/script&gt;"));
+        let body_at = html.find("&lt;/script&gt;").unwrap();
+        let thread_at = html.find("<ul class=\"thread\">").unwrap();
+        assert!(body_at < thread_at, "without a plan the filed text stays above the thread");
+        assert!(!html.contains("<h2>jobs</h2>"));
         assert!(html.contains("unset"));
         assert!(html.contains("action=\"/i/k_abc/repo\""));
         assert!(html.contains(">set repo</button>"));
@@ -1753,6 +1876,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc["question"]["questions"][0]["header"], "Library");
+    }
+
+    #[test]
+    fn the_card_puts_the_current_plan_above_the_comment() {
+        let mut card = sample_card();
+        card.plan_rev = 2;
+        card.summary = "column summary".into();
+        card.plan_summary = Some("One <plan>".into());
+        card.body = "filed body".into();
+        card.sections = vec![PlanSection {
+            heading: "Scope <a>".into(),
+            body: "no twin".into(),
+        }];
+        card.open_points = vec![PointView {
+            id: "p1".into(),
+            text: "still open".into(),
+            status: "open".into(),
+        }];
+        card.plan_jobs = vec![PlanJobView {
+            id: Some("j1".into()),
+            parent_id: None,
+            title: "Walk".into(),
+            acceptance: "listed".into(),
+            kind: "code".into(),
+            container: false,
+        }];
+        card.previous_plan_url = Some("http://127.0.0.1:7431/i/k_abc/plan/r/1".into());
+        let html = card_page(&card);
+        let plan = html.find("One &lt;plan&gt;").unwrap();
+        let section = html.find("Scope &lt;a&gt;").unwrap();
+        let points = html.find("<h2>open points</h2>").unwrap();
+        let jobs = html.find("<h2>jobs</h2>").unwrap();
+        let thread = html.find("<ul class=\"thread\">").unwrap();
+        let comment = html.find("action=\"/i/k_abc/note\"").unwrap();
+        let filed = html.find("<pre class=\"body\">filed body</pre>").unwrap();
+        assert!(plan < section && section < points && points < jobs);
+        assert!(jobs < thread && thread < comment && comment < filed);
+        assert!(html.contains("href=\"/i/k_abc/plan/r/1\""));
+        assert!(!html.contains("href=\"/i/k_abc/plan\""));
+        let doc = doc_json(&html);
+        assert_eq!(doc["summary"], "One <plan>");
+        assert_eq!(doc["jobs"][0]["title"], "Walk");
+        assert_eq!(doc["jobs"][0]["id"], "j1");
     }
 
     #[test]
@@ -1834,10 +2000,13 @@ mod tests {
             columns: vec!["inbox".into(), "planning".into()],
             items: vec![],
         });
-        let inbox_at = html.find("data-state=\"inbox\"").unwrap();
         let form_at = html.find("action=\"/board/inbox\"").unwrap();
-        let planning_at = html.find("data-state=\"planning\"").unwrap();
-        assert!(inbox_at < form_at && form_at < planning_at, "{html}");
+        assert!(
+            form_at < html.find("<div class=\"board\">").unwrap(),
+            "{html}"
+        );
+        assert!(!html.contains("data-state="), "{html}");
+        assert!(!html.contains("class=\"col"), "{html}");
         assert_eq!(html.matches("action=\"/board/inbox\"").count(), 1, "{html}");
         assert!(html.contains("name=\"text\""), "{html}");
         assert!(
@@ -1848,7 +2017,6 @@ mod tests {
         assert!(!html.contains("name=\"title\""), "{html}");
         assert!(!html.contains("<summary>details</summary>"), "{html}");
         assert!(!html.contains("default (grok)"), "{html}");
-        assert!(html.contains("class=\"colstick\""), "{html}");
 
         let bad = board_page_with(
             &BoardView {
@@ -1891,6 +2059,7 @@ mod tests {
                     id: "k_box".into(),
                     title: "Pin <walk>".into(),
                     state: "inbox".into(),
+                    updated_at: "2026-11-25T09:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_box/card".into(),
                     plan_url: Some("http://127.0.0.1:7431/i/k_box/plan".into()),
                     pr_url: None,
@@ -1957,6 +2126,7 @@ mod tests {
                     id: "k_merge".into(),
                     title: "Stuck".into(),
                     state: "merge_conflict".into(),
+                    updated_at: "2026-11-25T01:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_merge/card".into(),
                     plan_url: None,
                     pr_url: None,
@@ -1978,6 +2148,7 @@ mod tests {
                     id: "k_plan".into(),
                     title: "Review me".into(),
                     state: "awaiting_plan_review".into(),
+                    updated_at: "2026-11-25T02:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_plan/card".into(),
                     plan_url: Some("http://127.0.0.1:7431/i/k_plan/plan".into()),
                     pr_url: None,
@@ -1999,6 +2170,7 @@ mod tests {
                     id: "k_done".into(),
                     title: "Done".into(),
                     state: "merged".into(),
+                    updated_at: "2026-11-25T03:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_done/card".into(),
                     plan_url: None,
                     pr_url: Some("https://github.com/example/repo/pull/9".into()),
@@ -2020,6 +2192,7 @@ mod tests {
                     id: "k_ops".into(),
                     title: "Flag".into(),
                     state: "awaiting_approval".into(),
+                    updated_at: "2026-11-25T06:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_ops/card".into(),
                     plan_url: None,
                     pr_url: None,
@@ -2041,6 +2214,7 @@ mod tests {
                     id: "k_skip".into(),
                     title: "Thanks".into(),
                     state: "dropped".into(),
+                    updated_at: "2026-11-25T00:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_skip/card".into(),
                     plan_url: None,
                     pr_url: None,
@@ -2062,6 +2236,7 @@ mod tests {
                     id: "k_hold".into(),
                     title: "Hold".into(),
                     state: "awaiting_approval".into(),
+                    updated_at: "2026-11-25T04:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_hold/card".into(),
                     plan_url: None,
                     pr_url: None,
@@ -2083,6 +2258,7 @@ mod tests {
                     id: "k_fail".into(),
                     title: "Retry".into(),
                     state: "awaiting_approval".into(),
+                    updated_at: "2026-11-25T05:00:00Z".into(),
                     card_url: "http://127.0.0.1:7431/i/k_fail/card".into(),
                     plan_url: None,
                     pr_url: None,
@@ -2103,8 +2279,23 @@ mod tests {
             ],
         });
         assert_keep_place(&html);
-        assert!(html.contains("data-state=\"implementing\""));
-        assert!(html.contains("<section class=\"col dropped\" data-state=\"dropped\">"));
+        assert!(html.contains("class=\"card bad\" data-state=\"merge_conflict\""));
+        assert!(html.contains("class=\"card wait\" data-state=\"awaiting_plan_review\""));
+        assert!(html.contains("class=\"card wait\" data-state=\"inbox\""));
+        assert!(html.contains("class=\"card dim\" data-state=\"merged\""));
+        assert!(html.contains("class=\"card dim\" data-state=\"dropped\""));
+        assert!(html.contains("class=\"step bad\""));
+        assert!(html.contains("class=\"step here\""));
+        let stuck = html.find(">Stuck</a>").unwrap();
+        let review = html.find(">Review me</a>").unwrap();
+        let flag = html.find(">Flag</a>").unwrap();
+        let retry = html.find(">Retry</a>").unwrap();
+        let hold = html.find(">Hold</a>").unwrap();
+        let pin = html.find(">Pin &lt;walk&gt;</a>").unwrap();
+        let done = html.find(">Done</a>").unwrap();
+        let thanks = html.find(">Thanks</a>").unwrap();
+        assert!(stuck < review && review < flag && flag < retry && retry < hold);
+        assert!(hold < pin && pin < done && done < thanks);
         assert!(!html.contains("action=\"/i/k_box/note\""));
         assert!(html.contains("herdr &lt;down&gt;"));
         assert!(!html.contains("herdr <down>"));
@@ -2116,16 +2307,12 @@ mod tests {
         assert!(!html.contains("action=\"/i/k_box/approve\""));
         assert!(!html.contains("action=\"/i/k_done/approve\""));
         assert_eq!(script_count(&html), 1);
-        let mut last = 0;
-        for name in columns {
-            let at = html.find(&format!("<h2>{name}</h2>")).unwrap();
-            assert!(at >= last, "{name}");
-            last = at;
-        }
+        assert!(!html.contains("<h2>inbox</h2>"));
         assert!(html.contains("Pin &lt;walk&gt;"));
-        assert!(html.contains("<p class=\"mono dim\">#plant</p>"));
+        assert!(html.contains("<span class=\"tag\">#plant</span>"));
         assert!(html.contains("href=\"/i/k_box/card\""));
-        assert!(html.contains("href=\"/i/k_box/plan\""));
+        assert!(!html.contains(">plan</a>"));
+        assert!(!html.contains("href=\"/i/k_box/plan\""));
         assert!(html.contains("http://127.0.0.1:7431/i/k_box/card"));
         assert!(html.contains("http://127.0.0.1:7431/i/k_box/plan"));
         assert!(html.contains("Leaf &lt;x&gt;"));
@@ -2140,23 +2327,25 @@ mod tests {
         assert!(html.contains("class=\"sub cancelled\""));
         assert!(html.contains("padding-left: 1.25rem"));
         assert!(html.contains("/tmp/keel/worktrees/k_merge/integrate"));
-        let accept_at = html
+        let pin_card = html.find("data-state=\"inbox\"").expect("inbox card");
+        let accept_at = html[pin_card..]
             .find("action=\"/i/k_box/jobs/j_leaf/accept\"")
             .expect("accept");
-        let details_at = html.find("<details class=\"more\">").expect("details");
+        let details_at = html[pin_card..]
+            .find("<details class=\"more\">")
+            .expect("details");
         assert!(accept_at < details_at, "accept stays outside the fold");
         assert!(html.contains("<summary>2 jobs</summary>"));
         assert!(html.contains("<summary>worktree</summary>"));
-        assert!(html.contains("data-nudge=\"-1\">previous</button>"));
-        assert!(html.contains("data-nudge=\"1\">next</button>"));
-        assert!(html.contains("shift+scroll"));
+        assert!(!html.contains("data-nudge"));
+        assert!(!html.contains("shift+scroll"));
         assert!(html.contains("rel=\"manifest\" href=\"/manifest.webmanifest\""));
         assert!(html.contains("rel=\"apple-touch-icon\" href=\"/icon-192.png\""));
         assert!(!html.contains("serviceWorker"));
         assert!(csp_header(&html).contains("manifest-src 'self'"));
-        assert!(KEEP_PLACE.contains("data-nudge"));
-        assert!(KEEP_PLACE.contains("shiftKey"));
-        assert!(!KEEP_PLACE.contains("metaKey"));
+        assert!(KEEP_PLACE.contains("scrollY"));
+        assert!(!KEEP_PLACE.contains("data-nudge"));
+        assert!(!KEEP_PLACE.contains("shiftKey"));
         assert!(!html.contains("<summary>more</summary>"));
         assert!(html.contains("href=\"https://github.com/example/repo/pull/9\">pr</a>"));
         assert!(!html.contains("href=\"/example/repo/pull/9\""));

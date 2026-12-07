@@ -1466,6 +1466,10 @@ mod tests {
             question: None,
             pane_wait: None,
             drop_word: None,
+            plan_summary: None,
+            sections: Vec::new(),
+            plan_jobs: Vec::new(),
+            previous_plan_url: None,
         });
         assert!(!page.contains(secret));
         assert!(!page.contains("pending_permit"));
