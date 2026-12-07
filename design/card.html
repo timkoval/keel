@@ -7,67 +7,8 @@
 <title>{{title}}</title>
 <style>
 {{tokens}}
-.points li {
-  display: grid;
-  grid-template-columns: minmax(0, 16rem) auto minmax(0, 1fr);
-  align-items: start;
-}
-.points .mono { min-width: 0; overflow-wrap: anywhere; }
-.jobs li {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0.2rem;
-}
-.jobs .mono, .jobs .chip { align-self: start; }
-.jobs .grow, .jobs li > .dim { flex: none; }
-.plan, .talk, .facts { margin-top: 2.25rem; }
-.thread { list-style: none; margin: 0 0 1rem; padding: 0; }
-.thread li {
-  margin: 0;
-  padding: 0.8rem 0;
-  border-top: 1px solid var(--edge);
-}
-.thread .who {
-  display: block;
-  margin-bottom: 0.2rem;
-  font-size: var(--meta-size);
-  color: var(--text-dim);
-}
-.thread p { margin: 0; overflow-wrap: anywhere; }
-.thread li.dim,
-.thread li.dim p { color: var(--text-dim); }
-.act { margin: 1rem 0 0.2rem; }
-.act label {
-  display: block;
-  color: var(--text-dim);
-  font-size: var(--meta-size);
-}
-.act textarea,
-.act input:not([type="radio"]):not([type="checkbox"]) {
-  display: block;
-  width: 100%;
-  max-width: var(--measure);
-  box-sizing: border-box;
-  margin: 0.3rem 0;
-  border: 1px solid var(--edge);
-  border-radius: 0;
-  background: var(--bg-elev);
-  color: var(--text);
-  font: inherit;
-}
-.act textarea {
-  min-height: 4.5rem;
-  resize: vertical;
-}
-.act input:not([type="radio"]):not([type="checkbox"]) {
-  min-height: 2.75rem;
-}
-.facts { font-size: var(--meta-size); }
-.facts pre.body { font-size: var(--meta-size); }
-@media (max-width: 700px) {
-  .points li { grid-template-columns: minmax(0, 1fr); }
-}
+.facts { margin-top: 0.25rem; }
+.plan, .work, .talk, .rest { margin-top: 1.75rem; }
 </style>
 </head>
 <body>
@@ -80,8 +21,6 @@
 </header>
 <main>
   <h1>{{title}}</h1>
-  {{plan}}
-  {{talk}}
   <section class="facts">
     <h2>details</h2>
     <dl>
@@ -98,6 +37,11 @@
       {{reason}}
       {{file_note}}
     </dl>
+  </section>
+  {{plan}}
+  {{jobs}}
+  {{talk}}
+  <section class="rest">
     {{body_rest}}
     {{drop}}
     {{diff}}
