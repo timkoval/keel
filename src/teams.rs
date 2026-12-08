@@ -4,7 +4,6 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -169,8 +168,73 @@ pub(crate) fn message_html(text: &str) -> String {
     out
 }
 
-/// The file the flow reads. `mention` is only for a person.
-pub(crate) fn outbox_document(target: &ReplyTarget, text: &str) -> Value {
+/// Chat id, or team plus channel. The thread message id is not part of it.
+pub(crate) fn conversation_key(target: &ReplyTarget) -> String {
+    if target.kind == "chat" {
+        format!("chat:{}", target.chat_id.as_deref().unwrap_or(""))
+    } else {
+        format!(
+            "channel:{}:{}",
+            target.team_id.as_deref().unwrap_or(""),
+            target.channel_id.as_deref().unwrap_or("")
+        )
+    }
+}
+
+/// What the card shows above a draft. A mention name replaces the sender name.
+pub(crate) fn recipient_label(target: &ReplyTarget, mention_name: Option<&str>) -> String {
+    let who = mention_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(target.sender_name.as_str());
+    let place = if target.kind == "chat" {
+        "chat"
+    } else {
+        "channel"
+    };
+    if who.is_empty() {
+        place.to_string()
+    } else {
+        format!("{who} · {place}")
+    }
+}
+
+pub(crate) fn mention_pair(id: &str, name: &str) -> Result<()> {
+    reject_id(id, "mention id")?;
+    if name.chars().count() > 200
+        || name.chars().any(|ch| ch.is_control())
+        || name.trim().is_empty()
+    {
+        return Err(Error::Invalid("mention name is invalid".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn message_file_name(item_id: &str, message_id: &str) -> Result<String> {
+    let name = format!("keel-{item_id}-{message_id}.json");
+    if !safe_file_name(&name) {
+        return Err(Error::Invalid("message file name is invalid".into()));
+    }
+    Ok(name)
+}
+
+pub(crate) fn safe_file_name(name: &str) -> bool {
+    name.starts_with("keel-")
+        && name.ends_with(".json")
+        && name.len() > "keel-.json".len()
+        && name.len() <= 180
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
+}
+
+/// The file the flow reads. One mention: an explicit pair, else the person who sent the card.
+pub(crate) fn outbox_document(
+    target: &ReplyTarget,
+    text: &str,
+    mention: Option<(&str, &str)>,
+) -> Value {
     let mut value = json!({
         "kind": target.kind,
         "html": message_html(text),
@@ -188,7 +252,9 @@ pub(crate) fn outbox_document(target: &ReplyTarget, text: &str) -> Value {
     if let Some(id) = &target.message_id {
         obj.insert("messageId".into(), json!(id));
     }
-    if target.sender_kind == "person" {
+    if let Some((id, name)) = mention {
+        obj.insert("mention".into(), json!({ "id": id, "name": name }));
+    } else if target.sender_kind == "person" {
         obj.insert(
             "mention".into(),
             json!({ "id": target.sender_id, "name": target.sender_name }),
@@ -197,16 +263,11 @@ pub(crate) fn outbox_document(target: &ReplyTarget, text: &str) -> Value {
     value
 }
 
-/// Write the JSON outside the outbox, then move it in. A rename on the same
-/// drive replaces a half-written name the flow would otherwise open.
-pub(crate) fn write_outbox(dir: &Path, item_id: &str, document: &Value) -> Result<()> {
-    if !item_id
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-        || item_id.is_empty()
-        || item_id.len() > 80
-    {
-        return Err(Error::Invalid("reply item id is invalid".into()));
+/// Write a dotfile in the outbox, then rename it. The flow must not open a half-written name.
+/// A cross-device rename writes the destination directly. The caller does not rewrite a name that was already queued.
+pub(crate) fn write_outbox(dir: &Path, file_name: &str, document: &Value) -> Result<()> {
+    if !safe_file_name(file_name) {
+        return Err(Error::Invalid("message file name is invalid".into()));
     }
     if !dir.is_dir() {
         return Err(Error::Invalid(format!(
@@ -214,27 +275,20 @@ pub(crate) fn write_outbox(dir: &Path, item_id: &str, document: &Value) -> Resul
             dir.display()
         )));
     }
-    let name = format!("keel-{item_id}.json");
     let bytes = serde_json::to_vec(document)
         .map_err(|_| Error::Invalid("reply file is not JSON".into()))?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|dur| dur.as_nanos())
-        .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!(".keel-{item_id}-{stamp}.json"));
-    write_synced(&tmp, &bytes)?;
-    let dest = dir.join(&name);
-    match fs::rename(&tmp, &dest) {
+    let dest = dir.join(file_name);
+    let partial = dir.join(format!(".{file_name}.partial"));
+    write_synced(&partial, &bytes)?;
+    match fs::rename(&partial, &dest) {
         Ok(()) => Ok(()),
         Err(err) if err.raw_os_error() == Some(18) => {
-            let _ = fs::remove_file(&tmp);
-            let partial = dir.join(format!(".{name}.partial"));
-            write_synced(&partial, &bytes)?;
-            fs::rename(&partial, &dest)?;
+            let _ = fs::remove_file(&partial);
+            write_synced(&dest, &bytes)?;
             Ok(())
         }
         Err(err) => {
-            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&partial);
             Err(err.into())
         }
     }
@@ -291,6 +345,7 @@ fn reject_id(value: &str, key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn person_chat() -> ReplyTarget {
         parse_reply_to(&json!({
@@ -306,7 +361,7 @@ mod tests {
     #[test]
     fn a_person_is_mentioned_and_a_bot_is_not() {
         let person = person_chat();
-        let doc = outbox_document(&person, &sent_text("done <x>").unwrap());
+        let doc = outbox_document(&person, &sent_text("done <x>").unwrap(), None);
         assert_eq!(doc["kind"], "chat");
         assert_eq!(doc["chatId"], "19:abc@unq.gbl.spaces");
         assert_eq!(doc["html"], "<p>🤖 done &lt;x&gt;</p>");
@@ -316,7 +371,11 @@ mod tests {
 
         let mut bot = person.clone();
         bot.sender_kind = "bot".into();
-        let doc = outbox_document(&bot, "🤖 already");
+        let doc = outbox_document(&bot, "🤖 already", None);
+        let named = outbox_document(&person, "🤖 hi", Some(("other-id", "Other")));
+        assert_eq!(named["mention"]["id"], "other-id");
+        assert_eq!(named["mention"]["name"], "Other");
+        assert!(named.get("mentions").is_none());
         assert!(doc.get("mention").is_none());
         assert_eq!(doc["html"], "<p>🤖 already</p>");
     }
@@ -333,7 +392,7 @@ mod tests {
             "senderKind": "person"
         }))
         .unwrap();
-        let doc = outbox_document(&channel, &sent_text("landed").unwrap());
+        let doc = outbox_document(&channel, &sent_text("landed").unwrap(), None);
         assert_eq!(doc["teamId"], "team");
         assert_eq!(doc["channelId"], "chan");
         assert_eq!(doc["messageId"], "msg");
@@ -370,8 +429,8 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let target = person_chat();
-        let doc = outbox_document(&target, &sent_text("hi\nthere").unwrap());
-        write_outbox(&dir, "k_abc", &doc).unwrap();
+        let doc = outbox_document(&target, &sent_text("hi\nthere").unwrap(), None);
+        write_outbox(&dir, "keel-k_abc.json", &doc).unwrap();
         let path = dir.join("keel-k_abc.json");
         let text = fs::read_to_string(&path).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();

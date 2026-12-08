@@ -68,6 +68,8 @@ pub struct Config {
 pub struct TeamsNotify {
     pub enabled: bool,
     pub outbox: PathBuf,
+    /// How long a queued file may sit before the card says to check the flow.
+    pub stuck_after: Duration,
 }
 
 impl Config {
@@ -220,11 +222,12 @@ fn resolve(spec: Spec) -> Result<Config> {
         None => data_dir.clone(),
     };
     let teams = match teams_raw {
-        Some((true, outbox)) => Some(TeamsNotify {
+        Some((true, outbox, stuck_after)) => Some(TeamsNotify {
             enabled: true,
             outbox: expand_home(&outbox, &spec.home, "outbox")?,
+            stuck_after,
         }),
-        Some((false, _)) | None => None,
+        Some((false, _, _)) | None => None,
     };
     // No runtime dir: the socket sits next to the database, still mode 0600.
     let runtime_dir = match spec.xdg_runtime_dir {
@@ -352,8 +355,8 @@ struct ParsedConfig {
     intakes: Vec<IntakeSource>,
     source_adapters: BTreeMap<String, String>,
     auto_plan: BTreeSet<String>,
-    /// `enabled`, then the outbox string. Absent when the table is absent.
-    teams: Option<(bool, String)>,
+    /// `enabled`, the outbox string, then how long a file may sit. Absent when the table is absent.
+    teams: Option<(bool, String, Duration)>,
     adapters: BTreeMap<String, String>,
 }
 
@@ -468,7 +471,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
         };
         for key in teams.keys() {
-            if key != "enabled" && key != "outbox" {
+            if key != "enabled" && key != "outbox" && key != "stuck_after" {
                 return Err(Error::Invalid(format!("unknown notify.teams.{key}")));
             }
         }
@@ -481,7 +484,11 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         } else {
             teams.get("outbox").cloned().unwrap_or_default()
         };
-        Some((enabled, outbox))
+        let stuck_after = match teams.get("stuck_after") {
+            None => Duration::from_secs(180),
+            Some(value) => parse_span(value)?,
+        };
+        Some((enabled, outbox, stuck_after))
     };
     let adapters = parse_action_adapters(adapters)?;
     Ok(ParsedConfig {
@@ -565,21 +572,34 @@ fn parse_section(line: &str) -> Result<Section> {
 }
 
 fn parse_every(value: &str) -> Result<Duration> {
+    let seconds = span_seconds(value, "every")?;
+    if seconds < 60 {
+        return Err(Error::Invalid("intake every must be at least 60s".into()));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+/// `stuck_after`. At least one second. The default, when the key is omitted, is 3 minutes.
+fn parse_span(value: &str) -> Result<Duration> {
+    let seconds = span_seconds(value, "stuck_after")?;
+    if seconds < 1 {
+        return Err(Error::Invalid("stuck_after must be at least 1s".into()));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+fn span_seconds(value: &str, name: &str) -> Result<u64> {
     let value = value.trim();
     let (count, unit) = value
         .strip_suffix('s')
         .map(|count| (count, 1u64))
         .or_else(|| value.strip_suffix('m').map(|count| (count, 60)))
         .or_else(|| value.strip_suffix('h').map(|count| (count, 3600)))
-        .ok_or_else(|| Error::Invalid(format!("every {value:?} must end in s, m, or h")))?;
+        .ok_or_else(|| Error::Invalid(format!("{name} {value:?} must end in s, m, or h")))?;
     let count: u64 = count
         .parse()
-        .map_err(|_| Error::Invalid(format!("every {value:?} is not a number")))?;
-    let seconds = count.saturating_mul(unit);
-    if seconds < 60 {
-        return Err(Error::Invalid("intake every must be at least 60s".into()));
-    }
-    Ok(Duration::from_secs(seconds))
+        .map_err(|_| Error::Invalid(format!("{name} {value:?} is not a number")))?;
+    Ok(count.saturating_mul(unit))
 }
 
 fn strip_comment(raw: &str) -> &str {
@@ -990,7 +1010,14 @@ implement = \"claude\"
                 .is_err()
         );
         let off = parse_config("[notify.teams]\nenabled = false\n").unwrap();
-        assert_eq!(off.teams, Some((false, String::new())));
+        assert_eq!(
+            off.teams,
+            Some((false, String::new(), Duration::from_secs(180)))
+        );
+        let waited =
+            parse_config("[notify.teams]\nenabled = false\nstuck_after = \"5m\"\n").unwrap();
+        assert_eq!(waited.teams.unwrap().2, Duration::from_secs(300));
+        assert!(parse_config("[notify.teams]\nenabled = false\nstuck_after = \"0s\"\n").is_err());
 
         let dir = std::env::temp_dir().join(format!(
             "keel-teams-{}-{}",
@@ -1012,6 +1039,7 @@ implement = \"claude\"
         let teams = cfg.teams.expect("enabled");
         assert!(teams.enabled);
         assert_eq!(teams.outbox, PathBuf::from("/home/op/TeamsOutbox"));
+        assert_eq!(teams.stuck_after, Duration::from_secs(180));
         let _ = fs::remove_dir_all(&dir);
     }
 }

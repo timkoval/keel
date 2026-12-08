@@ -244,9 +244,10 @@ auto_plan = true
 [notify.teams]
 enabled = true
 outbox  = "~/TeamsOutbox"
+stuck_after = "3m"
 ```
 
-Send reply writes one JSON file: the chat or channel ids, an HTML body, and `mention` with the sender's id and name only when that sender is a person. The text starts with 🤖. Keel writes the file outside the directory and then moves it in, so a watcher does not open a half-written file. With notify off, the card still shows the draft and the click does not send.
+A card holds several messages. A plan, a revision, an apply, or a manual job can leave drafts. A person sends each one from the card, or with `keel message`, `keel send`, and `keel discard`. Send writes one JSON file per message: the chat or channel ids, an HTML body, and one `mention`. That is the sender when they are a person, unless the draft names a different person. The text starts with 🤖. Keel writes a dotfile inside the outbox and then renames it, so a watcher does not open a half-written file. The flow posts the file and deletes it. Keel marks the message delivered when that file is gone. If the file is still there after `stuck_after` (default `3m`), the card says to check the flow's run history and will not queue another message to that same chat or channel. With notify off, the card still shows the draft and the click does not send.
 
 ## Check the daemon
 
