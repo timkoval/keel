@@ -147,7 +147,7 @@ usage:
   keel run ID --role plan|revise|implement|review|prepare|apply [--adapter fake|grok|claude]
   keel permit ID [--once|--deny|--always]
   keel answer ID [--option LABEL]... [--notes TEXT]
-  keel ask-hook --id ID
+  keel ask-hook --id ID | --session NAME
   keel heartbeat ID --token TOKEN
   keel release ID [--force]
   keel note ID TEXT
@@ -160,7 +160,7 @@ usage:
   keel reject ID TEXT
   keel retry ID
   keel merge ID [--continue|--abort]
-  keel message ID --text TEXT [--to JSON] [--mention-id ID --mention-name NAME]
+  keel message ID --text TEXT [--to JSON] [--mention ID:NAME]... [--mention-id ID --mention-name NAME]
   keel send MSG
   keel discard MSG
   keel mcp"
@@ -372,7 +372,12 @@ fn claim_cmd(config: &Config, args: &[String]) -> Result<()> {
 
 fn run_cmd(config: &Config, args: &[String]) -> Result<()> {
     let (id, role, adapter, worker) = parse_role_flags(args)?;
-    let adapter = adapter.unwrap_or_else(|| "fake".to_string());
+    // An omitted flag is the card's worker. `fake` is only the test child,
+    // and only when the flag says so.
+    let adapter = match adapter {
+        Some(adapter) => adapter,
+        None => worker_for(config, &id, &role)?,
+    };
     if adapter == "grok" {
         return run_grok(config, id, role, worker);
     }
@@ -418,6 +423,27 @@ fn run_cmd(config: &Config, args: &[String]) -> Result<()> {
     println!("{}", claimed["snapshot"]["head"].as_str().unwrap_or("-"));
     println!("{until}");
     Ok(())
+}
+
+/// The adapter the daemon would start for this id and role.
+fn worker_for(config: &Config, id: &str, role: &str) -> Result<String> {
+    let resolved = resolve(config, id)?;
+    let full_id = resolved["id"].as_str().unwrap_or(id);
+    let value = daemon_json(
+        config,
+        "GET",
+        &format!(
+            "/v1/worker?id={}&role={}",
+            url_encode(full_id),
+            url_encode(role)
+        ),
+        None,
+    )?;
+    value["adapter"]
+        .as_str()
+        .filter(|adapter| matches!(*adapter, "grok" | "claude"))
+        .map(str::to_string)
+        .ok_or_else(|| Error::Invalid("worker is missing".into()))
 }
 
 fn run_grok(config: &Config, id: String, role: String, worker: Option<String>) -> Result<()> {
@@ -584,48 +610,112 @@ fn parse_answer(args: &[String]) -> Result<(String, Vec<String>, String)> {
     Ok((id, options, notes.unwrap_or_default()))
 }
 
-/// Claude PreToolUse hook. Deny immediately, then store the question if the id is claimed.
+enum HookRef {
+    /// A session started before the hook named the session. The id may be a
+    /// claim that has already ended.
+    Id(String),
+    Session(String),
+}
+
+/// Claude PreToolUse hook. Deny immediately, then store the question on the
+/// claim that is actually running.
 fn ask_hook_cmd(config: &Config, args: &[String]) -> Result<()> {
-    let id = parse_ask_id(args)?;
+    let hook = parse_ask_hook(args)?;
     let mut raw = String::new();
     io::stdin().read_to_string(&mut raw)?;
     if let Some(question) = crate::ask::normalize_hook(&raw) {
-        if let Ok(resolved) = resolve(config, &id) {
-            let full_id = resolved["id"].as_str().unwrap_or("");
-            let kind = resolved["kind"].as_str().unwrap_or("");
-            let path = match kind {
-                "item" => format!("/v1/items/{full_id}/ask"),
-                "job" => format!("/v1/jobs/{full_id}/ask"),
-                _ => String::new(),
-            };
-            if !path.is_empty() {
-                if let Err(err) = daemon_json(
-                    config,
-                    "POST",
-                    &path,
-                    Some(json!({ "question": question }).to_string().into_bytes()),
-                ) {
+        match hook_claim_id(config, &hook) {
+            Ok(id) => {
+                if let Err(err) = store_hook_question(config, &id, &question) {
                     eprintln!("ask-hook: {err}");
                 }
             }
+            Err(err) => eprintln!("ask-hook: {err}"),
         }
     }
     print!("{}", crate::ask::deny_stdout());
     Ok(())
 }
 
-fn parse_ask_id(args: &[String]) -> Result<String> {
-    if args.len() == 2 && args[0] == "--id" {
-        return Ok(args[1].clone());
+fn hook_claim_id(config: &Config, hook: &HookRef) -> Result<String> {
+    match hook {
+        HookRef::Id(id) => Ok(id.clone()),
+        HookRef::Session(agent) => crate::ask::read_session_claim(&config.data_dir, agent),
     }
-    if args.len() == 1 {
-        if let Some(id) = args[0].strip_prefix("--id=") {
-            if !id.is_empty() {
-                return Ok(id.to_string());
+}
+
+fn store_hook_question(config: &Config, id: &str, question: &Value) -> Result<()> {
+    let resolved = resolve(config, id)?;
+    let full_id = resolved["id"].as_str().unwrap_or("");
+    let kind = resolved["kind"].as_str().unwrap_or("");
+    match post_ask(config, kind, full_id, question) {
+        Ok(()) => Ok(()),
+        Err(err) if err.to_string().contains("no live claim") => {
+            // The command still names the job that started the session. File
+            // the question on this card's only live claim. Do not guess when
+            // there are none or several.
+            let target = daemon_json(
+                config,
+                "GET",
+                &format!("/v1/ask-target?id={}", url_encode(full_id)),
+                None,
+            )?;
+            let target_id = target["id"].as_str().unwrap_or("");
+            let target_kind = target["kind"].as_str().unwrap_or("");
+            if target_id.is_empty() {
+                return Err(err);
             }
+            post_ask(config, target_kind, target_id, question)
         }
+        Err(err) => Err(err),
     }
-    Err(Error::Invalid("usage: keel ask-hook --id ID".into()))
+}
+
+fn post_ask(config: &Config, kind: &str, id: &str, question: &Value) -> Result<()> {
+    let path = match kind {
+        "item" => format!("/v1/items/{id}/ask"),
+        "job" => format!("/v1/jobs/{id}/ask"),
+        other => return Err(Error::Invalid(format!("unknown kind {other}"))),
+    };
+    daemon_json(
+        config,
+        "POST",
+        &path,
+        Some(json!({ "question": question }).to_string().into_bytes()),
+    )?;
+    Ok(())
+}
+
+fn parse_ask_hook(args: &[String]) -> Result<HookRef> {
+    let (flag, value) = if args.len() == 2 && (args[0] == "--id" || args[0] == "--session") {
+        (args[0].as_str(), args[1].as_str())
+    } else if args.len() == 1 {
+        if let Some(value) = args[0].strip_prefix("--id=") {
+            ("--id", value)
+        } else if let Some(value) = args[0].strip_prefix("--session=") {
+            ("--session", value)
+        } else {
+            return Err(Error::Invalid(
+                "usage: keel ask-hook --id ID | --session NAME".into(),
+            ));
+        }
+    } else {
+        return Err(Error::Invalid(
+            "usage: keel ask-hook --id ID | --session NAME".into(),
+        ));
+    };
+    if !crate::render::safe_id(value) {
+        return Err(Error::Invalid(
+            "usage: keel ask-hook --id ID | --session NAME".into(),
+        ));
+    }
+    match flag {
+        "--id" => Ok(HookRef::Id(value.to_string())),
+        "--session" => Ok(HookRef::Session(value.to_string())),
+        _ => Err(Error::Invalid(
+            "usage: keel ask-hook --id ID | --session NAME".into(),
+        )),
+    }
 }
 
 fn permit_cmd(config: &Config, args: &[String]) -> Result<()> {
@@ -980,11 +1070,12 @@ fn message_cmd(config: &Config, args: &[String]) -> Result<()> {
     let mut to = None;
     let mut mention_id = None;
     let mut mention_name = None;
+    let mut mention_flags = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--text" | "--to" | "--mention-id" | "--mention-name" => {
+            "--text" | "--to" | "--mention" | "--mention-id" | "--mention-name" => {
                 let flag = arg;
                 let Some(value) = args.get(i + 1).filter(|value| !value.starts_with("--")) else {
                     return Err(Error::Invalid(format!("missing value for {flag}")));
@@ -992,6 +1083,7 @@ fn message_cmd(config: &Config, args: &[String]) -> Result<()> {
                 match flag {
                     "--text" => text = Some(value.clone()),
                     "--to" => to = Some(value.clone()),
+                    "--mention" => mention_flags.push(value.clone()),
                     "--mention-id" => mention_id = Some(value.clone()),
                     "--mention-name" => mention_name = Some(value.clone()),
                     _ => {}
@@ -1012,10 +1104,20 @@ fn message_cmd(config: &Config, args: &[String]) -> Result<()> {
     }
     let id = id.ok_or_else(|| Error::Invalid("usage: keel message ID --text TEXT".into()))?;
     let text = text.ok_or_else(|| Error::Invalid("usage: keel message ID --text TEXT".into()))?;
+    if !mention_flags.is_empty() && (mention_id.is_some() || mention_name.is_some()) {
+        return Err(Error::Invalid(
+            "use --mention, or --mention-id and --mention-name, not both".into(),
+        ));
+    }
     if mention_id.is_some() != mention_name.is_some() {
         return Err(Error::Invalid(
             "mention needs --mention-id and --mention-name".into(),
         ));
+    }
+    let mut mentions = Vec::new();
+    for flag in &mention_flags {
+        let (mention_id, mention_name) = crate::teams::parse_mention_flag(flag)?;
+        crate::teams::push_mention(&mut mentions, mention_id, mention_name)?;
     }
     let target = match to.as_deref() {
         None => serde_json::Value::Null,
@@ -1023,12 +1125,23 @@ fn message_cmd(config: &Config, args: &[String]) -> Result<()> {
             .map_err(|_| Error::Invalid("message --to is not JSON".into()))?,
     };
     let path = item_action_path(config, &id, "message")?;
-    let body = json!({
-        "text": text,
-        "to": target,
-        "mention_id": mention_id,
-        "mention_name": mention_name,
-    });
+    let body = if mentions.is_empty() {
+        json!({
+            "text": text,
+            "to": target,
+            "mention_id": mention_id,
+            "mention_name": mention_name,
+        })
+    } else {
+        json!({
+            "text": text,
+            "to": target,
+            "mentions": mentions
+                .iter()
+                .map(|(id, name)| json!({ "id": id, "name": name }))
+                .collect::<Vec<_>>(),
+        })
+    };
     let created = daemon_json(config, "POST", &path, Some(body.to_string().into_bytes()))?;
     println!("{}", created["id"].as_str().unwrap_or(""));
     println!("{}", created["state"].as_str().unwrap_or(""));
@@ -2128,10 +2241,27 @@ mod tests {
                 "{refused}"
             );
             assert_eq!(state_of(&cfg, &id), "inbox");
+            let omitted = dispatch(
+                &cfg,
+                &["run".into(), id.clone(), "--role".into(), "plan".into()],
+            )
+            .unwrap_err();
+            assert!(
+                omitted.to_string().contains("grok is not on PATH"),
+                "{omitted}"
+            );
+            assert_eq!(state_of(&cfg, &id), "inbox");
         }
         dispatch(
             &cfg,
-            &["run".into(), id.clone(), "--role".into(), "plan".into()],
+            &[
+                "run".into(),
+                id.clone(),
+                "--role".into(),
+                "plan".into(),
+                "--adapter".into(),
+                "fake".into(),
+            ],
         )
         .unwrap();
         let (pid, pgid, start): (i64, i64, String) = open(&cfg.db_path)

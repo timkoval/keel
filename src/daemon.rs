@@ -325,6 +325,12 @@ fn route_unix(req: &Request, shared: &Arc<Shared>) -> Response {
         ("GET", "/v1/queues/feedback") => queue_json_response(shared, QueueKind::Feedback),
         ("GET", "/v1/doctor") => doctor_response(shared),
         ("GET", "/v1/resolve") => resolve_response(shared, http::query(&req.query, "id")),
+        ("GET", "/v1/ask-target") => ask_target_response(shared, http::query(&req.query, "id")),
+        ("GET", "/v1/worker") => worker_response(
+            shared,
+            http::query(&req.query, "id"),
+            http::query(&req.query, "role"),
+        ),
         ("POST", path) => {
             if let Some((id, action)) = v1_message_route(path) {
                 return message_action(shared, id, action, req);
@@ -579,6 +585,67 @@ fn item_action(target: Target, action: &str, call: impl FnOnce() -> Response) ->
         return fail(Error::Invalid(format!("{action} is an item route")));
     }
     call()
+}
+
+/// Where a hook should file a question. The named row wins when it is claimed.
+/// Otherwise the card's only live claim. Not a general ask route.
+fn ask_target_response(shared: &Shared, id: Option<&str>) -> Response {
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        return fail(Error::Invalid("id is required".into()));
+    };
+    let conn = match lock_db(&shared.db) {
+        Ok(conn) => conn,
+        Err(err) => return fail(err),
+    };
+    let resolved = match claim::resolve_id(&conn, id) {
+        Ok(resolved) => resolved,
+        Err(err) => return fail(err),
+    };
+    match state::hook_ask_target(&conn, &resolved.id) {
+        Ok(target) => Response::json(
+            200,
+            json!({
+                "id": target.id,
+                "kind": if target.on_job { "job" } else { "item" },
+            }),
+        ),
+        Err(err) => fail(err),
+    }
+}
+
+/// The adapter `keel run` uses when `--adapter` is omitted. The card's worker,
+/// then `[adapters]` for this role. Not the test child.
+fn worker_response(shared: &Shared, id: Option<&str>, role: Option<&str>) -> Response {
+    let Some(id) = id.filter(|id| !id.is_empty()) else {
+        return fail(Error::Invalid("id is required".into()));
+    };
+    let Some(role) = role.filter(|role| !role.is_empty()) else {
+        return fail(Error::Invalid("role is required".into()));
+    };
+    let role = match state::Role::parse(role) {
+        Ok(role) => role,
+        Err(err) => return fail(err),
+    };
+    let conn = match lock_db(&shared.db) {
+        Ok(conn) => conn,
+        Err(err) => return fail(err),
+    };
+    let resolved = match claim::resolve_id(&conn, id) {
+        Ok(resolved) => resolved,
+        Err(err) => return fail(err),
+    };
+    let card = match state::worker_adapter(&conn, resolved.target == Target::Job, &resolved.id) {
+        Ok(card) => card,
+        Err(err) => return fail(err),
+    };
+    Response::json(
+        200,
+        json!({
+            "id": resolved.id,
+            "kind": resolved.target.as_str(),
+            "adapter": shared.config.action_adapter(&card, role.as_str()),
+        }),
+    )
 }
 
 fn resolve_response(shared: &Shared, id: Option<&str>) -> Response {
@@ -3322,7 +3389,7 @@ fn board_compose(shared: &Shared, item_id: &str, req: &Request) -> Response {
         Ok(text) => text,
         Err(err) => return board_fail(err),
     };
-    let created = match create_draft(shared, item_id, &text, None, None, None) {
+    let created = match create_draft(shared, item_id, &text, None, Vec::new()) {
         Ok(id) => id,
         Err(err) => return board_fail(err),
     };
@@ -3409,11 +3476,11 @@ fn message_create_response(shared: &Shared, item_id: &str, req: &Request) -> Res
             Err(err) => return fail(err),
         },
     };
-    let mention_id = value.get("mention_id").and_then(serde_json::Value::as_str);
-    let mention_name = value
-        .get("mention_name")
-        .and_then(serde_json::Value::as_str);
-    match create_draft(shared, item_id, text, target_json, mention_id, mention_name) {
+    let mentions = match draft_mentions(&value) {
+        Ok(mentions) => mentions,
+        Err(err) => return fail(err),
+    };
+    match create_draft(shared, item_id, text, target_json, mentions) {
         Ok(id) => Response::json(
             200,
             json!({ "id": id, "item_id": item_id, "state": "draft" }),
@@ -3435,13 +3502,69 @@ fn json_optional_str(body: &[u8], key: &str) -> Result<Option<String>> {
     }
 }
 
+fn draft_mentions(value: &serde_json::Value) -> Result<Vec<(String, String)>> {
+    let mention_id = value
+        .get("mention_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let mention_name = value
+        .get("mention_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let listed = match value.get("mentions") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(_) => true,
+    };
+    if listed && (mention_id.is_some() || mention_name.is_some()) {
+        return Err(Error::Invalid(
+            "use mentions, or mention_id and mention_name, not both".into(),
+        ));
+    }
+    if listed {
+        let entries = value
+            .get("mentions")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| Error::Invalid("mentions must be an array".into()))?;
+        let mut mentions = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mention = entry
+                .as_object()
+                .ok_or_else(|| Error::Invalid("mention must be an object".into()))?;
+            let id = mention
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = mention
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            crate::teams::mention_entra(&id, &name)?;
+            crate::teams::push_mention(&mut mentions, id, name)?;
+        }
+        return Ok(mentions);
+    }
+    match (mention_id, mention_name) {
+        (None, None) => Ok(Vec::new()),
+        (Some(id), Some(name)) => {
+            crate::teams::mention_pair(id, name)?;
+            Ok(vec![(id.to_string(), name.to_string())])
+        }
+        _ => Err(Error::Invalid("mention needs an id and a name".into())),
+    }
+}
+
 fn create_draft(
     shared: &Shared,
     item_id: &str,
     text: &str,
     target_json: Option<String>,
-    mention_id: Option<&str>,
-    mention_name: Option<&str>,
+    mentions: Vec<(String, String)>,
 ) -> Result<String> {
     let mut conn = lock_db(&shared.db)?;
     state::create_message(
@@ -3450,8 +3573,7 @@ fn create_draft(
         state::NewMessage {
             text: text.to_string(),
             target_json,
-            mention_id: mention_id.map(str::to_string),
-            mention_name: mention_name.map(str::to_string),
+            mentions,
         },
     )
 }
@@ -4394,9 +4516,10 @@ struct ImplementFacts {
     kind: String,
 }
 
-/// `Ok(true)` when the job moved forward. A code job needs a new commit.
+/// `Ok(true)` when the job moved forward. A code commit goes to review.
+/// A code result with no commit is accepted, the same close as findings.
 /// Findings are accepted with no commit. Manual waits for a person.
-/// Local-only dirt is restored first.
+/// Local-only dirt is restored first. A worker error is never a result.
 fn settle_implement(
     shared: &Shared,
     launch: &WorkerLaunch,
@@ -4414,9 +4537,9 @@ fn settle_implement(
     }
     let facts = implement_facts(shared, launch)?;
     if facts.kind == "code" {
-        let submitted = facts.tree.clean && facts.tree.on_branch && !facts.tree.head_is_base;
+        let committed = facts.tree.clean && facts.tree.on_branch && !facts.tree.head_is_base;
         let mut conn = lock_db(&shared.db)?;
-        if submitted {
+        if committed {
             state::submit_implement(
                 &mut conn,
                 &launch.id,
@@ -4424,16 +4547,33 @@ fn settle_implement(
                 &facts.head,
                 facts.tree,
             )?;
-        } else {
-            state::fail_implement(
-                &mut conn,
-                &launch.id,
-                &launch.token,
-                !facts.tree.clean,
-                reason,
-            )?;
+            return Ok(true);
         }
-        return Ok(submitted);
+        let unchanged = facts.tree.clean && facts.tree.on_branch && facts.tree.head_is_base;
+        if reason.is_none() && unchanged {
+            if let Some(output) = output {
+                if let Err(err) = state::written_result(output, "code") {
+                    state::fail_implement(
+                        &mut conn,
+                        &launch.id,
+                        &launch.token,
+                        false,
+                        Some(&err.to_string()),
+                    )?;
+                    return Ok(false);
+                }
+                state::submit_no_change(&mut conn, &launch.id, &launch.token, output, facts.tree)?;
+                return Ok(true);
+            }
+        }
+        state::fail_implement(
+            &mut conn,
+            &launch.id,
+            &launch.token,
+            !facts.tree.clean,
+            reason,
+        )?;
+        return Ok(false);
     }
     settle_written(shared, launch, &facts, reason, output)
 }
@@ -9135,9 +9275,10 @@ mod tests {
         let value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(value["kind"], "chat");
         assert_eq!(value["chatId"], "19:abc@unq.gbl.spaces");
-        assert_eq!(value["html"], "<p>🤖 landed &lt;x&gt;</p>");
-        assert_eq!(value["mention"]["id"], "aad-1");
-        assert_eq!(value["mention"]["name"], "Yuki");
+        assert_eq!(value["html"], "<p>🤖 {{@aad-1}} landed &lt;x&gt;</p>");
+        assert_eq!(value["mentions"][0]["id"], "aad-1");
+        assert_eq!(value["mentions"][0]["name"], "Yuki");
+        assert!(value.get("mention").is_none());
         assert!(value.get("teamId").is_none());
         {
             let conn = open(&cfg.db_path).unwrap();
@@ -9167,7 +9308,7 @@ mod tests {
         assert_eq!(again.status, 409);
         assert!(String::from_utf8_lossy(&again.body).contains("message already sent"));
         let reread: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(reread["html"], "<p>🤖 landed &lt;x&gt;</p>");
+        assert_eq!(reread["html"], "<p>🤖 {{@aad-1}} landed &lt;x&gt;</p>");
         drop(running);
 
         let _off = Rm(scratch_dir());
@@ -9741,6 +9882,45 @@ mod tests {
         let job: Value = serde_json::from_slice(&job.body).unwrap();
         assert_eq!(job["kind"], "job");
         let missing = api(&cfg, "GET", "/v1/resolve?id=nope", None);
+        assert_eq!(missing.status, 404);
+        drop(running);
+    }
+
+    #[test]
+    fn an_omitted_run_uses_the_card_worker() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        assert_eq!(api(&cfg, "GET", "/v1/status", None).status, 200);
+        open(&cfg.db_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO items (id, title, body, source, state, created_at, updated_at)
+                 VALUES ('k_card', 't', 'b', 'cli', 'inbox', '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        open(&cfg.db_path)
+            .unwrap()
+            .execute(
+                "INSERT INTO jobs (id, item_id, title, state, depth, ord, updated_at)
+                 VALUES ('j_card', 'k_card', 't', 'queued', 1, 0, '2026-11-25T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let grok = api(&cfg, "GET", "/v1/worker?id=k_card&role=plan", None);
+        assert_eq!(grok.status, 200, "{}", String::from_utf8_lossy(&grok.body));
+        let grok: Value = serde_json::from_slice(&grok.body).unwrap();
+        assert_eq!(grok["adapter"], "grok");
+        open(&cfg.db_path)
+            .unwrap()
+            .execute("UPDATE items SET adapter = 'claude' WHERE id = 'k_card'", [])
+            .unwrap();
+        let claude = api(&cfg, "GET", "/v1/worker?id=j_card&role=implement", None);
+        assert_eq!(claude.status, 200, "{}", String::from_utf8_lossy(&claude.body));
+        let claude: Value = serde_json::from_slice(&claude.body).unwrap();
+        assert_eq!(claude["adapter"], "claude");
+        assert_eq!(claude["kind"], "job");
+        let missing = api(&cfg, "GET", "/v1/worker?id=nope&role=plan", None);
         assert_eq!(missing.status, 404);
         drop(running);
     }

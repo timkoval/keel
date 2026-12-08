@@ -60,7 +60,7 @@ keel claim ID --role plan
 keel submit ID --token TOKEN --file plan.json
 ```
 
-When Claude calls AskUserQuestion, Keel denies that tool and puts the question on the card. Answer it there, or with `keel answer ID --option LABEL`. Notes and a free-text other are on the card and on `--notes`. The same Claude session receives the answer as its next message. `keel ask-hook` is the hook Claude runs; it is not a human command.
+When Claude calls AskUserQuestion, Keel denies that tool and puts the question on the card. Answer it there, or with `keel answer ID --option LABEL`. Notes and a free-text other are on the card and on `--notes`. The same Claude session receives the answer as its next message. `keel ask-hook` is the hook Claude runs; it is not a human command. The hook belongs to that session, not to the job that started it. Each prompt points the session at the claim that is running, so a later job on the same card is not filed under the earlier one. A session whose hook still names the old job files the question on the card's only live claim, and does not guess when there are none or several.
 
 `keel claim` prints the id and the claim token. The prompt file is `$XDG_DATA_HOME/keel/<profile>/prompts/<id>.txt`, or `~/.local/share/keel/<profile>/prompts/<id>.txt` when `XDG_DATA_HOME` is unset. The profile is `default` unless config says otherwise. The prompt names the JSON shape and the output path. Plan and revise do not edit the repo.
 
@@ -72,7 +72,7 @@ Plan and revise of an item with no repo, including every ops item, run in a scra
 
 When `--adapter` is omitted, Keel uses the `[intake.<name>]` block whose name is `--source`, then `default_adapter` in `~/.config/keel/config.toml`, then Grok. The source block still applies when `enabled` is false. A second `keel add` with the same source and external id returns the existing item and does not change its adapter.
 
-A card has one worker. Filing, planning, and every later action use it. `[adapters]` overrides one action and leaves the rest on the card. The keys are `file`, `plan`, `revise`, `implement`, `review`, `resolve`, `resolve_review`, `prepare`, and `apply`. Each value is `grok` or `claude`. `keel run --adapter` still uses the flag you passed.
+A card has one worker. Filing, planning, and every later action use it. `[adapters]` overrides one action and leaves the rest on the card. The keys are `file`, `plan`, `revise`, `implement`, `review`, `resolve`, `resolve_review`, `prepare`, and `apply`. Each value is `grok` or `claude`. `keel run` without `--adapter` uses that worker. `--adapter` still overrides it. `--adapter fake` is a test child, not a model.
 
 ```
 [adapters]
@@ -87,10 +87,10 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 1. Plan. This takes the item id.
 
    ```
-   keel run ID --role plan --adapter grok
+   keel run ID --role plan
    ```
 
-   `--adapter` is required for a real agent. The default is `fake`, which is a test child, not a model. `grok` starts the plan in `auto` permission mode and keeps this terminal. A call that mode will not allow still asks here. If this terminal is not a tty, run `keel permit ID` in another terminal. `y` allows once, `n` denies, `A` allows the rest of this claim. `--once`, `--deny`, and `--always` are the same answers without a prompt.
+   Omitting `--adapter` uses the card's worker. `--adapter grok` or `--adapter claude` overrides it. `--adapter fake` spawns a test child and does not call a model. `grok` starts the plan in `auto` permission mode and keeps this terminal. A call that mode will not allow still asks here. If this terminal is not a tty, run `keel permit ID` in another terminal. `y` allows once, `n` denies, `A` allows the rest of this claim. `--once`, `--deny`, and `--always` are the same answers without a prompt.
 
    `claude` starts the interactive session in the Herdr workspace named `keel`. It does not focus that workspace. A session that is already running can still `keel claim` and `keel submit` itself.
 
@@ -271,4 +271,4 @@ A second profile is a second daemon and a second database, not a filter on this 
 
 `keel mcp` is a stdio proxy to the same socket. It can add, list, claim, and submit. It cannot approve, accept, merge, drop, or permit. A session Keel did not spawn uses the claim and submit steps above.
 
-`keel run` without `--adapter grok` or `--adapter claude` does not call a model.
+`keel run` without `--adapter` uses the card's worker. `--adapter fake` does not call a model.

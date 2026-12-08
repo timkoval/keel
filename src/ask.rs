@@ -33,6 +33,8 @@ fn deny_value() -> Value {
 }
 
 /// Settings passed to `claude --settings` on agent start only.
+/// The command names the session. The claim id is a sibling file, rewritten
+/// every time that session is prompted, including one that is already running.
 pub(crate) fn settings_document(command: &str) -> Value {
     json!({
         "hooks": {
@@ -48,28 +50,68 @@ pub(crate) fn settings_document(command: &str) -> Value {
     })
 }
 
-pub(crate) fn hook_command(bin: &Path, id: &str) -> Result<String> {
-    if !render::safe_id(id) {
-        return Err(Error::Invalid("id is not a path segment".into()));
+pub(crate) fn hook_command(bin: &Path, agent: &str) -> Result<String> {
+    if !render::safe_id(agent) {
+        return Err(Error::Invalid("session is not a path segment".into()));
     }
     let path = bin
         .to_str()
         .filter(|text| !text.is_empty())
         .ok_or_else(|| Error::Invalid("keel path is not utf-8".into()))?;
-    Ok(format!("{} ask-hook --id {id}", shell_single(path)))
+    Ok(format!(
+        "{} ask-hook --session {agent}",
+        shell_single(path)
+    ))
 }
 
-/// `{data_dir}/hooks/{id}.json`. The claim token is not in the file.
-pub(crate) fn write_hook_settings(data_dir: &Path, id: &str) -> Result<PathBuf> {
+/// `{data_dir}/hooks/{agent}.json` plus `{agent}.id`. The claim token is not
+/// in either file. `{agent}.id` is the row a question from this session belongs
+/// on, and it is replaced on every prompt.
+pub(crate) fn write_session_hook(data_dir: &Path, agent: &str, claim_id: &str) -> Result<PathBuf> {
+    if !render::safe_id(claim_id) {
+        return Err(Error::Invalid("id is not a path segment".into()));
+    }
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("keel"));
-    let command = hook_command(&bin, id)?;
+    let command = hook_command(&bin, agent)?;
     let dir = data_dir.join("hooks");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{id}.json"));
+    let settings = dir.join(format!("{agent}.json"));
     let body = serde_json::to_vec_pretty(&settings_document(&command))
         .map_err(|err| Error::Invalid(format!("settings are not JSON: {err}")))?;
-    std::fs::write(&path, body)?;
-    Ok(path)
+    write_file(&settings, &body)?;
+    write_file(&dir.join(format!("{agent}.id")), format!("{claim_id}\n").as_bytes())?;
+    Ok(settings)
+}
+
+/// The claim id last written for this session. Missing or junk is an error.
+pub(crate) fn read_session_claim(data_dir: &Path, agent: &str) -> Result<String> {
+    if !render::safe_id(agent) {
+        return Err(Error::Invalid("session is not a path segment".into()));
+    }
+    let path = data_dir.join("hooks").join(format!("{agent}.id"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::Invalid("session has no claim".into()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let id = text.trim();
+    if !render::safe_id(id) {
+        return Err(Error::Invalid("session claim is not an id".into()));
+    }
+    Ok(id.to_string())
+}
+
+fn write_file(path: &Path, body: &[u8]) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Invalid("hook path is not utf-8".into()))?;
+    let tmp = path.with_file_name(format!(".{name}.partial"));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Hook stdin. `None` means there is nothing to store; the caller still denies.
@@ -467,19 +509,46 @@ mod tests {
         assert_eq!(value["questions"][0]["options"][0]["preview"], "<App>");
         assert!(normalize_hook(r#"{"tool_name":"Bash"}"#).is_none());
         let settings =
-            settings_document(&hook_command(Path::new("/usr/bin/keel"), "k_abc").unwrap());
+            settings_document(&hook_command(Path::new("/usr/bin/keel"), "kabc-auto").unwrap());
         assert_eq!(
             settings["hooks"]["PreToolUse"][0]["matcher"],
             "AskUserQuestion"
         );
         assert_eq!(
             settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-            "'/usr/bin/keel' ask-hook --id k_abc"
+            "'/usr/bin/keel' ask-hook --session kabc-auto"
         );
         assert_eq!(
             settings["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
             10
         );
+    }
+
+    #[test]
+    fn a_reused_session_points_at_the_claim_that_is_prompted() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-hook-{}-{}",
+            std::process::id(),
+            "session"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = write_session_hook(&dir, "kabc-auto", "j_249f").unwrap();
+        assert_eq!(read_session_claim(&dir, "kabc-auto").unwrap(), "j_249f");
+        let body = std::fs::read_to_string(&settings).unwrap();
+        assert!(body.contains("ask-hook --session kabc-auto"), "{body}");
+        assert!(!body.contains("j_249f"), "{body}");
+        write_session_hook(&dir, "kabc-auto", "j_cd58").unwrap();
+        assert_eq!(read_session_claim(&dir, "kabc-auto").unwrap(), "j_cd58");
+        let body = std::fs::read_to_string(&settings).unwrap();
+        assert!(body.contains("--session kabc-auto"), "{body}");
+        assert!(!body.contains("j_cd58"), "{body}");
+        std::fs::write(dir.join("hooks").join("kabc-auto.id"), "not an id\n").unwrap();
+        let err = read_session_claim(&dir, "kabc-auto").unwrap_err();
+        assert!(err.to_string().contains("not an id"), "{err}");
+        let err = write_session_hook(&dir, "../x", "j_cd58").unwrap_err();
+        assert!(err.to_string().contains("path segment"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

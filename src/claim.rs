@@ -1810,16 +1810,22 @@ fn build_prompt(
                         );
                     }
                     out.push_str(
-                        "Result schema (JSON object):\n{\"summary\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mention\":{\"id\":\"\",\"name\":\"\"},\"why\":\"\"}]}\n",
+                        "Result schema (JSON object):\n{\"summary\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]}\n",
                     );
                     out.push_str(
-                        "summary is required. It is what the board shows next to the accept button. messages is optional. Omit to and the card's reply target is used. Omit mention and the sender is mentioned when they are a person.\n",
+                        "summary is required. It is what the board shows next to the accept button. messages is optional. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both.\n",
                     );
                     out.push_str(&format!("Output path: {}\n\n", output_path.display()));
                 }
                 _ => {
                     out.push_str(
-                        "Commit on this branch. Do not push. Do not touch the primary checkout.\n",
+                        "Commit on this branch when the repo needs a change. Do not push. Do not touch the primary checkout.\n",
+                    );
+                    out.push_str(
+                        "When it needs no change, do not commit. Result schema (JSON object):\n{\"summary\":\"\",\"skipped\":\"\"}\n",
+                    );
+                    out.push_str(
+                        "summary says what you found. skipped is set only when this job does not apply. One of them must be set. That accepts the job. There is no review.\n",
                     );
                     if facts.claude {
                         out.push_str(
@@ -2038,10 +2044,10 @@ fn build_prompt(
             }
             if facts.teams_reply {
                 out.push_str(
-                    "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"reply\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mention\":{\"id\":\"\",\"name\":\"\"},\"why\":\"\"}]}\n",
+                    "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"reply\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]}\n",
                 );
                 out.push_str(
-                    "You cannot post to Teams. When applied is true, reply or messages is required. Each one is a draft a person sends. Plain text, not HTML. Omit to and the card's reply target is used.\n",
+                    "You cannot post to Teams. When applied is true, reply or messages is required. Each one is a draft a person sends. Plain text, not HTML. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both.\n",
                 );
             } else {
                 out.push_str(
@@ -2066,7 +2072,7 @@ fn push_missing_repo(out: &mut String, facts: &Facts) {
         return;
     }
     out.push_str(
-        "This card has no repo. repo is the absolute git checkout and branch is the feature branch. Set both, or leave both empty.\n",
+        "This card has no repo. repo is a local absolute path to a git checkout, not a GitHub slug. branch is the feature branch. Set both, or leave both empty.\n",
     );
 }
 
@@ -2077,10 +2083,10 @@ fn push_schema(out: &mut String, output_path: &Path) {
     );
     out.push_str("subjobs is optional. A further level is rejected.\n");
     out.push_str(
-        "kind is code, findings, or manual. Omit it and the job is code. code changes the repo and commits. findings write the result and do not commit; skipped names the case that did not apply. manual does the side work and waits for a person. Put kind on each leaf. A container is only a label.\n",
+        "kind is code, findings, or manual. Omit it and the job is code. code changes the repo and commits, or reports summary or skipped when it does not. findings write the result and do not commit; skipped names the case that did not apply. manual does the side work and waits for a person. Put kind on each leaf. A container is only a label.\n",
     );
     out.push_str(
-        "You cannot post to Teams. messages is optional: [{\"text\":\"\",\"to\":null,\"mention\":{\"id\":\"\",\"name\":\"\"},\"why\":\"\"}]. When someone should hear something, add a draft. Omit to and the card's reply target is used. A person sends it.\n",
+        "You cannot post to Teams. messages is optional: [{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]. When someone should hear something, add a draft. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
     );
     out.push_str(&format!("Output path: {}\n\n", output_path.display()));
 }

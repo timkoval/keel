@@ -11,6 +11,9 @@ use crate::db::{Error, Result};
 
 pub(crate) const REPLY_MAX: usize = 4000;
 
+/// The outbox mark. One robot, then one space. The flow keys off that prefix.
+pub(crate) const ROBOT: &str = "🤖 ";
+
 /// Where a later reply goes. Stored on the item. Nothing is sent from this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReplyTarget {
@@ -141,10 +144,13 @@ pub(crate) fn sent_text(raw: &str) -> Result<String> {
     {
         return Err(Error::Invalid("reply has a control character".into()));
     }
-    let text = if text.starts_with('🤖') {
-        text.to_string()
+    // "🤖hello" is not the mark. The flow's writer inserts the space.
+    let text = if let Some(rest) = text.strip_prefix(ROBOT) {
+        format!("{ROBOT}{rest}")
+    } else if let Some(rest) = text.strip_prefix('🤖') {
+        format!("{ROBOT}{}", rest.trim_start())
     } else {
-        format!("🤖 {text}")
+        format!("{ROBOT}{text}")
     };
     if text.chars().count() > REPLY_MAX {
         return Err(Error::Invalid("reply exceeds 4000 characters".into()));
@@ -210,6 +216,39 @@ pub(crate) fn mention_pair(id: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// An Entra object id, the same check as `--mention ID:NAME`: 36 hex or dash characters.
+pub(crate) fn mention_entra(id: &str, name: &str) -> Result<()> {
+    mention_pair(id, name)?;
+    if id.len() != 36 || !id.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-') {
+        return Err(Error::Invalid("mention id must be an Entra user id".into()));
+    }
+    Ok(())
+}
+
+/// `--mention ID:NAME`. The name may contain colons. The id is the part before the first one.
+pub(crate) fn parse_mention_flag(raw: &str) -> Result<(String, String)> {
+    let Some((id, name)) = raw.split_once(':') else {
+        return Err(Error::Invalid(
+            "mention needs ID:NAME with an Entra user id".into(),
+        ));
+    };
+    let name = name.trim();
+    mention_entra(id, name)?;
+    Ok((id.to_string(), name.to_string()))
+}
+
+pub(crate) fn push_mention(
+    mentions: &mut Vec<(String, String)>,
+    id: String,
+    name: String,
+) -> Result<()> {
+    if mentions.iter().any(|(existing, _)| existing == &id) {
+        return Err(Error::Invalid(format!("{id} is mentioned twice")));
+    }
+    mentions.push((id, name));
+    Ok(())
+}
+
 pub(crate) fn message_file_name(item_id: &str, message_id: &str) -> Result<String> {
     let name = format!("keel-{item_id}-{message_id}.json");
     if !safe_file_name(&name) {
@@ -229,15 +268,18 @@ pub(crate) fn safe_file_name(name: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
 }
 
-/// The file the flow reads. One mention: an explicit pair, else the person who sent the card.
+/// The file the flow reads. `mentions` is everyone to notify. Each `@Name` in the text
+/// becomes `{{@id}}` after HTML escaping. A name that is not in the text is placed after the robot.
+/// An empty list writes HTML only, with no mention key.
 pub(crate) fn outbox_document(
     target: &ReplyTarget,
     text: &str,
-    mention: Option<(&str, &str)>,
-) -> Value {
+    mentions: &[(&str, &str)],
+) -> Result<Value> {
+    let html = mentioned_html(text, mentions)?;
     let mut value = json!({
         "kind": target.kind,
-        "html": message_html(text),
+        "html": html,
     });
     let obj = value.as_object_mut().expect("object");
     if let Some(id) = &target.chat_id {
@@ -252,15 +294,56 @@ pub(crate) fn outbox_document(
     if let Some(id) = &target.message_id {
         obj.insert("messageId".into(), json!(id));
     }
-    if let Some((id, name)) = mention {
-        obj.insert("mention".into(), json!({ "id": id, "name": name }));
-    } else if target.sender_kind == "person" {
-        obj.insert(
-            "mention".into(),
-            json!({ "id": target.sender_id, "name": target.sender_name }),
-        );
+    if !mentions.is_empty() {
+        let listed: Vec<Value> = mentions
+            .iter()
+            .map(|(id, name)| json!({ "id": id, "name": name }))
+            .collect();
+        obj.insert("mentions".into(), Value::Array(listed));
     }
-    value
+    Ok(value)
+}
+
+/// Sentinels survive HTML escaping. The posted text, tokens included, stays within [`REPLY_MAX`].
+fn mentioned_html(text: &str, mentions: &[(&str, &str)]) -> Result<String> {
+    if mentions.is_empty() {
+        return Ok(message_html(text));
+    }
+    let mut marked = text.to_string();
+    let mut front = Vec::new();
+    for (i, (_, name)) in mentions.iter().enumerate() {
+        let tag = format!("@{name}");
+        let mark = mention_mark(i);
+        if let Some(pos) = marked.find(&tag) {
+            marked.replace_range(pos..pos + tag.len(), &mark);
+        } else {
+            front.push(mark);
+        }
+    }
+    if !front.is_empty() {
+        let rest = marked.strip_prefix(ROBOT).unwrap_or(marked.as_str());
+        marked = format!("{ROBOT}{} {rest}", front.join(" "));
+    }
+    let mut plain = marked.clone();
+    for (i, (id, _)) in mentions.iter().enumerate() {
+        plain = plain.replace(&mention_mark(i), &mention_token(id));
+    }
+    if plain.chars().count() > REPLY_MAX {
+        return Err(Error::Invalid("reply exceeds 4000 characters".into()));
+    }
+    let mut html = message_html(&marked);
+    for (i, (id, _)) in mentions.iter().enumerate() {
+        html = html.replace(&mention_mark(i), &mention_token(id));
+    }
+    Ok(html)
+}
+
+fn mention_mark(index: usize) -> String {
+    format!("\u{0}{index}\u{0}")
+}
+
+fn mention_token(id: &str) -> String {
+    format!("{{{{@{id}}}}}")
 }
 
 /// Write a dotfile in the outbox, then rename it. The flow must not open a half-written name.
@@ -361,23 +444,56 @@ mod tests {
     #[test]
     fn a_person_is_mentioned_and_a_bot_is_not() {
         let person = person_chat();
-        let doc = outbox_document(&person, &sent_text("done <x>").unwrap(), None);
+        let doc = outbox_document(
+            &person,
+            &sent_text("done <x>").unwrap(),
+            &[(&person.sender_id, &person.sender_name)],
+        )
+        .unwrap();
         assert_eq!(doc["kind"], "chat");
         assert_eq!(doc["chatId"], "19:abc@unq.gbl.spaces");
-        assert_eq!(doc["html"], "<p>🤖 done &lt;x&gt;</p>");
-        assert_eq!(doc["mention"]["id"], "aad-1");
-        assert_eq!(doc["mention"]["name"], "Yuki");
+        assert_eq!(doc["html"], "<p>🤖 {{@aad-1}} done &lt;x&gt;</p>");
+        assert_eq!(doc["mentions"][0]["id"], "aad-1");
+        assert_eq!(doc["mentions"][0]["name"], "Yuki");
+        assert!(doc.get("mention").is_none());
         assert!(doc.get("teamId").is_none());
+
+        let seen = outbox_document(
+            &person,
+            &sent_text("see @Yuki").unwrap(),
+            &[("aad-1", "Yuki")],
+        )
+        .unwrap();
+        assert_eq!(seen["html"], "<p>🤖 see {{@aad-1}}</p>");
 
         let mut bot = person.clone();
         bot.sender_kind = "bot".into();
-        let doc = outbox_document(&bot, "🤖 already", None);
-        let named = outbox_document(&person, "🤖 hi", Some(("other-id", "Other")));
-        assert_eq!(named["mention"]["id"], "other-id");
-        assert_eq!(named["mention"]["name"], "Other");
-        assert!(named.get("mentions").is_none());
+        let doc = outbox_document(&bot, "🤖 already", &[]).unwrap();
+        let named = outbox_document(&person, "🤖 hi", &[("other-id", "Other")]).unwrap();
+        assert_eq!(named["mentions"][0]["id"], "other-id");
+        assert_eq!(named["mentions"][0]["name"], "Other");
+        assert_eq!(named["html"], "<p>🤖 {{@other-id}} hi</p>");
+        assert!(named.get("mention").is_none());
         assert!(doc.get("mention").is_none());
+        assert!(doc.get("mentions").is_none());
         assert_eq!(doc["html"], "<p>🤖 already</p>");
+
+        let ada = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let both = outbox_document(
+            &person,
+            &sent_text("hi @Yuki").unwrap(),
+            &[("aad-1", "Yuki"), (ada, "Ada")],
+        )
+        .unwrap();
+        assert_eq!(
+            both["html"],
+            format!("<p>🤖 {{{{@{ada}}}}} hi {{{{@aad-1}}}}</p>")
+        );
+        assert_eq!(both["mentions"][1]["name"], "Ada");
+        assert_eq!(sent_text("🤖hello").unwrap(), "🤖 hello");
+        assert_eq!(sent_text("🤖  hello").unwrap(), "🤖  hello");
+        let wide = sent_text(&"a".repeat(3991)).unwrap();
+        assert!(outbox_document(&person, &wide, &[("id", "Name")]).is_err());
     }
 
     #[test]
@@ -392,7 +508,7 @@ mod tests {
             "senderKind": "person"
         }))
         .unwrap();
-        let doc = outbox_document(&channel, &sent_text("landed").unwrap(), None);
+        let doc = outbox_document(&channel, &sent_text("landed").unwrap(), &[]).unwrap();
         assert_eq!(doc["teamId"], "team");
         assert_eq!(doc["channelId"], "chan");
         assert_eq!(doc["messageId"], "msg");
@@ -429,13 +545,19 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let target = person_chat();
-        let doc = outbox_document(&target, &sent_text("hi\nthere").unwrap(), None);
+        let doc = outbox_document(
+            &target,
+            &sent_text("hi\nthere").unwrap(),
+            &[(&target.sender_id, &target.sender_name)],
+        )
+        .unwrap();
         write_outbox(&dir, "keel-k_abc.json", &doc).unwrap();
         let path = dir.join("keel-k_abc.json");
         let text = fs::read_to_string(&path).unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["html"], "<p>🤖 hi<br>there</p>");
-        assert!(value.get("mention").is_some());
+        assert_eq!(value["html"], "<p>🤖 {{@aad-1}} hi<br>there</p>");
+        assert_eq!(value["mentions"][0]["id"], "aad-1");
+        assert!(value.get("mention").is_none());
         let partials: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

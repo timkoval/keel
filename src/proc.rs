@@ -17,6 +17,7 @@ use crate::psinfo::read_pgrp;
 
 /// Linux errno and signals. These values are the kernel ABI, not libc headers.
 const ESRCH: i32 = 3;
+const EPERM: i32 = 1;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 /// `WNOHANG` so a live leader does not block the reaper.
@@ -111,10 +112,22 @@ pub(crate) fn prepare_gone(lease: &ProcLease) -> Result<bool> {
     match leader(pid, lease.starttime.as_deref().unwrap_or("")) {
         Leader::Reused => Ok(true),
         Leader::Same | Leader::Dead => {
-            if !group_empty(pgid)? {
+            // A zombie still answers `kill(-pgid, 0)`, so the group looks
+            // busy. It cannot run. A live member must still block the release.
+            if crate::psinfo::zombie_group(pgid).is_some() {
                 empty_group(pgid, pid)?;
-            } else {
-                reap_leader(pid);
+                return Ok(true);
+            }
+            match group_empty(pgid) {
+                Ok(true) => reap_leader(pid),
+                Ok(false) => empty_group(pgid, pid)?,
+                Err(Error::Io(err)) if err.raw_os_error() == Some(EPERM) => {
+                    empty_group(pgid, pid)?;
+                }
+                Err(err) => return Err(err),
+            }
+            if crate::psinfo::zombie_group(pgid).is_some() {
+                return Ok(true);
             }
             group_empty(pgid)
         }
@@ -249,17 +262,30 @@ pub(crate) fn group_empty(pgid: i64) -> Result<bool> {
 /// `SIGTERM`, then `SIGKILL` if the group is still there after two seconds.
 /// Returns only when `kill(-pgid, 0)` is `ESRCH`, or the group survived `SIGKILL`.
 pub(crate) fn empty_group(pgid: i64, leader: i64) -> Result<()> {
-    let pgid = checked_pgid(pgid)?;
-    if signal(pgid, 0)? {
-        reap_leader(leader);
+    let checked = checked_pgid(pgid)?;
+    if crate::psinfo::zombie_group(pgid).is_some() {
+        reap_zombies(pgid, leader);
         return Ok(());
     }
-    signal(pgid, SIGTERM)?;
-    if wait_empty(pgid, leader, Duration::from_secs(2))? {
+    match signal(checked, 0) {
+        Ok(true) => {
+            reap_leader(leader);
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(Error::Io(err)) if err.raw_os_error() == Some(EPERM) => {}
+        Err(err) => return Err(err),
+    }
+    signal(checked, SIGTERM)?;
+    if wait_empty(checked, leader, Duration::from_secs(2))? {
         return Ok(());
     }
-    signal(pgid, SIGKILL)?;
-    if wait_empty(pgid, leader, Duration::from_secs(2))? {
+    signal(checked, SIGKILL)?;
+    if wait_empty(checked, leader, Duration::from_secs(2))? {
+        return Ok(());
+    }
+    if crate::psinfo::zombie_group(pgid).is_some() {
+        reap_zombies(pgid, leader);
         return Ok(());
     }
     Err(Error::Conflict {
@@ -271,15 +297,37 @@ pub(crate) fn empty_group(pgid: i64, leader: i64) -> Result<()> {
 fn wait_empty(pgid: i32, leader: i64, budget: Duration) -> Result<bool> {
     let deadline = Instant::now() + budget;
     loop {
-        reap_leader(leader);
-        if signal(pgid, 0)? {
+        if crate::psinfo::zombie_group(i64::from(pgid)).is_some() {
+            reap_zombies(i64::from(pgid), leader);
             return Ok(true);
+        }
+        reap_leader(leader);
+        match signal(pgid, 0) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(Error::Io(err)) if err.raw_os_error() == Some(EPERM) => {
+                if crate::psinfo::zombie_group(i64::from(pgid)).is_some() {
+                    reap_zombies(i64::from(pgid), leader);
+                    return Ok(true);
+                }
+                return Err(Error::Io(err));
+            }
+            Err(err) => return Err(err),
         }
         if Instant::now() >= deadline {
             return Ok(false);
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn reap_zombies(pgid: i64, leader: i64) {
+    if let Some(pids) = crate::psinfo::zombie_group(pgid) {
+        for pid in pids {
+            reap_leader(pid);
+        }
+    }
+    reap_leader(leader);
 }
 
 /// `true` when the kernel reports no process in the group (`ESRCH`).
@@ -480,6 +528,106 @@ mod tests {
             &spawned.starttime,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_zombie_only_group_releases_without_waiting() {
+        let mut child = Command::new("true");
+        child
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = child.spawn().unwrap();
+        let owned = i64::from(child.id());
+        drop(child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !crate::psinfo::leader_dead(owned) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            crate::psinfo::leader_dead(owned),
+            "child did not become a zombie"
+        );
+        assert!(crate::psinfo::zombie_group(owned).is_some());
+        let started = Instant::now();
+        empty_group(owned, owned).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(group_empty(owned).unwrap());
+
+        let dir = scratch();
+        let marker = dir.join("live");
+        let spawned = spawn_marker(&marker).unwrap();
+        let _guard = GroupGuard {
+            pgid: Some(spawned.pgid),
+            pid: Some(spawned.pid),
+        };
+        assert!(wait_marker(&marker));
+        assert!(crate::psinfo::zombie_group(spawned.pgid).is_none());
+
+        let mut holder = Command::new("python3");
+        holder
+            .arg("-c")
+            .arg(
+                "import os,sys,time\n\
+                 pid=os.fork()\n\
+                 if pid==0:\n\
+                 \tos.setpgid(0,0)\n\
+                 \tos._exit(0)\n\
+                 try:\n\
+                 \tos.setpgid(pid,pid)\n\
+                 except OSError:\n\
+                 \tpass\n\
+                 sys.stdout.write('%s\\n'%pid)\n\
+                 sys.stdout.flush()\n\
+                 time.sleep(60)\n",
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut holder = holder.spawn().expect("python3");
+        let mut buf = [0u8; 64];
+        let n = std::io::Read::read(&mut holder.stdout.as_mut().unwrap(), &mut buf).unwrap();
+        let line = String::from_utf8_lossy(&buf[..n]);
+        let zombie: i64 = line.trim().parse().expect("zombie pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && crate::psinfo::zombie_group(zombie).is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            crate::psinfo::zombie_group(zombie).is_some(),
+            "holder left no zombie {line}"
+        );
+        let starttime = read_proc_starttime(zombie as u32).expect("zombie starttime");
+        let setup = claimed_job();
+        setup
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET claim_pid = ?1, claim_pgid = ?1, claim_starttime = ?2
+                 WHERE id = 'j_child'",
+                params![zombie, starttime],
+            )
+            .unwrap();
+        let started = Instant::now();
+        let state_name = claim::release(
+            &setup.db,
+            Target::Job,
+            "j_child",
+            Release::human(),
+            &setup.root,
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "release waited on a zombie"
+        );
+        assert_eq!(state_name, "queued");
+        assert!(crate::psinfo::leader_dead(zombie));
+        assert!(!group_empty(zombie).unwrap());
+        let _ = holder.kill();
+        let _ = holder.wait();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
