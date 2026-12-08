@@ -207,6 +207,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_auto_merge(&shared);
                 sweep_feature_prs(&shared);
                 sweep_pane_wait(&shared);
+                sweep_messages(&shared);
                 spawn_intake(&shared);
                 spawn_board_file(&shared);
             });
@@ -324,10 +325,15 @@ fn route_unix(req: &Request, shared: &Arc<Shared>) -> Response {
         ("GET", "/v1/queues/feedback") => queue_json_response(shared, QueueKind::Feedback),
         ("GET", "/v1/doctor") => doctor_response(shared),
         ("GET", "/v1/resolve") => resolve_response(shared, http::query(&req.query, "id")),
-        ("POST", path) => match action_route(path) {
-            Some((target, id, action)) => mutate_response(shared, req, target, id, action),
-            None => missing(path),
-        },
+        ("POST", path) => {
+            if let Some((id, action)) = v1_message_route(path) {
+                return message_action(shared, id, action, req);
+            }
+            match action_route(path) {
+                Some((target, id, action)) => mutate_response(shared, req, target, id, action),
+                None => missing(path),
+            }
+        }
         ("GET", path) if path.starts_with("/v1/lease/") => {
             let id = &path["/v1/lease/".len()..];
             if id.is_empty() || id.contains('/') || !render::safe_id(id) {
@@ -380,6 +386,7 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "reopen"
             | "answer"
             | "ask"
+            | "message"
     ) {
         return None;
     }
@@ -555,6 +562,7 @@ fn mutate_response(
             merge_response(shared, id, req, surface_cli)
         }),
         "reopen" => item_action(target, action, || reopen_response(shared, id, surface_cli)),
+        "message" => item_action(target, action, || message_create_response(shared, id, req)),
         _ => missing(action),
     }
 }
@@ -647,7 +655,7 @@ fn board_post_route(path: &str) -> Option<(&str, &str)> {
             | "approve"
             | "apply"
             | "reject"
-            | "reply"
+            | "message"
             | "resolve-pr"
             | "repo"
             | "answer"
@@ -723,6 +731,16 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
             _ => method_not_allowed("GET"),
         };
     }
+    if let Some((item_id, message_id, action)) = board_message_route(&req.path) {
+        if !same_origin_form(req) {
+            return board_message(403, "This form only submits from the board page.");
+        }
+        return match action {
+            "send" => board_send_message(shared, item_id, message_id, req),
+            "discard" => board_discard_message(shared, item_id, message_id),
+            _ => method_not_allowed("GET"),
+        };
+    }
     let Some((id, action)) = board_post_route(&req.path) else {
         return method_not_allowed("GET");
     };
@@ -735,7 +753,7 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
         "approve" => board_approve(shared, id),
         "apply" => board_apply(shared, id),
         "reject" => board_reject(shared, id, req),
-        "reply" => board_reply(shared, id, req),
+        "message" => board_compose(shared, id, req),
         "answer" => board_answer(shared, id, req),
         "drop" => board_drop(shared, id, req),
         "resolve-pr" => board_resolve_pr(shared, id),
@@ -3202,77 +3220,223 @@ impl HeldLeaf {
     }
 }
 
-fn board_reply(shared: &Shared, id: &str, req: &Request) -> Response {
+fn board_message_route(path: &str) -> Option<(&str, &str, &str)> {
+    let rest = path.strip_prefix("/i/")?;
+    let mut parts = rest.split('/');
+    let item_id = parts.next()?;
+    if parts.next() != Some("messages") {
+        return None;
+    }
+    let message_id = parts.next()?;
+    let action = parts.next()?;
+    if parts.next().is_some() || !matches!(action, "send" | "discard") {
+        return None;
+    }
+    if !render::safe_id(item_id) || !render::safe_id(message_id) {
+        return None;
+    }
+    Some((item_id, message_id, action))
+}
+
+fn v1_message_route(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/v1/messages/")?;
+    let mut parts = rest.split('/');
+    let id = parts.next()?;
+    let action = parts.next()?;
+    if parts.next().is_some() || !render::safe_id(id) || !matches!(action, "send" | "discard") {
+        return None;
+    }
+    Some((id, action))
+}
+
+fn board_compose(shared: &Shared, item_id: &str, req: &Request) -> Response {
     let text = match form_field(&req.body, "text") {
         Ok(text) => text,
         Err(err) => return board_fail(err),
     };
-    let loaded = {
-        let conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        conn.query_row(
-            "SELECT reply_target, reply_draft, reply_sent FROM items WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )
+    let created = match create_draft(shared, item_id, &text, None, None, None) {
+        Ok(id) => id,
+        Err(err) => return board_fail(err),
     };
-    let (target, draft, sent) = match loaded {
-        Ok(row) => row,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            return board_fail(Error::NotFound(id.to_string()))
+    match perform_send(shared, &created, None) {
+        Ok(item_id) => {
+            let _ = publish_card(shared, &item_id);
+            see_other(&format!("/i/{item_id}/card"))
         }
-        Err(err) => return board_fail(Error::Sqlite(err)),
-    };
-    if sent.is_some() {
-        return board_fail(Error::Conflict {
-            state: "reply".into(),
-            message: "reply already sent".into(),
-        });
+        Err(err) => board_fail(err),
     }
-    let Some(target) = target else {
-        return board_fail(Error::Invalid("item has no reply target".into()));
+}
+
+fn board_send_message(shared: &Shared, item_id: &str, message_id: &str, req: &Request) -> Response {
+    let text = match form_field(&req.body, "text") {
+        Ok(text) => text,
+        Err(err) => return board_fail(err),
     };
-    if draft.as_deref().is_none_or(str::is_empty) {
-        return board_fail(Error::Conflict {
-            state: "reply".into(),
-            message: "reply is not ready".into(),
-        });
+    match perform_send(shared, message_id, Some(&text)) {
+        Ok(sent_item) if sent_item == item_id => {
+            let _ = publish_card(shared, &sent_item);
+            see_other(&format!("/i/{sent_item}/card"))
+        }
+        Ok(_) => board_fail(Error::NotFound(message_id.to_string())),
+        Err(err) => board_fail(err),
     }
+}
+
+fn board_discard_message(shared: &Shared, item_id: &str, message_id: &str) -> Response {
+    match perform_discard(shared, message_id) {
+        Ok(discarded) if discarded == item_id => {
+            let _ = publish_card(shared, &discarded);
+            see_other(&format!("/i/{discarded}/card"))
+        }
+        Ok(_) => board_fail(Error::NotFound(message_id.to_string())),
+        Err(err) => board_fail(err),
+    }
+}
+
+fn message_action(shared: &Shared, id: &str, action: &str, req: &Request) -> Response {
+    match action {
+        "send" => {
+            let text = json_optional_str(&req.body, "text");
+            match text {
+                Err(err) => fail(err),
+                Ok(text) => match perform_send(shared, id, text.as_deref()) {
+                    Ok(item_id) => {
+                        let _ = publish_card(shared, &item_id);
+                        Response::json(
+                            200,
+                            json!({ "id": id, "item_id": item_id, "state": "queued" }),
+                        )
+                    }
+                    Err(err) => fail(err),
+                },
+            }
+        }
+        "discard" => match perform_discard(shared, id) {
+            Ok(item_id) => {
+                let _ = publish_card(shared, &item_id);
+                Response::json(
+                    200,
+                    json!({ "id": id, "item_id": item_id, "state": "discarded" }),
+                )
+            }
+            Err(err) => fail(err),
+        },
+        _ => missing(action),
+    }
+}
+
+fn message_create_response(shared: &Shared, item_id: &str, req: &Request) -> Response {
+    let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+        Ok(value) => value,
+        Err(_) => return fail(Error::Invalid("message is not JSON".into())),
+    };
+    let text = value
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let target_json = match value.get("to") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(target) => match crate::teams::parse_reply_to(target) {
+            Ok(parsed) => Some(crate::teams::target_json(&parsed)),
+            Err(err) => return fail(err),
+        },
+    };
+    let mention_id = value.get("mention_id").and_then(serde_json::Value::as_str);
+    let mention_name = value
+        .get("mention_name")
+        .and_then(serde_json::Value::as_str);
+    match create_draft(shared, item_id, text, target_json, mention_id, mention_name) {
+        Ok(id) => Response::json(
+            200,
+            json!({ "id": id, "item_id": item_id, "state": "draft" }),
+        ),
+        Err(err) => fail(err),
+    }
+}
+
+fn json_optional_str(body: &[u8], key: &str) -> Result<Option<String>> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| Error::Invalid("message is not JSON".into()))?;
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(Error::Invalid(format!("{key} must be a string"))),
+    }
+}
+
+fn create_draft(
+    shared: &Shared,
+    item_id: &str,
+    text: &str,
+    target_json: Option<String>,
+    mention_id: Option<&str>,
+    mention_name: Option<&str>,
+) -> Result<String> {
+    let mut conn = lock_db(&shared.db)?;
+    state::create_message(
+        &mut conn,
+        item_id,
+        state::NewMessage {
+            text: text.to_string(),
+            target_json,
+            mention_id: mention_id.map(str::to_string),
+            mention_name: mention_name.map(str::to_string),
+        },
+    )
+}
+
+fn perform_send(shared: &Shared, message_id: &str, text: Option<&str>) -> Result<String> {
     let Some(teams) = shared.config.teams.clone().filter(|teams| teams.enabled) else {
-        return board_fail(Error::Invalid("Teams sending is off.".into()));
+        return Err(Error::Invalid("Teams sending is off.".into()));
     };
-    let target = match crate::teams::parse_stored(&target) {
-        Ok(target) => target,
-        Err(err) => return board_fail(err),
+    let prepared = {
+        let conn = lock_db(&shared.db)?;
+        state::prepare_send(&conn, message_id, text)?
     };
-    let body = match crate::teams::sent_text(&text) {
-        Ok(body) => body,
-        Err(err) => return board_fail(err),
-    };
-    let document = crate::teams::outbox_document(&target, &body);
-    if let Err(err) = crate::teams::write_outbox(&teams.outbox, id, &document) {
-        return board_fail(err);
+    crate::teams::write_outbox(&teams.outbox, &prepared.file_name, &prepared.document)?;
+    let mut conn = lock_db(&shared.db)?;
+    match state::commit_send(&mut conn, message_id, &prepared) {
+        Ok(item_id) => Ok(item_id),
+        Err(err) => {
+            if state::is_stuck_block(&err) {
+                let _ = fs::remove_file(teams.outbox.join(&prepared.file_name));
+            }
+            Err(err)
+        }
     }
-    let marked = {
+}
+
+fn perform_discard(shared: &Shared, message_id: &str) -> Result<String> {
+    let mut conn = lock_db(&shared.db)?;
+    state::discard_message(&mut conn, message_id)
+}
+
+fn sweep_messages(shared: &Shared) {
+    let Some(teams) = shared.config.teams.clone().filter(|teams| teams.enabled) else {
+        return;
+    };
+    let changed = {
         let mut conn = match lock_db(&shared.db) {
             Ok(conn) => conn,
-            Err(err) => return board_fail(err),
+            Err(err) => {
+                eprintln!("keel: message sweep: {err}");
+                return;
+            }
         };
-        state::mark_reply_sent(&mut conn, id, &body)
+        match state::sweep_delivery(&mut conn, &teams.outbox, teams.stuck_after) {
+            Ok(ids) => ids,
+            Err(err) => {
+                eprintln!("keel: message sweep: {err}");
+                return;
+            }
+        }
     };
-    if let Err(err) = marked {
-        return board_fail(err);
+    for id in changed {
+        let _ = publish_card(shared, &id);
     }
-    let _ = publish_card(shared, id);
-    see_other(&format!("/i/{id}/card"))
 }
 
 fn board_fail(err: Error) -> Response {
@@ -4761,8 +4925,41 @@ fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<
             job.container = true;
         }
         job.failure = job_failure(conn, &job.id)?;
+        if state::job_has_open_messages(conn, &job.id)? {
+            job.accept_path = None;
+            job.return_path = None;
+        }
     }
     Ok(jobs)
+}
+
+fn load_card_messages(conn: &Connection, item_id: &str) -> Result<Vec<render::MessageView>> {
+    let rows = state::list_messages(conn, item_id)?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        let recipient = match crate::teams::parse_stored(&row.target_json) {
+            Ok(target) => crate::teams::recipient_label(&target, row.mention_name.as_deref()),
+            Err(_) => "recipient".into(),
+        };
+        let note = match row.state.as_str() {
+            "stuck" => Some(
+                row.error
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "check the flow's run history".into()),
+            ),
+            "queued" => Some("queued".into()),
+            "delivered" => Some("delivered".into()),
+            _ => None,
+        };
+        messages.push(render::MessageView {
+            id: row.id,
+            recipient,
+            text: row.text,
+            state: row.state,
+            note,
+        });
+    }
+    Ok(messages)
 }
 
 fn load_card_failures(conn: &Connection, item_id: &str) -> Result<Vec<(String, String)>> {
@@ -4926,20 +5123,16 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
         .query_row(
             "SELECT id, title, body, source, repo, target_branch, state, summary,
                     plan_rev, created_at, updated_at, pr_url, kind, prepare_json,
-                    link, drop_reason, apply_json, reply_draft, reply_sent, project
+                    link, drop_reason, apply_json, project, reply_target
              FROM items WHERE id = ?1",
             params![id],
             |row| {
                 let state: String = row.get(6)?;
                 let prepare_json: Option<String> = row.get(13)?;
                 let apply_json: Option<String> = row.get(16)?;
-                let reply_draft: Option<String> = row.get(17)?;
-                let reply_sent: Option<String> = row.get(18)?;
+                let reply_target: Option<String> = row.get(18)?;
                 let (diff, ops_ready, ops_note) =
                     ops_fields(&state, prepare_json.as_deref(), apply_json.as_deref());
-                let reply_can_send = reply_draft.as_deref().is_some_and(|text| !text.is_empty())
-                    && reply_sent.is_none()
-                    && config.teams.is_some();
                 Ok(CardView {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -4964,10 +5157,10 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     ops_note,
                     link: row.get(14)?,
                     drop_reason: row.get(15)?,
-                    reply_draft,
-                    reply_sent,
-                    reply_can_send,
-                    project: row.get(19)?,
+                    messages: Vec::new(),
+                    teams_on: config.teams.is_some(),
+                    can_compose: reply_target.as_deref().is_some_and(|text| !text.is_empty()),
+                    project: row.get(17)?,
                     question: None,
                     pane_wait: None,
                     drop_word: None,
@@ -4991,6 +5184,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     } else {
         card.open_points = load_points(conn, id)?;
     }
+    card.messages = load_card_messages(conn, id)?;
     card.turns = load_discussion(conn, config, &card)?;
     card.fixer = fixer_count(conn, id, &card.state)?;
     card.failures = load_card_failures(conn, id)?;
@@ -8617,6 +8811,7 @@ mod tests {
                 cfg.teams = Some(crate::config::TeamsNotify {
                     enabled: true,
                     outbox: outbox.clone(),
+                    stuck_after: std::time::Duration::from_secs(180),
                 });
                 match Running::start(cfg.clone()) {
                     Ok(running) => {
@@ -8656,27 +8851,38 @@ mod tests {
         );
         let created: Value = serde_json::from_slice(&created.body).unwrap();
         let id = created["id"].as_str().unwrap().to_string();
-        {
+        let message_id = {
             let conn = open(&cfg.db_path).unwrap();
+            let target: String = conn
+                .query_row(
+                    "SELECT reply_target FROM items WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
             conn.execute(
-                "UPDATE items SET reply_draft = ?1 WHERE id = ?2",
-                params!["landed <x>", id],
+                "INSERT INTO messages (
+                    id, item_id, target_json, text, state, author, created_at
+                 ) VALUES ('m_one', ?1, ?2, 'landed <x>', 'draft', 'human', '2026-01-01T00:00:00Z')",
+                params![id, target],
             )
             .unwrap();
-        }
+            "m_one".to_string()
+        };
         let card = tcp(&cfg, "GET", &format!("/i/{id}/card"), None);
         let card_html = String::from_utf8(card.body).unwrap();
-        assert!(card_html.contains(&format!("action=\"/i/{id}/reply\"")));
-        assert!(card_html.contains(">send to Teams</button>"));
+        assert!(card_html.contains(&format!("action=\"/i/{id}/messages/{message_id}/send\"")));
+        assert!(card_html.contains(">send</button>"));
+        assert!(card_html.contains(&format!("action=\"/i/{id}/message\"")));
 
         let sent = tcp(
             &cfg,
             "POST",
-            &format!("/i/{id}/reply"),
+            &format!("/i/{id}/messages/{message_id}/send"),
             Some(b"text=landed+%3Cx%3E"),
         );
         assert_eq!(sent.status, 303, "{}", String::from_utf8_lossy(&sent.body));
-        let file = outbox.join(format!("keel-{id}.json"));
+        let file = outbox.join(format!("keel-{id}-{message_id}.json"));
         let value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(value["kind"], "chat");
         assert_eq!(value["chatId"], "19:abc@unq.gbl.spaces");
@@ -8688,16 +8894,29 @@ mod tests {
             let conn = open(&cfg.db_path).unwrap();
             let stored: String = conn
                 .query_row(
-                    "SELECT reply_sent FROM items WHERE id = ?1",
-                    params![id],
+                    "SELECT text FROM messages WHERE id = ?1",
+                    params![message_id],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert_eq!(stored, "🤖 landed <x>");
+            let detail: String = conn
+                .query_row(
+                    "SELECT detail FROM events WHERE item_id = ?1 AND kind = 'reply'",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!detail.contains("landed"), "{detail}");
         }
-        let again = tcp(&cfg, "POST", &format!("/i/{id}/reply"), Some(b"text=again"));
+        let again = tcp(
+            &cfg,
+            "POST",
+            &format!("/i/{id}/messages/{message_id}/send"),
+            Some(b"text=again"),
+        );
         assert_eq!(again.status, 409);
-        assert!(String::from_utf8_lossy(&again.body).contains("reply already sent"));
+        assert!(String::from_utf8_lossy(&again.body).contains("message already sent"));
         let reread: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(reread["html"], "<p>🤖 landed &lt;x&gt;</p>");
         drop(running);
@@ -8720,9 +8939,18 @@ mod tests {
         let off_id = created["id"].as_str().unwrap().to_string();
         {
             let conn = open(&off_cfg.db_path).unwrap();
+            let target: String = conn
+                .query_row(
+                    "SELECT reply_target FROM items WHERE id = ?1",
+                    params![off_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
             conn.execute(
-                "UPDATE items SET reply_draft = 'waiting' WHERE id = ?1",
-                params![off_id],
+                "INSERT INTO messages (
+                    id, item_id, target_json, text, state, author, created_at
+                 ) VALUES ('m_off', ?1, ?2, 'waiting', 'draft', 'human', '2026-01-01T00:00:00Z')",
+                params![off_id, target],
             )
             .unwrap();
         }
@@ -8731,21 +8959,19 @@ mod tests {
         let blocked = tcp(
             &off_cfg,
             "POST",
-            &format!("/i/{off_id}/reply"),
+            &format!("/i/{off_id}/messages/m_off/send"),
             Some(b"text=waiting"),
         );
         assert_eq!(blocked.status, 400);
         assert!(String::from_utf8_lossy(&blocked.body).contains("Teams sending is off."));
         {
             let conn = open(&off_cfg.db_path).unwrap();
-            let sent: Option<String> = conn
-                .query_row(
-                    "SELECT reply_sent FROM items WHERE id = ?1",
-                    params![off_id],
-                    |row| row.get(0),
-                )
+            let state_name: String = conn
+                .query_row("SELECT state FROM messages WHERE id = 'm_off'", [], |row| {
+                    row.get(0)
+                })
                 .unwrap();
-            assert!(sent.is_none());
+            assert_eq!(state_name, "draft");
         }
         drop(off_running);
     }

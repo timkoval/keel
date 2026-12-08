@@ -1797,6 +1797,9 @@ fn build_prompt(
                     out.push_str(
                         "Do not commit. Do not push. Do not touch the primary checkout. Do the side work the acceptance names. A person accepts it on the board.\n",
                     );
+                    out.push_str(
+                        "You cannot post to Teams. When someone should hear something, add a draft to messages. A person sends it. If messages is set, delivery finishes this job, so do not wait for accept.\n",
+                    );
                     if facts.claude {
                         out.push_str(
                             "Do this work yourself in this job's worktree. Do not spawn a subagent. Write the result JSON. Do not accept or merge.\n",
@@ -1806,9 +1809,11 @@ fn build_prompt(
                             "Spawn one subagent whose working directory is this job's worktree. The subagent does the side work and does not commit. You keep the card's context, write the result JSON, and do not accept or merge.\n",
                         );
                     }
-                    out.push_str("Result schema (JSON object):\n{\"summary\":\"\"}\n");
                     out.push_str(
-                        "summary is required. It is what the board shows next to the accept button.\n",
+                        "Result schema (JSON object):\n{\"summary\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mention\":{\"id\":\"\",\"name\":\"\"},\"why\":\"\"}]}\n",
+                    );
+                    out.push_str(
+                        "summary is required. It is what the board shows next to the accept button. messages is optional. Omit to and the card's reply target is used. Omit mention and the sender is mentioned when they are a person.\n",
                     );
                     out.push_str(&format!("Output path: {}\n\n", output_path.display()));
                 }
@@ -2033,10 +2038,10 @@ fn build_prompt(
             }
             if facts.teams_reply {
                 out.push_str(
-                    "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"reply\":\"\"}\n",
+                    "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"reply\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mention\":{\"id\":\"\",\"name\":\"\"},\"why\":\"\"}]}\n",
                 );
                 out.push_str(
-                    "When applied is true, reply is required. It is the short note for Teams, plain text, not HTML.\n",
+                    "You cannot post to Teams. When applied is true, reply or messages is required. Each one is a draft a person sends. Plain text, not HTML. Omit to and the card's reply target is used.\n",
                 );
             } else {
                 out.push_str(
@@ -2073,6 +2078,9 @@ fn push_schema(out: &mut String, output_path: &Path) {
     out.push_str("subjobs is optional. A further level is rejected.\n");
     out.push_str(
         "kind is code, findings, or manual. Omit it and the job is code. code changes the repo and commits. findings write the result and do not commit; skipped names the case that did not apply. manual does the side work and waits for a person. Put kind on each leaf. A container is only a label.\n",
+    );
+    out.push_str(
+        "You cannot post to Teams. messages is optional: [{\"text\":\"\",\"to\":null,\"mention\":{\"id\":\"\",\"name\":\"\"},\"why\":\"\"}]. When someone should hear something, add a draft. Omit to and the card's reply target is used. A person sends it.\n",
     );
     out.push_str(&format!("Output path: {}\n\n", output_path.display()));
 }

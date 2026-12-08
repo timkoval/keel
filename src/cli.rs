@@ -112,6 +112,9 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("reject") => reject_cmd(config, &args[1..]),
         Some("retry") => retry_cmd(config, &args[1..]),
         Some("merge") => merge_cmd(config, &args[1..]),
+        Some("message") => message_cmd(config, &args[1..]),
+        Some("send") => send_cmd(config, &args[1..]),
+        Some("discard") => discard_cmd(config, &args[1..]),
         Some("mcp") => {
             if args.len() != 1 {
                 return Err(Error::Invalid("mcp takes no arguments".into()));
@@ -157,6 +160,9 @@ usage:
   keel reject ID TEXT
   keel retry ID
   keel merge ID [--continue|--abort]
+  keel message ID --text TEXT [--to JSON] [--mention-id ID --mention-name NAME]
+  keel send MSG
+  keel discard MSG
   keel mcp"
 }
 
@@ -964,6 +970,111 @@ fn release_cmd(config: &Config, args: &[String]) -> Result<()> {
         "{} {}",
         released["id"].as_str().unwrap_or(full_id),
         released["state"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+fn message_cmd(config: &Config, args: &[String]) -> Result<()> {
+    let mut id = None;
+    let mut text = None;
+    let mut to = None;
+    let mut mention_id = None;
+    let mut mention_name = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--text" | "--to" | "--mention-id" | "--mention-name" => {
+                let flag = arg;
+                let Some(value) = args.get(i + 1).filter(|value| !value.starts_with("--")) else {
+                    return Err(Error::Invalid(format!("missing value for {flag}")));
+                };
+                match flag {
+                    "--text" => text = Some(value.clone()),
+                    "--to" => to = Some(value.clone()),
+                    "--mention-id" => mention_id = Some(value.clone()),
+                    "--mention-name" => mention_name = Some(value.clone()),
+                    _ => {}
+                }
+                i += 2;
+            }
+            s if s.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown flag {s}")));
+            }
+            s => {
+                if id.is_some() {
+                    return Err(Error::Invalid("usage: keel message ID --text TEXT".into()));
+                }
+                id = Some(s.to_string());
+                i += 1;
+            }
+        }
+    }
+    let id = id.ok_or_else(|| Error::Invalid("usage: keel message ID --text TEXT".into()))?;
+    let text = text.ok_or_else(|| Error::Invalid("usage: keel message ID --text TEXT".into()))?;
+    if mention_id.is_some() != mention_name.is_some() {
+        return Err(Error::Invalid(
+            "mention needs --mention-id and --mention-name".into(),
+        ));
+    }
+    let target = match to.as_deref() {
+        None => serde_json::Value::Null,
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|_| Error::Invalid("message --to is not JSON".into()))?,
+    };
+    let path = item_action_path(config, &id, "message")?;
+    let body = json!({
+        "text": text,
+        "to": target,
+        "mention_id": mention_id,
+        "mention_name": mention_name,
+    });
+    let created = daemon_json(config, "POST", &path, Some(body.to_string().into_bytes()))?;
+    println!("{}", created["id"].as_str().unwrap_or(""));
+    println!("{}", created["state"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+fn send_cmd(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel send MSG".into()));
+    }
+    let id = args[0].as_str();
+    if !crate::render::safe_id(id) {
+        return Err(Error::NotFound(id.to_string()));
+    }
+    let sent = daemon_json(
+        config,
+        "POST",
+        &format!("/v1/messages/{id}/send"),
+        Some(b"{}".to_vec()),
+    )?;
+    println!(
+        "{} {}",
+        sent["id"].as_str().unwrap_or(id),
+        sent["state"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+fn discard_cmd(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel discard MSG".into()));
+    }
+    let id = args[0].as_str();
+    if !crate::render::safe_id(id) {
+        return Err(Error::NotFound(id.to_string()));
+    }
+    let discarded = daemon_json(
+        config,
+        "POST",
+        &format!("/v1/messages/{id}/discard"),
+        Some(b"{}".to_vec()),
+    )?;
+    println!(
+        "{} {}",
+        discarded["id"].as_str().unwrap_or(id),
+        discarded["state"].as_str().unwrap_or("")
     );
     Ok(())
 }

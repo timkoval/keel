@@ -1,7 +1,9 @@
 //! Item and job edges. Callers pass git and process facts in; this module only
 //! writes the row. A conflict error carries the current state (HTTP 409).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -1405,6 +1407,7 @@ fn submit_item_document(
         match_token(item.claim_token.as_deref(), claim_token, item.state)?;
         check_detached(tree, item.state)?;
         let plan = validate_plan_json(document).map_err(|err| depth_conflict(item.state, err))?;
+        let drafts = message_drafts(document)?;
         let (repo, branch) = checkout_from_plan(&item, &plan)?;
         let now = sql_now(tx)?;
         resolve_points(tx, item_id, &plan.resolved_point_ids, &now)?;
@@ -1437,6 +1440,7 @@ fn submit_item_document(
         if updated != 1 {
             return Err(conflict(item.state, "stale or missing claim_token"));
         }
+        store_drafts(tx, item_id, None, "agent", &drafts, &now)?;
         event(
             tx,
             &now,
@@ -1871,19 +1875,13 @@ pub fn submit_apply(
             return Err(conflict(item.state, "apply submit requires applying"));
         }
         match_token(item.claim_token.as_deref(), claim_token, item.state)?;
-        let reply = reply_draft_for_apply(tx, item_id, applied, &object)?;
+        let drafts = apply_drafts(tx, item_id, applied, &object)?;
         let now = sql_now(tx)?;
         tx.execute(
             "UPDATE items SET apply_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![document, now, item_id],
         )?;
-        if let Some(reply) = reply {
-            tx.execute(
-                "UPDATE items SET reply_draft = ?1
-                 WHERE id = ?2 AND reply_sent IS NULL",
-                params![reply, item_id],
-            )?;
-        }
+        store_drafts(tx, item_id, None, "agent", &drafts, &now)?;
         clear_item_claim(tx, item_id, next, &now, Some(claim_token), None)?;
         let detail = clip_detail(&summary);
         event(
@@ -1901,77 +1899,603 @@ pub fn submit_apply(
     })
 }
 
-/// `reply` is required only when this apply landed and the item has a target.
-/// The stored draft already starts with the outbox mark.
-fn reply_draft_for_apply(
+/// `reply` or `messages` is required only when this apply landed and the item has a target.
+/// Both become drafts. Nothing is written to the outbox here.
+fn apply_drafts(
     tx: &Transaction,
     item_id: &str,
     applied: bool,
     object: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Option<String>> {
+) -> Result<Vec<MessageDraft>> {
+    if !applied {
+        return Ok(Vec::new());
+    }
     let target: Option<String> = tx.query_row(
         "SELECT reply_target FROM items WHERE id = ?1",
         params![item_id],
         |row| row.get(0),
     )?;
-    if !applied || target.is_none() {
-        return Ok(None);
+    let reply = optional_result_str(object, "reply")?;
+    let mut drafts = message_drafts_from(object)?;
+    if target.is_some() && reply.is_empty() && drafts.is_empty() {
+        return Err(Error::Invalid("result reply is empty".into()));
     }
-    let reply = result_text(object, "reply")?;
-    Ok(Some(crate::teams::sent_text(&reply)?))
+    if target.is_some() && !reply.is_empty() {
+        drafts.insert(
+            0,
+            MessageDraft {
+                text: reply,
+                target_json: None,
+                mention_id: None,
+                mention_name: None,
+            },
+        );
+    }
+    Ok(drafts)
 }
 
-/// Record the one reply. A second call conflicts. The file is written first.
-pub fn mark_reply_sent(conn: &mut Connection, item_id: &str, text: &str) -> Result<()> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(Error::Invalid("reply is empty".into()));
+#[derive(Clone)]
+struct MessageDraft {
+    text: String,
+    target_json: Option<String>,
+    mention_id: Option<String>,
+    mention_name: Option<String>,
+}
+
+pub(crate) struct CardMessage {
+    pub id: String,
+    pub text: String,
+    pub state: String,
+    pub target_json: String,
+    pub mention_name: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct NewMessage {
+    pub text: String,
+    pub target_json: Option<String>,
+    pub mention_id: Option<String>,
+    pub mention_name: Option<String>,
+}
+
+pub(crate) struct PreparedSend {
+    pub item_id: String,
+    pub file_name: String,
+    pub document: serde_json::Value,
+    pub sent: String,
+    /// Recipient and time live on the event. This string has no message body.
+    pub detail: String,
+}
+
+const STUCK_BLOCK: &str = "a message to this conversation is stuck";
+
+pub(crate) fn is_stuck_block(err: &Error) -> bool {
+    matches!(err, Error::Conflict { message, .. } if message == STUCK_BLOCK)
+}
+
+fn message_drafts(document: &str) -> Result<Vec<MessageDraft>> {
+    message_drafts_from(&result_object(document)?)
+}
+
+fn message_drafts_from(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<MessageDraft>> {
+    let Some(value) = object.get("messages") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
     }
+    let entries = value
+        .as_array()
+        .ok_or_else(|| Error::Invalid("messages must be an array".into()))?;
+    let mut drafts = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| Error::Invalid("message must be an object".into()))?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "text" | "to" | "mention" | "why") {
+                return Err(Error::Invalid(format!("unknown message field {key}")));
+            }
+        }
+        let text = obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::Invalid("message text is required".into()))?
+            .to_string();
+        let target_json = match obj.get("to") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => {
+                let target = crate::teams::parse_reply_to(value)?;
+                Some(crate::teams::target_json(&target))
+            }
+        };
+        let (mention_id, mention_name) = match obj.get("mention") {
+            None | Some(serde_json::Value::Null) => (None, None),
+            Some(serde_json::Value::Object(mention)) => {
+                let id = mention
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let name = mention
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                crate::teams::mention_pair(&id, &name)?;
+                (Some(id), Some(name))
+            }
+            Some(_) => return Err(Error::Invalid("mention must be an object".into())),
+        };
+        drafts.push(MessageDraft {
+            text,
+            target_json,
+            mention_id,
+            mention_name,
+        });
+    }
+    Ok(drafts)
+}
+
+fn draft_body(raw: &str) -> Result<String> {
+    let text = raw.trim();
+    let _ = crate::teams::sent_text(text)?;
+    Ok(text.to_string())
+}
+
+fn store_drafts(
+    tx: &Transaction,
+    item_id: &str,
+    job_id: Option<&str>,
+    author: &str,
+    drafts: &[MessageDraft],
+    now: &str,
+) -> Result<Vec<String>> {
+    if drafts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let default_target: Option<String> = tx.query_row(
+        "SELECT reply_target FROM items WHERE id = ?1",
+        params![item_id],
+        |row| row.get(0),
+    )?;
+    let mut ids = Vec::with_capacity(drafts.len());
+    for draft in drafts {
+        let target = match &draft.target_json {
+            Some(json) => json.clone(),
+            None => default_target
+                .clone()
+                .ok_or_else(|| Error::Invalid("message needs a recipient".into()))?,
+        };
+        crate::teams::parse_stored(&target)?;
+        let text = draft_body(&draft.text)?;
+        match (&draft.mention_id, &draft.mention_name) {
+            (None, None) => {}
+            (Some(id), Some(name)) => crate::teams::mention_pair(id, name)?,
+            _ => return Err(Error::Invalid("mention needs an id and a name".into())),
+        }
+        let id = new_id("m")?;
+        tx.execute(
+            "INSERT INTO messages (
+                id, item_id, job_id, target_json, text, state, author, created_at,
+                mention_id, mention_name
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                item_id,
+                job_id,
+                target,
+                text,
+                author,
+                now,
+                draft.mention_id,
+                draft.mention_name
+            ],
+        )?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+pub fn create_message(conn: &mut Connection, item_id: &str, message: NewMessage) -> Result<String> {
+    let draft = MessageDraft {
+        text: message.text,
+        target_json: message.target_json,
+        mention_id: message.mention_id,
+        mention_name: message.mention_name,
+    };
     with_tx(conn, |tx| {
-        let (state_name, target, draft, sent): (
+        let exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM items WHERE id = ?1",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(Error::NotFound(item_id.to_string()));
+        }
+        let now = sql_now(tx)?;
+        let ids = store_drafts(tx, item_id, None, HUMAN, &[draft], &now)?;
+        ids.into_iter()
+            .next()
+            .ok_or_else(|| Error::Invalid("message was not stored".into()))
+    })
+}
+
+pub(crate) fn list_messages(conn: &Connection, item_id: &str) -> Result<Vec<CardMessage>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, text, state, target_json, mention_name, error
+         FROM messages
+         WHERE item_id = ?1 AND state != 'discarded'
+         ORDER BY created_at, id",
+    )?;
+    let mapped = stmt.query_map(params![item_id], |row| {
+        Ok(CardMessage {
+            id: row.get(0)?,
+            text: row.get(1)?,
+            state: row.get(2)?,
+            target_json: row.get(3)?,
+            mention_name: row.get(4)?,
+            error: row.get(5)?,
+        })
+    })?;
+    let mut messages = Vec::new();
+    for message in mapped {
+        messages.push(message?);
+    }
+    Ok(messages)
+}
+
+pub(crate) fn job_has_open_messages(conn: &Connection, job_id: &str) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages
+         WHERE job_id = ?1 AND state IN ('draft', 'queued', 'stuck')",
+        params![job_id],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+/// Check a draft and build the file. The row stays a draft until [`commit_send`].
+pub(crate) fn prepare_send(
+    conn: &Connection,
+    message_id: &str,
+    text: Option<&str>,
+) -> Result<PreparedSend> {
+    let (item_id, state_name, stored, target_json, mention_id, mention_name, file_name): (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = conn
+        .query_row(
+            "SELECT item_id, state, text, target_json, mention_id, mention_name, file_name
+             FROM messages WHERE id = ?1",
+            params![message_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(message_id.to_string()))?;
+    if state_name != "draft" || file_name.is_some() {
+        return Err(conflict(state_name.as_str(), send_conflict(&state_name)));
+    }
+    let raw = text.unwrap_or(stored.as_str());
+    let sent = crate::teams::sent_text(raw)?;
+    let target = crate::teams::parse_stored(&target_json)?;
+    let mention = mention_override(mention_id.as_deref(), mention_name.as_deref())?;
+    if conversation_blocked(conn, &target)? {
+        return Err(conflict("draft", STUCK_BLOCK));
+    }
+    let file_name = crate::teams::message_file_name(&item_id, message_id)?;
+    let document = crate::teams::outbox_document(&target, &sent, mention);
+    let detail = format!("queued {}", crate::teams::conversation_key(&target));
+    Ok(PreparedSend {
+        item_id,
+        file_name,
+        document,
+        sent,
+        detail,
+    })
+}
+
+fn send_conflict(state_name: &str) -> &'static str {
+    match state_name {
+        "queued" | "delivered" | "stuck" => "message already sent",
+        "discarded" => "message was discarded",
+        _ => "message is not a draft",
+    }
+}
+
+fn mention_override<'a>(
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+) -> Result<Option<(&'a str, &'a str)>> {
+    match (
+        id.map(str::trim).filter(|value| !value.is_empty()),
+        name.map(str::trim).filter(|value| !value.is_empty()),
+    ) {
+        (None, None) => Ok(None),
+        (Some(id), Some(name)) => {
+            crate::teams::mention_pair(id, name)?;
+            Ok(Some((id, name)))
+        }
+        _ => Err(Error::Invalid("mention needs an id and a name".into())),
+    }
+}
+
+fn conversation_blocked(conn: &Connection, target: &crate::teams::ReplyTarget) -> Result<bool> {
+    let key = crate::teams::conversation_key(target);
+    let mut stmt = conn.prepare("SELECT target_json FROM messages WHERE state = 'stuck'")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let json = row?;
+        if let Ok(other) = crate::teams::parse_stored(&json) {
+            if crate::teams::conversation_key(&other) == key {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The file is already in the outbox. This only records that, and it does not rewrite the file.
+pub(crate) fn commit_send(
+    conn: &mut Connection,
+    message_id: &str,
+    prepared: &PreparedSend,
+) -> Result<String> {
+    with_tx(conn, |tx| {
+        let (item_id, state_name, target_json, file_name): (
             String,
-            Option<String>,
-            Option<String>,
+            String,
+            String,
             Option<String>,
         ) = tx
             .query_row(
-                "SELECT state, reply_target, reply_draft, reply_sent FROM items WHERE id = ?1",
-                params![item_id],
+                "SELECT item_id, state, target_json, file_name FROM messages WHERE id = ?1",
+                params![message_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
-            .ok_or_else(|| Error::NotFound(item_id.to_string()))?;
-        if target.is_none() {
-            return Err(Error::Invalid("item has no reply target".into()));
+            .ok_or_else(|| Error::NotFound(message_id.to_string()))?;
+        if item_id != prepared.item_id {
+            return Err(Error::NotFound(message_id.to_string()));
         }
-        if draft.as_deref().is_none_or(str::is_empty) {
-            return Err(conflict(state_name.as_str(), "reply is not ready"));
+        if state_name != "draft" || file_name.is_some() {
+            return Err(conflict(state_name.as_str(), send_conflict(&state_name)));
         }
-        if sent.is_some() {
-            return Err(conflict(state_name.as_str(), "reply already sent"));
+        let target = crate::teams::parse_stored(&target_json)?;
+        if conversation_blocked(tx, &target)? {
+            return Err(conflict(state_name.as_str(), STUCK_BLOCK));
+        }
+        if !crate::teams::safe_file_name(&prepared.file_name) {
+            return Err(Error::Invalid("message file name is invalid".into()));
         }
         let now = sql_now(tx)?;
         let updated = tx.execute(
-            "UPDATE items SET reply_sent = ?1, reply_draft = ?1, updated_at = ?2
-             WHERE id = ?3 AND reply_sent IS NULL",
-            params![text, now, item_id],
+            "UPDATE messages
+             SET state = 'queued', text = ?1, file_name = ?2, queued_at = ?3, error = NULL
+             WHERE id = ?4 AND state = 'draft' AND file_name IS NULL",
+            params![prepared.sent, prepared.file_name, now, message_id],
         )?;
-        if updated == 0 {
-            return Err(conflict(state_name.as_str(), "reply already sent"));
+        if updated != 1 {
+            return Err(conflict(state_name.as_str(), "message already sent"));
         }
         event(
             tx,
             &now,
             HUMAN,
-            Some(item_id),
+            Some(&item_id),
             None,
             "reply",
-            Some(&state_name),
-            Some(&state_name),
-            Some(text),
+            Some("draft"),
+            Some("queued"),
+            Some(&prepared.detail),
         )?;
-        Ok(())
+        Ok(item_id)
     })
+}
+
+pub fn discard_message(conn: &mut Connection, message_id: &str) -> Result<String> {
+    with_tx(conn, |tx| {
+        let (item_id, state_name): (String, String) = tx
+            .query_row(
+                "SELECT item_id, state FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(message_id.to_string()))?;
+        if state_name != "draft" {
+            return Err(conflict(state_name.as_str(), send_conflict(&state_name)));
+        }
+        let now = sql_now(tx)?;
+        let updated = tx.execute(
+            "UPDATE messages SET state = 'discarded' WHERE id = ?1 AND state = 'draft'",
+            params![message_id],
+        )?;
+        if updated != 1 {
+            return Err(conflict(state_name.as_str(), "message is not a draft"));
+        }
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(&item_id),
+            None,
+            "discard",
+            Some("draft"),
+            Some("discarded"),
+            Some("discarded"),
+        )?;
+        Ok(item_id)
+    })
+}
+
+/// A queued or stuck file that is gone was posted. A queued file that is still there
+/// after `stuck_after` is stuck. A stuck file that later disappears is delivered.
+/// A missing outbox is not delivery.
+pub fn sweep_delivery(
+    conn: &mut Connection,
+    outbox: &Path,
+    stuck_after: Duration,
+) -> Result<Vec<String>> {
+    if !outbox.is_dir() {
+        return Ok(Vec::new());
+    }
+    with_tx(conn, |tx| {
+        let mut stmt = tx.prepare(
+            "SELECT id, item_id, job_id, state, file_name, queued_at
+             FROM messages
+             WHERE state IN ('queued', 'stuck') AND file_name IS NOT NULL",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut rows = Vec::new();
+        for row in mapped {
+            rows.push(row?);
+        }
+        drop(stmt);
+        let now = sql_now(tx)?;
+        let mut items = BTreeSet::new();
+        let mut jobs = BTreeSet::new();
+        let limit = i64::try_from(stuck_after.as_secs()).unwrap_or(i64::MAX);
+        for (id, item_id, job_id, state_name, file_name, queued_at) in rows {
+            if !crate::teams::safe_file_name(&file_name) {
+                continue;
+            }
+            let path = outbox.join(&file_name);
+            if !path.exists() {
+                tx.execute(
+                    "UPDATE messages
+                     SET state = 'delivered', delivered_at = ?1, error = NULL
+                     WHERE id = ?2 AND state IN ('queued', 'stuck')",
+                    params![now, id],
+                )?;
+                event(
+                    tx,
+                    &now,
+                    DAEMON,
+                    Some(&item_id),
+                    job_id.as_deref(),
+                    "delivered",
+                    Some(&state_name),
+                    Some("delivered"),
+                    Some("delivered"),
+                )?;
+                items.insert(item_id);
+                if let Some(job_id) = job_id {
+                    jobs.insert(job_id);
+                }
+            } else if state_name == "queued" {
+                if queued_age(tx, queued_at.as_deref())?.is_some_and(|age| age >= limit) {
+                    tx.execute(
+                        "UPDATE messages SET state = 'stuck', error = ?1
+                         WHERE id = ?2 AND state = 'queued'",
+                        params!["check the flow's run history", id],
+                    )?;
+                    event(
+                        tx,
+                        &now,
+                        DAEMON,
+                        Some(&item_id),
+                        job_id.as_deref(),
+                        "stuck",
+                        Some("queued"),
+                        Some("stuck"),
+                        Some("check the flow's run history"),
+                    )?;
+                    items.insert(item_id);
+                }
+            }
+        }
+        for job_id in jobs {
+            finish_delivered_job(tx, &job_id, &now)?;
+        }
+        Ok(items.into_iter().collect())
+    })
+}
+
+fn queued_age(tx: &Transaction, queued_at: Option<&str>) -> Result<Option<i64>> {
+    let Some(queued_at) = queued_at else {
+        return Ok(None);
+    };
+    let age: Option<i64> = tx.query_row(
+        "SELECT CAST(strftime('%s','now') AS INTEGER)
+              - CAST(strftime('%s', replace(?1, 'Z', '')) AS INTEGER)",
+        params![queued_at],
+        |row| row.get(0),
+    )?;
+    Ok(age)
+}
+
+fn finish_delivered_job(tx: &Transaction, job_id: &str, now: &str) -> Result<()> {
+    let job = match load_job(tx, job_id) {
+        Ok(job) => job,
+        Err(Error::NotFound(_)) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if job.state != JobState::AwaitingAccept || job_kind_of(tx, job_id)? != "manual" {
+        return Ok(());
+    }
+    let open: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages
+         WHERE job_id = ?1 AND state IN ('draft', 'queued', 'stuck')",
+        params![job_id],
+        |row| row.get(0),
+    )?;
+    if open != 0 {
+        return Ok(());
+    }
+    let delivered: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE job_id = ?1 AND state = 'delivered'",
+        params![job_id],
+        |row| row.get(0),
+    )?;
+    if delivered == 0 {
+        return Ok(());
+    }
+    set_job_state(tx, job_id, JobState::Accepted, now)?;
+    event(
+        tx,
+        now,
+        DAEMON,
+        Some(&job.item_id),
+        Some(job_id),
+        "accept",
+        Some(job.state.as_str()),
+        Some(JobState::Accepted.as_str()),
+        Some("delivered"),
+    )?;
+    promote_containers(tx, job_id, now)?;
+    promote_item_if_all_accepted(tx, &job.item_id, now)?;
+    Ok(())
 }
 
 /// Bring a finished ops item back to prepare. A code item that merged stays merged.
@@ -2338,7 +2862,8 @@ pub fn submit_findings(
     })
 }
 
-/// A manual job wrote its summary and did not commit. A person still accepts it.
+/// A manual job wrote its summary and did not commit. A person still accepts it,
+/// unless the result left Teams drafts. Delivery of those drafts accepts the job.
 pub fn submit_manual(
     conn: &mut Connection,
     job_id: &str,
@@ -2347,6 +2872,7 @@ pub fn submit_manual(
     tree: ImplementWorktree,
 ) -> Result<()> {
     written_result(result_json, "manual")?;
+    let drafts = message_drafts(result_json)?;
     with_tx(conn, |tx| {
         let job = load_job(tx, job_id)?;
         if job.state != JobState::Implementing {
@@ -2374,6 +2900,7 @@ pub fn submit_manual(
         if updated != 1 {
             return Err(conflict(job.state, "stale or missing claim_token"));
         }
+        store_drafts(tx, &job.item_id, Some(job_id), "agent", &drafts, &now)?;
         event(
             tx,
             &now,
@@ -2846,16 +3373,28 @@ pub fn record_pr_url(conn: &mut Connection, repo: &str, branch: &str, url: &str)
             "UPDATE items SET pr_url = ?1 WHERE repo = ?2 AND target_branch = ?3",
             params![url, repo, branch],
         )?;
-        let draft = format!("Opened {url}");
-        tx.execute(
-            "UPDATE items SET reply_draft = ?1
-             WHERE repo = ?2 AND target_branch = ?3
-               AND reply_target IS NOT NULL
-               AND reply_draft IS NULL
-               AND reply_sent IS NULL",
-            params![draft, repo, branch],
-        )?;
         let now = sql_now(tx)?;
+        let draft = MessageDraft {
+            text: format!("Opened {url}"),
+            target_json: None,
+            mention_id: None,
+            mention_name: None,
+        };
+        for id in &ids {
+            let existing: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE item_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            let target: Option<String> = tx.query_row(
+                "SELECT reply_target FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if existing == 0 && target.is_some() {
+                store_drafts(tx, id, None, "daemon", &[draft.clone()], &now)?;
+            }
+        }
         for id in &ids {
             event(
                 tx,
@@ -5664,12 +6203,27 @@ mod tests {
         .is_err());
     }
 
-    fn reply_row(conn: &Connection, id: &str) -> (Option<String>, Option<String>, Option<String>) {
+    fn reply_target_of(conn: &Connection, id: &str) -> Option<String> {
         conn.query_row(
-            "SELECT reply_target, reply_draft, reply_sent FROM items WHERE id = ?1",
+            "SELECT reply_target FROM items WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
+        .unwrap()
+    }
+
+    fn message_rows(conn: &Connection, id: &str) -> Vec<(String, String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT state, text, COALESCE(file_name, '') FROM messages
+                 WHERE item_id = ?1 ORDER BY created_at, id",
+            )
+            .unwrap();
+        stmt.query_map(params![id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap()
     }
 
@@ -5709,7 +6263,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
-        assert!(reply_row(&conn, &id).1.is_none());
+        assert!(message_rows(&conn, &id).is_empty());
 
         conn.execute(
             "UPDATE items SET state = 'applying' WHERE id = ?1",
@@ -5725,17 +6279,34 @@ mod tests {
             r#"{"summary":"landed","applied":true,"reply":"landed <x>"}"#,
         )
         .unwrap();
-        let (_, draft, sent) = reply_row(&conn, &id);
-        assert_eq!(draft.as_deref(), Some("🤖 landed <x>"));
-        assert!(sent.is_none());
-
-        mark_reply_sent(&mut conn, &id, "🤖 landed <x>").unwrap();
-        assert!(mark_reply_sent(&mut conn, &id, "🤖 again").is_err());
+        let rows = message_rows(&conn, &id);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "draft");
+        assert_eq!(rows[0].1, "landed <x>");
+        let message_id: String = conn
+            .query_row(
+                "SELECT id FROM messages WHERE item_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let prepared = prepare_send(&conn, &message_id, None).unwrap();
+        assert!(!prepared.detail.contains("landed"), "{}", prepared.detail);
+        commit_send(&mut conn, &message_id, &prepared).unwrap();
+        assert!(commit_send(&mut conn, &message_id, &prepared).is_err());
         reopen_item(&mut conn, &id).unwrap();
         assert_eq!(item_state(&mut conn, &id), "preparing");
-        let (_, draft, sent) = reply_row(&conn, &id);
-        assert_eq!(draft.as_deref(), Some("🤖 landed <x>"));
-        assert_eq!(sent.as_deref(), Some("🤖 landed <x>"));
+        let rows = message_rows(&conn, &id);
+        assert_eq!(rows[0].0, "queued");
+        assert_eq!(rows[0].1, "🤖 landed <x>");
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM events WHERE item_id = ?1 AND kind = 'reply'",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!detail.contains("landed"), "{detail}");
 
         let mut bare = intake(false);
         bare.kind = "ops".into();
@@ -5758,7 +6329,7 @@ mod tests {
             r#"{"summary":"flag is 1","applied":true,"reply":"should not store"}"#,
         )
         .unwrap();
-        assert!(reply_row(&conn, &bare_id).1.is_none());
+        assert!(message_rows(&conn, &bare_id).is_empty());
 
         raw.reply_target = Some(
             r#"{"kind":"chat","chatId":"19:other","senderId":"z","senderName":"Zed","senderKind":"bot"}"#
@@ -5766,7 +6337,7 @@ mod tests {
         );
         raw.title = "A later title".into();
         assert_eq!(create_item(&mut conn, raw).unwrap(), id);
-        assert_eq!(reply_row(&conn, &id).0.as_deref(), Some(CHAT_TARGET));
+        assert_eq!(reply_target_of(&conn, &id).as_deref(), Some(CHAT_TARGET));
     }
 
     #[test]
@@ -5781,16 +6352,11 @@ mod tests {
         let url = "https://github.com/example/repo/pull/9";
         record_pr_url(&mut conn, "/tmp/repo", "main", url).unwrap();
         assert_eq!(
-            reply_row(&conn, &id).1.as_deref(),
-            Some(format!("Opened {url}").as_str())
+            message_rows(&conn, &id),
+            vec![("draft".into(), format!("Opened {url}"), String::new())]
         );
-        assert!(reply_row(&conn, &other).1.is_none());
+        assert!(message_rows(&conn, &other).is_empty());
 
-        conn.execute(
-            "UPDATE items SET reply_draft = 'keep me' WHERE id = ?1",
-            params![id],
-        )
-        .unwrap();
         record_pr_url(
             &mut conn,
             "/tmp/repo",
@@ -5798,15 +6364,17 @@ mod tests {
             "https://github.com/example/repo/pull/10",
         )
         .unwrap();
-        assert_eq!(reply_row(&conn, &id).1.as_deref(), Some("keep me"));
+        assert_eq!(message_rows(&conn, &id).len(), 1);
 
         let mut already = intake(true);
         already.title = "Already sent".into();
         already.reply_target = Some(CHAT_TARGET.into());
         let sent_id = create_item(&mut conn, already).unwrap();
         conn.execute(
-            "UPDATE items SET reply_sent = '🤖 already', reply_draft = NULL WHERE id = ?1",
-            params![sent_id],
+            "INSERT INTO messages (
+                id, item_id, target_json, text, state, author, created_at, file_name, queued_at
+             ) VALUES ('m_sent', ?1, ?2, '🤖 already', 'queued', 'human', '2026-01-01T00:00:00Z', 'keel-sent.json', '2026-01-01T00:00:00Z')",
+            params![sent_id, CHAT_TARGET],
         )
         .unwrap();
         record_pr_url(
@@ -5816,10 +6384,82 @@ mod tests {
             "https://github.com/example/repo/pull/11",
         )
         .unwrap();
-        let (_, draft, sent) = reply_row(&conn, &sent_id);
-        assert!(draft.is_none());
-        assert_eq!(sent.as_deref(), Some("🤖 already"));
-        assert_eq!(reply_row(&conn, &id).1.as_deref(), Some("keep me"));
+        assert_eq!(message_rows(&conn, &sent_id).len(), 1);
+        assert_eq!(message_rows(&conn, &id).len(), 1);
+    }
+
+    #[test]
+    fn a_delivered_manual_message_accepts_the_job_and_a_stuck_chat_blocks() {
+        let mut conn = mem();
+        let (id, job, claim) = to_implementing(&mut conn);
+        conn.execute(
+            "UPDATE items SET reply_target = ?1 WHERE id = ?2",
+            params![CHAT_TARGET, id],
+        )
+        .unwrap();
+        set_kind(&conn, &job, "manual");
+        submit_manual(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"summary":"tell them","messages":[{"text":"landed","why":"they asked"}]}"#,
+            unchanged(),
+        )
+        .unwrap();
+        assert_eq!(job_state(&mut conn, &job), "awaiting_accept");
+        let message_id: String = conn
+            .query_row(
+                "SELECT id FROM messages WHERE job_id = ?1",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let prepared = prepare_send(&conn, &message_id, None).unwrap();
+        commit_send(&mut conn, &message_id, &prepared).unwrap();
+        let missing = std::env::temp_dir().join("keel-sweep-missing");
+        let _ = std::fs::remove_dir_all(&missing);
+        sweep_delivery(&mut conn, &missing, Duration::from_secs(0)).unwrap();
+        assert_eq!(message_rows(&conn, &id)[0].0, "queued");
+
+        let dir = std::env::temp_dir().join(format!(
+            "keel-sweep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(&prepared.file_name), b"{}").unwrap();
+        sweep_delivery(&mut conn, &dir, Duration::from_secs(0)).unwrap();
+        assert_eq!(message_rows(&conn, &id)[0].0, "stuck");
+        assert_eq!(job_state(&mut conn, &job), "awaiting_accept");
+
+        let blocked = create_message(
+            &mut conn,
+            &id,
+            NewMessage {
+                text: "again".into(),
+                target_json: None,
+                mention_id: None,
+                mention_name: None,
+            },
+        )
+        .unwrap();
+        match prepare_send(&conn, &blocked, None) {
+            Err(err) => assert!(is_stuck_block(&err), "{err}"),
+            Ok(_) => panic!("stuck chat should block"),
+        }
+
+        std::fs::remove_file(dir.join(&prepared.file_name)).unwrap();
+        sweep_delivery(&mut conn, &dir, Duration::from_secs(0)).unwrap();
+        let delivered = message_rows(&conn, &id)
+            .into_iter()
+            .find(|row| row.0 == "delivered")
+            .expect("delivered");
+        assert_eq!(delivered.1, "🤖 landed");
+        assert_eq!(job_state(&mut conn, &job), "accepted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

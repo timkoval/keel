@@ -51,12 +51,12 @@ pub struct CardView {
     pub ops_note: Option<String>,
     pub link: Option<String>,
     pub drop_reason: Option<String>,
-    /// Plain text for a Teams reply. None until the work finishes.
-    pub reply_draft: Option<String>,
-    /// Set once that reply has been written to the outbox.
-    pub reply_sent: Option<String>,
-    /// False keeps the draft visible and hides Send reply.
-    pub reply_can_send: bool,
+    /// Teams drafts and posts for this card, oldest first. Discarded rows are omitted.
+    pub messages: Vec<MessageView>,
+    /// True when `[notify.teams]` is enabled. Drafts stay visible either way.
+    pub teams_on: bool,
+    /// True when the card has a default recipient, so a person can write another message.
+    pub can_compose: bool,
     /// Tag without a leading `#`. Empty shows nothing.
     pub project: Option<String>,
     /// Live Claude question. None when the claim is not waiting.
@@ -72,6 +72,16 @@ pub struct CardView {
     pub plan_jobs: Vec<PlanJobView>,
     /// The revision before this one. None on the first plan.
     pub previous_plan_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageView {
+    pub id: String,
+    pub recipient: String,
+    pub text: String,
+    /// `draft`, `queued`, `delivered`, or `stuck`.
+    pub state: String,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -545,27 +555,52 @@ fn ops_forms(card: &CardView) -> String {
     out
 }
 
-fn reply_form(card: &CardView) -> String {
-    if let Some(sent) = &card.reply_sent {
-        return format!(
-            "<p class=\"mono dim\">Sent to Teams</p>\n<pre class=\"body\">{}</pre>\n",
-            escape(sent)
+fn messages_html(card: &CardView) -> String {
+    let mut out = String::new();
+    for message in &card.messages {
+        out.push_str("<p class=\"mono dim\">");
+        out.push_str(&escape(&message.recipient));
+        out.push_str("</p>\n");
+        if message.state == "draft" && card.teams_on {
+            out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+            out.push_str(&escape(&card.id));
+            out.push_str("/messages/");
+            out.push_str(&escape(&message.id));
+            out.push_str("/send\">\n<label>");
+            out.push_str(&escape(&message.recipient));
+            out.push_str("<textarea name=\"text\" maxlength=\"4000\" required>");
+            out.push_str(&escape(&message.text));
+            out.push_str("</textarea></label>\n<button type=\"submit\">send</button>\n</form>\n");
+            out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+            out.push_str(&escape(&card.id));
+            out.push_str("/messages/");
+            out.push_str(&escape(&message.id));
+            out.push_str("/discard\">\n<button type=\"submit\">discard</button>\n</form>\n");
+        } else if message.state == "draft" {
+            out.push_str("<p class=\"mono dim\">Teams sending is off.</p>\n<pre class=\"body\">");
+            out.push_str(&escape(&message.text));
+            out.push_str("</pre>\n");
+        } else {
+            let note = message
+                .note
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .unwrap_or(message.state.as_str());
+            out.push_str("<p class=\"mono dim\">");
+            out.push_str(&escape(note));
+            out.push_str("</p>\n<pre class=\"body\">");
+            out.push_str(&escape(&message.text));
+            out.push_str("</pre>\n");
+        }
+    }
+    if card.can_compose && card.teams_on {
+        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+        out.push_str(&escape(&card.id));
+        out.push_str(
+            "/message\">\n<label>new message<textarea name=\"text\" maxlength=\"4000\" required></textarea></label>\n<button type=\"submit\">send</button>\n</form>\n",
         );
     }
-    let Some(draft) = &card.reply_draft else {
-        return String::new();
-    };
-    if !card.reply_can_send {
-        return format!(
-            "<p class=\"mono dim\">Teams sending is off.</p>\n<pre class=\"body\">{}</pre>\n",
-            escape(draft)
-        );
-    }
-    format!(
-        "<form class=\"act\" method=\"post\" action=\"/i/{id}/reply\">\n<label>reply<textarea name=\"text\" maxlength=\"4000\" required>{draft}</textarea></label>\n<p class=\"mono dim\">Send posts this in Teams once. It starts with 🤖.</p>\n<button type=\"submit\">send to Teams</button>\n</form>\n",
-        id = escape(&card.id),
-        draft = escape(draft),
-    )
+    out
 }
 
 fn drop_form(card: &CardView, error: Option<&str>) -> String {
@@ -629,9 +664,13 @@ fn talk_html(card: &CardView) -> String {
     let lead = body_lead(card);
     let ask = ask_html(&card.id, card.question.as_ref(), card.pane_wait.as_deref());
     let thread = thread_html(card);
-    let reply = reply_form(card);
+    let reply = messages_html(card);
     let comment = comment_form(card);
-    if lead.is_empty() && ask.is_empty() && thread.is_empty() && reply.is_empty() && comment.is_empty()
+    if lead.is_empty()
+        && ask.is_empty()
+        && thread.is_empty()
+        && reply.is_empty()
+        && comment.is_empty()
     {
         return String::new();
     }
@@ -1742,9 +1781,9 @@ mod tests {
             ops_note: None,
             link: None,
             drop_reason: None,
-            reply_draft: None,
-            reply_sent: None,
-            reply_can_send: false,
+            messages: Vec::new(),
+            teams_on: false,
+            can_compose: false,
             project: Some("plant".into()),
             question: None,
             pane_wait: None,
@@ -1773,25 +1812,38 @@ mod tests {
     #[test]
     fn a_reply_preview_sends_once_and_hides_the_button_when_notify_is_off() {
         let mut card = sample_card();
-        card.reply_draft = Some("Opened <https://github.com/example/repo/pull/9>".into());
-        card.reply_can_send = true;
+        card.teams_on = true;
+        card.can_compose = true;
+        card.messages = vec![MessageView {
+            id: "m_one".into(),
+            recipient: "Yuki · chat".into(),
+            text: "Opened <https://github.com/example/repo/pull/9>".into(),
+            state: "draft".into(),
+            note: None,
+        }];
         let html = card_page(&card);
-        assert!(html.contains("action=\"/i/k_abc/reply\""));
-        assert!(html.contains(">send to Teams</button>"));
+        assert!(html.contains("action=\"/i/k_abc/messages/m_one/send\""));
+        assert!(html.contains("action=\"/i/k_abc/messages/m_one/discard\""));
+        assert!(html.contains("action=\"/i/k_abc/message\""));
+        assert!(html.contains(">send</button>"));
+        assert!(html.contains(">discard</button>"));
         assert!(html.contains("Opened &lt;https://github.com/example/repo/pull/9&gt;"));
-        assert!(html.contains("Send posts this in Teams once"));
         assert!(!html.contains("Opened <https://"));
 
-        card.reply_can_send = false;
+        card.teams_on = false;
         let html = card_page(&card);
         assert!(html.contains("Teams sending is off."));
-        assert!(!html.contains("action=\"/i/k_abc/reply\""));
+        assert!(!html.contains("action=\"/i/k_abc/messages/m_one/send\""));
+        assert!(!html.contains("action=\"/i/k_abc/message\""));
 
-        card.reply_sent = Some("🤖 Opened <url>".into());
+        card.messages[0].state = "queued".into();
+        card.messages[0].text = "🤖 Opened <url>".into();
+        card.messages[0].note = Some("queued".into());
+        card.teams_on = true;
         let html = card_page(&card);
-        assert!(html.contains("Sent to Teams"));
+        assert!(html.contains("queued"));
         assert!(html.contains("🤖 Opened &lt;url&gt;"));
-        assert!(!html.contains(">send to Teams</button>"));
+        assert!(!html.contains("action=\"/i/k_abc/messages/m_one/send\""));
     }
 
     #[test]
@@ -1822,7 +1874,10 @@ mod tests {
         assert!(html.contains("&lt;/script&gt;"));
         let body_at = html.find("&lt;/script&gt;").unwrap();
         let thread_at = html.find("<ul class=\"thread\">").unwrap();
-        assert!(body_at < thread_at, "without a plan the filed text stays above the thread");
+        assert!(
+            body_at < thread_at,
+            "without a plan the filed text stays above the thread"
+        );
         assert!(!html.contains("<h2>jobs</h2>"));
         assert!(html.contains("unset"));
         assert!(html.contains("action=\"/i/k_abc/repo\""));
