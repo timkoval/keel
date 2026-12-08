@@ -134,7 +134,9 @@ pub(crate) fn parse_stored(text: &str) -> Result<ReplyTarget> {
 
 /// Plain text that will be posted. The robot is the outbox mark, added once.
 pub(crate) fn sent_text(raw: &str) -> Result<String> {
-    let text = raw.trim();
+    // A browser posts a textarea with CRLF. Drafts are stored with LF.
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalized.trim();
     if text.is_empty() {
         return Err(Error::Invalid("reply is empty".into()));
     }
@@ -492,6 +494,8 @@ mod tests {
         assert_eq!(both["mentions"][1]["name"], "Ada");
         assert_eq!(sent_text("🤖hello").unwrap(), "🤖 hello");
         assert_eq!(sent_text("🤖  hello").unwrap(), "🤖  hello");
+        assert_eq!(sent_text("line1\r\nline2").unwrap(), "🤖 line1\nline2");
+        assert_eq!(sent_text("line1\rline2").unwrap(), "🤖 line1\nline2");
         let wide = sent_text(&"a".repeat(3991)).unwrap();
         assert!(outbox_document(&person, &wide, &[("id", "Name")]).is_err());
     }

@@ -6765,6 +6765,33 @@ mod tests {
     }
 
     #[test]
+    fn a_line_ending_reply_is_accepted_and_stored_with_newlines() {
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.kind = "ops".into();
+        raw.reply_target = Some(CHAT_TARGET.into());
+        let id = create_item(&mut conn, raw).unwrap();
+        let message_id = create_message(
+            &mut conn,
+            &id,
+            NewMessage {
+                text: "line1\nline2".into(),
+                target_json: None,
+                mentions: Vec::new(),
+            },
+        )
+        .unwrap();
+        let prepared = prepare_send(&conn, &message_id, Some("line1\r\nline2")).unwrap();
+        assert_eq!(prepared.sent, "🤖 line1\nline2");
+        commit_send(&mut conn, &message_id, &prepared).unwrap();
+        let rows = message_rows(&conn, &id);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "queued");
+        assert_eq!(rows[0].1, "🤖 line1\nline2");
+        assert!(!rows[0].1.contains('\r'));
+    }
+
+    #[test]
     fn a_pull_request_drafts_a_reply_when_the_target_is_stored() {
         let mut conn = mem();
         let mut with_target = intake(true);
