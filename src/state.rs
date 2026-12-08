@@ -1926,8 +1926,7 @@ fn apply_drafts(
             MessageDraft {
                 text: reply,
                 target_json: None,
-                mention_id: None,
-                mention_name: None,
+                mentions: Vec::new(),
             },
         );
     }
@@ -1938,8 +1937,7 @@ fn apply_drafts(
 struct MessageDraft {
     text: String,
     target_json: Option<String>,
-    mention_id: Option<String>,
-    mention_name: Option<String>,
+    mentions: Vec<(String, String)>,
 }
 
 pub(crate) struct CardMessage {
@@ -1954,8 +1952,8 @@ pub(crate) struct CardMessage {
 pub struct NewMessage {
     pub text: String,
     pub target_json: Option<String>,
-    pub mention_id: Option<String>,
-    pub mention_name: Option<String>,
+    /// Explicit people. Empty means the sender, when they are a person, at send time.
+    pub mentions: Vec<(String, String)>,
 }
 
 pub(crate) struct PreparedSend {
@@ -1977,6 +1975,76 @@ fn message_drafts(document: &str) -> Result<Vec<MessageDraft>> {
     message_drafts_from(&result_object(document)?)
 }
 
+/// `mentions` is the list the flow posts. `mention` is the older single person.
+/// The list requires an Entra id. The single object does not, so a stored sender-shaped id still drafts.
+fn draft_mentions(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<(String, String)>> {
+    let has_one = match obj.get("mention") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(_) => true,
+    };
+    let has_list = match obj.get("mentions") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(_) => true,
+    };
+    if has_one && has_list {
+        return Err(Error::Invalid("use mention or mentions, not both".into()));
+    }
+    if has_list {
+        let entries = obj
+            .get("mentions")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| Error::Invalid("mentions must be an array".into()))?;
+        let mut mentions = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mention = entry
+                .as_object()
+                .ok_or_else(|| Error::Invalid("mention must be an object".into()))?;
+            for key in mention.keys() {
+                if key != "id" && key != "name" {
+                    return Err(Error::Invalid(format!("unknown mention field {key}")));
+                }
+            }
+            let id = mention
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = mention
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            crate::teams::mention_entra(&id, &name)?;
+            crate::teams::push_mention(&mut mentions, id, name)?;
+        }
+        return Ok(mentions);
+    }
+    match obj.get("mention") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Object(mention)) => {
+            let id = mention
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let name = mention
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            crate::teams::mention_pair(&id, &name)?;
+            Ok(vec![(id, name)])
+        }
+        Some(_) => Err(Error::Invalid("mention must be an object".into())),
+    }
+}
+
 fn message_drafts_from(
     object: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Vec<MessageDraft>> {
@@ -1995,7 +2063,7 @@ fn message_drafts_from(
             .as_object()
             .ok_or_else(|| Error::Invalid("message must be an object".into()))?;
         for key in obj.keys() {
-            if !matches!(key.as_str(), "text" | "to" | "mention" | "why") {
+            if !matches!(key.as_str(), "text" | "to" | "mention" | "mentions" | "why") {
                 return Err(Error::Invalid(format!("unknown message field {key}")));
             }
         }
@@ -2011,31 +2079,11 @@ fn message_drafts_from(
                 Some(crate::teams::target_json(&target))
             }
         };
-        let (mention_id, mention_name) = match obj.get("mention") {
-            None | Some(serde_json::Value::Null) => (None, None),
-            Some(serde_json::Value::Object(mention)) => {
-                let id = mention
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let name = mention
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                crate::teams::mention_pair(&id, &name)?;
-                (Some(id), Some(name))
-            }
-            Some(_) => return Err(Error::Invalid("mention must be an object".into())),
-        };
+        let mentions = draft_mentions(obj)?;
         drafts.push(MessageDraft {
             text,
             target_json,
-            mention_id,
-            mention_name,
+            mentions,
         });
     }
     Ok(drafts)
@@ -2073,17 +2121,20 @@ fn store_drafts(
         };
         crate::teams::parse_stored(&target)?;
         let text = draft_body(&draft.text)?;
-        match (&draft.mention_id, &draft.mention_name) {
-            (None, None) => {}
-            (Some(id), Some(name)) => crate::teams::mention_pair(id, name)?,
-            _ => return Err(Error::Invalid("mention needs an id and a name".into())),
+        for (mention_id, mention_name) in &draft.mentions {
+            crate::teams::mention_pair(mention_id, mention_name)?;
         }
+        let (first_id, first_name) = match draft.mentions.first() {
+            Some((id, name)) => (Some(id.clone()), Some(name.clone())),
+            None => (None, None),
+        };
+        let mentions_json = mentions_column(&draft.mentions)?;
         let id = new_id("m")?;
         tx.execute(
             "INSERT INTO messages (
                 id, item_id, job_id, target_json, text, state, author, created_at,
-                mention_id, mention_name
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, ?8, ?9)",
+                mention_id, mention_name, mentions_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'draft', ?6, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 item_id,
@@ -2092,8 +2143,9 @@ fn store_drafts(
                 text,
                 author,
                 now,
-                draft.mention_id,
-                draft.mention_name
+                first_id,
+                first_name,
+                mentions_json
             ],
         )?;
         ids.push(id);
@@ -2105,8 +2157,7 @@ pub fn create_message(conn: &mut Connection, item_id: &str, message: NewMessage)
     let draft = MessageDraft {
         text: message.text,
         target_json: message.target_json,
-        mention_id: message.mention_id,
-        mention_name: message.mention_name,
+        mentions: message.mentions,
     };
     with_tx(conn, |tx| {
         let exists: Option<String> = tx
@@ -2129,18 +2180,20 @@ pub fn create_message(conn: &mut Connection, item_id: &str, message: NewMessage)
 
 pub(crate) fn list_messages(conn: &Connection, item_id: &str) -> Result<Vec<CardMessage>> {
     let mut stmt = conn.prepare(
-        "SELECT id, text, state, target_json, mention_name, error
+        "SELECT id, text, state, target_json, mention_name, error, mentions_json
          FROM messages
          WHERE item_id = ?1 AND state != 'discarded'
          ORDER BY created_at, id",
     )?;
     let mapped = stmt.query_map(params![item_id], |row| {
+        let mention_name: Option<String> = row.get(4)?;
+        let mentions_json: Option<String> = row.get(6)?;
         Ok(CardMessage {
             id: row.get(0)?,
             text: row.get(1)?,
             state: row.get(2)?,
             target_json: row.get(3)?,
-            mention_name: row.get(4)?,
+            mention_name: mention_label(mentions_json.as_deref(), mention_name),
             error: row.get(5)?,
         })
     })?;
@@ -2167,17 +2220,27 @@ pub(crate) fn prepare_send(
     message_id: &str,
     text: Option<&str>,
 ) -> Result<PreparedSend> {
-    let (item_id, state_name, stored, target_json, mention_id, mention_name, file_name): (
+    let (
+        item_id,
+        state_name,
+        stored,
+        target_json,
+        mention_id,
+        mention_name,
+        file_name,
+        mentions_json,
+    ): (
         String,
         String,
         String,
         String,
+        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
     ) = conn
         .query_row(
-            "SELECT item_id, state, text, target_json, mention_id, mention_name, file_name
+            "SELECT item_id, state, text, target_json, mention_id, mention_name, file_name, mentions_json
              FROM messages WHERE id = ?1",
             params![message_id],
             |row| {
@@ -2189,6 +2252,7 @@ pub(crate) fn prepare_send(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
@@ -2200,12 +2264,25 @@ pub(crate) fn prepare_send(
     let raw = text.unwrap_or(stored.as_str());
     let sent = crate::teams::sent_text(raw)?;
     let target = crate::teams::parse_stored(&target_json)?;
-    let mention = mention_override(mention_id.as_deref(), mention_name.as_deref())?;
+    let stored_mentions = stored_mentions(
+        mentions_json.as_deref(),
+        mention_id.as_deref(),
+        mention_name.as_deref(),
+    )?;
+    let auto = if stored_mentions.is_empty() && target.sender_kind == "person" {
+        vec![(target.sender_id.clone(), target.sender_name.clone())]
+    } else {
+        stored_mentions
+    };
+    let mention_refs: Vec<(&str, &str)> = auto
+        .iter()
+        .map(|(id, name)| (id.as_str(), name.as_str()))
+        .collect();
     if conversation_blocked(conn, &target)? {
         return Err(conflict("draft", STUCK_BLOCK));
     }
     let file_name = crate::teams::message_file_name(&item_id, message_id)?;
-    let document = crate::teams::outbox_document(&target, &sent, mention);
+    let document = crate::teams::outbox_document(&target, &sent, &mention_refs)?;
     let detail = format!("queued {}", crate::teams::conversation_key(&target));
     Ok(PreparedSend {
         item_id,
@@ -2221,6 +2298,83 @@ fn send_conflict(state_name: &str) -> &'static str {
         "queued" | "delivered" | "stuck" => "message already sent",
         "discarded" => "message was discarded",
         _ => "message is not a draft",
+    }
+}
+
+fn mentions_column(mentions: &[(String, String)]) -> Result<Option<String>> {
+    if mentions.is_empty() {
+        return Ok(None);
+    }
+    let listed: Vec<serde_json::Value> = mentions
+        .iter()
+        .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+        .collect();
+    serde_json::to_string(&listed)
+        .map(Some)
+        .map_err(|_| Error::Invalid("mentions are not JSON".into()))
+}
+
+fn mention_label(mentions_json: Option<&str>, mention_name: Option<String>) -> Option<String> {
+    if let Some(raw) = mentions_json
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+            if let Some(entries) = value.as_array() {
+                let names: Vec<&str> = entries
+                    .iter()
+                    .filter_map(|entry| entry.get("name").and_then(|name| name.as_str()))
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .collect();
+                if !names.is_empty() {
+                    return Some(names.join(", "));
+                }
+            }
+        }
+    }
+    mention_name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+fn stored_mentions(
+    mentions_json: Option<&str>,
+    mention_id: Option<&str>,
+    mention_name: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    if let Some(raw) = mentions_json
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let value: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|_| Error::Invalid("mentions are not JSON".into()))?;
+        let entries = value
+            .as_array()
+            .ok_or_else(|| Error::Invalid("mentions must be an array".into()))?;
+        let mut mentions = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let obj = entry
+                .as_object()
+                .ok_or_else(|| Error::Invalid("mention must be an object".into()))?;
+            let id = obj
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let name = obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            crate::teams::mention_pair(id, name)?;
+            crate::teams::push_mention(&mut mentions, id.to_string(), name.to_string())?;
+        }
+        return Ok(mentions);
+    }
+    match mention_override(mention_id, mention_name)? {
+        Some((id, name)) => Ok(vec![(id.to_string(), name.to_string())]),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -2614,18 +2768,23 @@ pub struct WrittenResult {
     pub skipped: String,
 }
 
-/// `findings` needs a summary or a skip reason. `manual` needs a summary.
-/// `skipped` does not close a manual job.
+/// `findings` and a code job with no commit need a summary or a skip reason.
+/// `manual` needs a summary. `skipped` does not close a manual job.
 pub fn written_result(document: &str, kind: &str) -> Result<WrittenResult> {
     let object = result_object(document)?;
     let summary = optional_result_str(&object, "summary")?;
     let skipped = optional_result_str(&object, "skipped")?;
     match kind {
-        "findings" => {
+        "findings" | "code" => {
             if summary.is_empty() && skipped.is_empty() {
-                return Err(Error::Invalid(
-                    "findings result needs a summary or skipped".into(),
-                ));
+                let label = if kind == "code" {
+                    "no-change result"
+                } else {
+                    "findings result"
+                };
+                return Err(Error::Invalid(format!(
+                    "{label} needs a summary or skipped"
+                )));
             }
         }
         "manual" => {
@@ -2635,7 +2794,7 @@ pub fn written_result(document: &str, kind: &str) -> Result<WrittenResult> {
         }
         _ => {
             return Err(Error::Invalid(
-                "result is only for findings or manual".into(),
+                "result is only for findings, code, or manual".into(),
             ));
         }
     }
@@ -2852,6 +3011,68 @@ pub fn submit_findings(
             Some(&job.item_id),
             Some(job_id),
             "submit_findings",
+            Some(job.state.as_str()),
+            Some(next.as_str()),
+            Some(&detail),
+        )?;
+        promote_containers(tx, job_id, &now)?;
+        promote_item_if_all_accepted(tx, &job.item_id, &now)?;
+        Ok(())
+    })
+}
+
+/// A code job looked and had nothing to commit. Accepted, not reviewed.
+/// A commit still goes through [`submit_implement`].
+pub fn submit_no_change(
+    conn: &mut Connection,
+    job_id: &str,
+    claim_token: &str,
+    result_json: &str,
+    tree: ImplementWorktree,
+) -> Result<()> {
+    let written = written_result(result_json, "code")?;
+    with_tx(conn, |tx| {
+        let job = load_job(tx, job_id)?;
+        if job.state != JobState::Implementing {
+            return Err(conflict(
+                job.state,
+                "no-change submit requires implementing",
+            ));
+        }
+        match_token(job.claim_token.as_deref(), claim_token, job.state)?;
+        if job_kind_of(tx, job_id)? != "code" {
+            return Err(conflict(job.state, "job is not code"));
+        }
+        unchanged_tree(tree, job.state)?;
+        let now = sql_now(tx)?;
+        let next = JobState::Accepted;
+        let detail = if written.skipped.is_empty() {
+            "no change".to_string()
+        } else {
+            clip_detail(&written.skipped)
+        };
+        let sql = format!(
+            "UPDATE jobs SET
+                state = ?1,
+                result_json = ?2,
+                updated_at = ?3,
+                {CLEAR_JOB_LEASE_COLS}
+             WHERE id = ?4 AND claim_token = ?5"
+        );
+        let updated = tx.execute(
+            &sql,
+            params![next.as_str(), result_json, now, job_id, claim_token],
+        )?;
+        if updated != 1 {
+            return Err(conflict(job.state, "stale or missing claim_token"));
+        }
+        event(
+            tx,
+            &now,
+            WORKER,
+            Some(&job.item_id),
+            Some(job_id),
+            "submit_no_change",
             Some(job.state.as_str()),
             Some(next.as_str()),
             Some(&detail),
@@ -3377,8 +3598,7 @@ pub fn record_pr_url(conn: &mut Connection, repo: &str, branch: &str, url: &str)
         let draft = MessageDraft {
             text: format!("Opened {url}"),
             target_json: None,
-            mention_id: None,
-            mention_name: None,
+            mentions: Vec::new(),
         };
         for id in &ids {
             let existing: i64 = tx.query_row(
@@ -3889,6 +4109,25 @@ pub(crate) struct MergeLeaf {
     pub branch: Option<String>,
     /// `code` is merged. `findings` and `manual` are not.
     pub kind: String,
+    /// Empty when this code leaf closed with a result and no commit.
+    pub diff_ref: Option<String>,
+    /// Set by a no-change submit. A reviewed code leaf leaves this empty.
+    pub result_json: Option<String>,
+}
+
+impl MergeLeaf {
+    /// A code leaf is merged unless it was accepted from a no-change result.
+    pub(crate) fn has_commit(&self) -> bool {
+        if self.kind != "code" {
+            return false;
+        }
+        let no_change = self
+            .result_json
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+            && self.diff_ref.as_deref().unwrap_or("").is_empty();
+        !no_change
+    }
 }
 
 pub(crate) struct JobGit {
@@ -3939,7 +4178,7 @@ pub(crate) fn merge_facts(
         let target_branch = required_text(target_branch, "target_branch")?;
         let base_sha = required_text(base_sha, "base_sha")?;
         let mut stmt = tx.prepare(
-            "SELECT id, ord, branch, COALESCE(kind, 'code') FROM jobs
+            "SELECT id, ord, branch, COALESCE(kind, 'code'), diff_ref, result_json FROM jobs
              WHERE item_id = ?1 AND state = 'accepted'
                AND NOT EXISTS (
                    SELECT 1 FROM jobs child WHERE child.parent_job_id = jobs.id
@@ -3952,6 +4191,8 @@ pub(crate) fn merge_facts(
                 ord: row.get(1)?,
                 branch: row.get(2)?,
                 kind: row.get(3)?,
+                diff_ref: row.get(4)?,
+                result_json: row.get(5)?,
             })
         })?;
         let mut leaves = Vec::new();
@@ -4041,6 +4282,10 @@ pub fn validate_plan_json(document: &str) -> Result<PlanDocument> {
             "plan repo and branch are set together".into(),
         ));
     }
+    let repo = match repo {
+        Some(path) => Some(checked_repo(&path)?),
+        None => None,
+    };
     let mut resolved_point_ids = Vec::new();
     if let Some(ids) = object.get("resolved_point_ids") {
         let list = ids
@@ -4297,10 +4542,15 @@ fn promote_item_if_all_accepted(tx: &Transaction, item_id: &str, now: &str) -> R
     if item.state != ItemState::Implementing {
         return Ok(());
     }
-    // A findings or manual leaf is not a commit. No code leaf means nothing to merge.
+    // A findings or manual leaf is not a commit. A code leaf that stored a
+    // result and no diff is not one either. Anything else still merges.
     let code_leaves: i64 = tx.query_row(
         "SELECT COUNT(*) FROM jobs j
          WHERE j.item_id = ?1 AND COALESCE(j.kind, 'code') = 'code'
+           AND NOT (
+             j.result_json IS NOT NULL AND j.result_json != ''
+             AND (j.diff_ref IS NULL OR j.diff_ref = '')
+           )
            AND NOT EXISTS (
                SELECT 1 FROM jobs child WHERE child.parent_job_id = j.id
            )",
@@ -4911,6 +5161,98 @@ pub struct PaneWatch {
     pub has_question: bool,
 }
 
+/// The row a reused Claude hook should file a question on.
+#[derive(Debug)]
+pub struct HookTarget {
+    pub on_job: bool,
+    pub id: String,
+}
+
+/// The named row when it is claimed. Otherwise the card's only live claim.
+/// Zero or several live claims are not guessed. `record_question` stays strict.
+pub fn hook_ask_target(conn: &Connection, id: &str) -> Result<HookTarget> {
+    let item_claimed: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM items WHERE id = ?1 AND claim_token IS NOT NULL",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if item_claimed.is_some() {
+        return Ok(HookTarget {
+            on_job: false,
+            id: id.to_string(),
+        });
+    }
+    let job: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT item_id, claim_token IS NOT NULL FROM jobs WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let item_id = match job {
+        Some((_item_id, true)) => {
+            return Ok(HookTarget {
+                on_job: true,
+                id: id.to_string(),
+            });
+        }
+        Some((item_id, false)) => item_id,
+        None => {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM items WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(Error::NotFound(id.to_string()));
+            }
+            id.to_string()
+        }
+    };
+    only_live_claim(conn, &item_id)
+}
+
+fn only_live_claim(conn: &Connection, item_id: &str) -> Result<HookTarget> {
+    let mut found = Vec::new();
+    let item_live: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM items WHERE id = ?1 AND claim_token IS NOT NULL",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if item_live.is_some() {
+        found.push(HookTarget {
+            on_job: false,
+            id: item_id.to_string(),
+        });
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id FROM jobs
+         WHERE item_id = ?1 AND claim_token IS NOT NULL
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![item_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        found.push(HookTarget {
+            on_job: true,
+            id: row?,
+        });
+    }
+    match found.len() {
+        1 => Ok(found.pop().expect("one live claim")),
+        0 => {
+            let state = item_state_name(conn, item_id)?;
+            Err(conflict(state.as_str(), "no live claim"))
+        }
+        _ => Err(conflict("ambiguous", "more than one live claim")),
+    }
+}
+
 /// Store one question on the claim `id` names. An unclaimed row is refused.
 pub fn record_question(
     conn: &mut Connection,
@@ -5264,6 +5606,55 @@ mod tests {
 
     fn mem() -> Connection {
         open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn mentions_are_a_list_and_one_object_still_works() {
+        let both = serde_json::json!({
+            "messages": [{
+                "text": "hi",
+                "mention": {"id": "aad-1", "name": "Yuki"},
+                "mentions": []
+            }]
+        });
+        assert!(message_drafts_from(both.as_object().unwrap()).is_err());
+
+        let ada = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let bea = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let list = serde_json::json!({
+            "messages": [{
+                "text": "hi @Ada",
+                "mentions": [
+                    {"id": ada, "name": "Ada"},
+                    {"id": bea, "name": "Bea"}
+                ]
+            }]
+        });
+        let drafts = message_drafts_from(list.as_object().unwrap()).unwrap();
+        assert_eq!(drafts[0].mentions.len(), 2);
+        assert_eq!(drafts[0].mentions[0].1, "Ada");
+
+        let again = serde_json::json!({
+            "messages": [{
+                "text": "hi",
+                "mentions": [
+                    {"id": ada, "name": "Ada"},
+                    {"id": ada, "name": "Ada"}
+                ]
+            }]
+        });
+        assert!(message_drafts_from(again.as_object().unwrap()).is_err());
+
+        let loose = serde_json::json!({
+            "messages": [{"text": "hi", "mention": {"id": "aad-1", "name": "Yuki"}}]
+        });
+        let drafts = message_drafts_from(loose.as_object().unwrap()).unwrap();
+        assert_eq!(drafts[0].mentions, vec![("aad-1".into(), "Yuki".into())]);
+
+        let bad = serde_json::json!({
+            "messages": [{"text": "hi", "mentions": [{"id": "aad-1", "name": "Yuki"}]}]
+        });
+        assert!(message_drafts_from(bad.as_object().unwrap()).is_err());
     }
 
     #[test]
@@ -5927,12 +6318,29 @@ mod tests {
             }
             other => panic!("expected invalid, got {other:?}"),
         }
-        let doc = validate_plan_json(
-            r#"{"summary":"s","repo":" /tmp/repo ","branch":" feat/x ","jobs":[]}"#,
-        )
+        let root = std::env::temp_dir().join(format!(
+            "keel-plan-check-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let checkout = root.join("repo");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let checkout_text = checkout.to_str().unwrap();
+        let doc = validate_plan_json(&format!(
+            r#"{{"summary":"s","repo":" {checkout_text} ","branch":" feat/x ","jobs":[]}}"#
+        ))
         .unwrap();
-        assert_eq!(doc.repo.as_deref(), Some("/tmp/repo"));
+        assert_eq!(doc.repo.as_deref(), Some(checkout_text));
         assert_eq!(doc.branch.as_deref(), Some("feat/x"));
+        let slug = validate_plan_json(
+            r#"{"summary":"s","repo":"owner/name","branch":"main","jobs":[]}"#,
+        )
+        .unwrap_err();
+        assert!(slug.to_string().contains("not a git checkout"), "{slug}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6302,6 +6710,12 @@ mod tests {
             .unwrap();
         let prepared = prepare_send(&conn, &message_id, None).unwrap();
         assert!(!prepared.detail.contains("landed"), "{}", prepared.detail);
+        assert_eq!(
+            prepared.document["html"],
+            "<p>🤖 {{@aad-1}} landed &lt;x&gt;</p>"
+        );
+        assert_eq!(prepared.document["mentions"][0]["name"], "Yuki");
+        assert!(prepared.document.get("mention").is_none());
         commit_send(&mut conn, &message_id, &prepared).unwrap();
         assert!(commit_send(&mut conn, &message_id, &prepared).is_err());
         reopen_item(&mut conn, &id).unwrap();
@@ -6451,8 +6865,7 @@ mod tests {
             NewMessage {
                 text: "again".into(),
                 target_json: None,
-                mention_id: None,
-                mention_name: None,
+                mentions: Vec::new(),
             },
         )
         .unwrap();
@@ -7173,6 +7586,123 @@ mod tests {
         ));
         assert_eq!(state, "implementing");
         assert!(message.contains("not findings"), "{message}");
+    }
+
+    #[test]
+    fn a_code_job_with_no_change_is_accepted_and_not_merged() {
+        let mut conn = mem();
+        let (id, job, claim) = to_implementing(&mut conn);
+        let err = submit_no_change(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"summary":""}"#,
+            unchanged(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("summary or skipped"), "{err}");
+        assert_eq!(job_state(&mut conn, &job), "implementing");
+        let moved = ImplementWorktree {
+            clean: true,
+            on_branch: true,
+            head_is_base: false,
+        };
+        let (state, message) = conflict_of(submit_no_change(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"summary":"already there"}"#,
+            moved,
+        ));
+        assert_eq!(state, "implementing");
+        assert!(message.contains("HEAD moved"), "{message}");
+        submit_no_change(
+            &mut conn,
+            &job,
+            &claim.token,
+            r#"{"summary":"already there"}"#,
+            unchanged(),
+        )
+        .unwrap();
+        assert_eq!(job_state(&mut conn, &job), "accepted");
+        assert_eq!(item_state(&mut conn, &id), "done");
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM events WHERE job_id = ?1 AND kind = 'submit_no_change'",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(detail, "no change");
+        let stored: String = conn
+            .query_row(
+                "SELECT result_json FROM jobs WHERE id = ?1",
+                params![job],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(written_outcome(&stored).as_deref(), Some("already there"));
+
+        let id = item(&mut conn);
+        let claim = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+        submit_plan(
+            &mut conn,
+            &id,
+            &claim.token,
+            r#"{"summary":"s","jobs":[{"title":"edit","kind":"code"},{"title":"look","kind":"code"}]}"#,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        let jobs = approve(&mut conn, &id, "abc123").unwrap();
+        let edit = claim_job(
+            &mut conn,
+            &jobs[0],
+            ClaimSpec::daemon("grok:edit", Role::Implement),
+        )
+        .unwrap();
+        submit_implement(
+            &mut conn,
+            &jobs[0],
+            &edit.token,
+            "head",
+            ImplementWorktree::ready(),
+        )
+        .unwrap();
+        let review = claim_job(
+            &mut conn,
+            &jobs[0],
+            ClaimSpec::daemon("claude:rev", Role::Review),
+        )
+        .unwrap();
+        submit_review(
+            &mut conn,
+            &jobs[0],
+            &review.token,
+            REVIEW,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        accept_job(&mut conn, &jobs[0]).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "implementing");
+        let look = claim_job(
+            &mut conn,
+            &jobs[1],
+            ClaimSpec::daemon("grok:look", Role::Implement),
+        )
+        .unwrap();
+        submit_no_change(
+            &mut conn,
+            &jobs[1],
+            &look.token,
+            r#"{"skipped":"case (b), not (c)"}"#,
+            unchanged(),
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_merge");
+        let (_facts, leaves) = merge_facts(&mut conn, &id).unwrap();
+        assert!(leaves[0].has_commit());
+        assert!(!leaves[1].has_commit());
+        assert_eq!(leaves[1].kind, "code");
     }
 
     #[test]
@@ -8201,5 +8731,60 @@ mod tests {
         .unwrap();
         assert!(!again.token.is_empty());
         let _ = claim;
+    }
+
+    #[test]
+    fn a_reused_session_asks_the_only_live_claim() {
+        let mut conn = mem();
+        let id = item(&mut conn);
+        conn.execute(
+            "UPDATE items SET state = 'implementing' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (
+                id, item_id, parent_job_id, title, acceptance, state, depth, ord, updated_at
+             ) VALUES
+             ('j_249f', ?1, NULL, 'first', '', 'accepted', 1, 0, '2026-11-25T00:00:00Z'),
+             ('j_cd58', ?1, NULL, 'reply', '', 'implementing', 1, 1, '2026-11-25T00:00:00Z'),
+             ('j_other', ?1, NULL, 'other', '', 'queued', 1, 2, '2026-11-25T00:00:00Z')",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE jobs SET claim_token = 'live' WHERE id = 'j_cd58'",
+            [],
+        )
+        .unwrap();
+        let target = hook_ask_target(&conn, "j_249f").unwrap();
+        assert!(target.on_job);
+        assert_eq!(target.id, "j_cd58");
+        let same = hook_ask_target(&conn, "j_cd58").unwrap();
+        assert_eq!(same.id, "j_cd58");
+
+        conn.execute(
+            "UPDATE items SET claim_token = 'item' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        let named = hook_ask_target(&conn, &id).unwrap();
+        assert!(!named.on_job);
+        assert_eq!(named.id, id);
+        let err = hook_ask_target(&conn, "j_249f").unwrap_err();
+        assert!(err.to_string().contains("more than one live claim"), "{err}");
+
+        conn.execute("UPDATE jobs SET claim_token = NULL WHERE id = 'j_cd58'", [])
+            .unwrap();
+        let item_only = hook_ask_target(&conn, "j_249f").unwrap();
+        assert!(!item_only.on_job);
+        assert_eq!(item_only.id, id);
+
+        conn.execute("UPDATE items SET claim_token = NULL WHERE id = ?1", params![id])
+            .unwrap();
+        let err = hook_ask_target(&conn, "j_249f").unwrap_err();
+        assert!(err.to_string().contains("no live claim"), "{err}");
+        let err = hook_ask_target(&conn, "j_missing").unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 }

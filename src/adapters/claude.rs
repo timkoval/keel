@@ -191,7 +191,10 @@ pub(crate) fn execute(
         // reload this until it is started again.
         accept_repository(Path::new(repo))?;
     }
-    let settings = crate::ask::write_hook_settings(data_dir, &launch.id)?;
+    // `--settings` is read only when the agent starts. The command names this
+    // session; the claim id beside it is rewritten on every prompt, including
+    // a session that is already running.
+    let settings = crate::ask::write_session_hook(data_dir, &agent, &launch.id)?;
     crate::herdr::prompt_claude(
         &herdr_bin,
         &agent,
