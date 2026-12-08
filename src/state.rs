@@ -3414,6 +3414,16 @@ pub fn record_pr_url(conn: &mut Connection, repo: &str, branch: &str, url: &str)
 
 /// `Ok(true)` the first time this failure is seen. The same text is not logged again.
 pub fn note_pr_failure(conn: &mut Connection, item_id: &str, message: &str) -> Result<bool> {
+    note_latest(conn, item_id, "pr_fail", message)
+}
+
+/// `Ok(true)` the first time this wait is seen. The same text is not logged again.
+/// Does not change the item row, so a retry does not move the card on the board.
+pub fn note_merge_wait(conn: &mut Connection, item_id: &str, message: &str) -> Result<bool> {
+    note_latest(conn, item_id, "merge_wait", message)
+}
+
+fn note_latest(conn: &mut Connection, item_id: &str, kind: &str, message: &str) -> Result<bool> {
     let message = message.trim();
     if message.is_empty() {
         return Ok(false);
@@ -3423,9 +3433,9 @@ pub fn note_pr_failure(conn: &mut Connection, item_id: &str, message: &str) -> R
         let previous: Option<String> = tx
             .query_row(
                 "SELECT detail FROM events
-                 WHERE item_id = ?1 AND kind = 'pr_fail'
+                 WHERE item_id = ?1 AND kind = ?2
                  ORDER BY id DESC LIMIT 1",
-                params![item_id],
+                params![item_id, kind],
                 |row| row.get(0),
             )
             .optional()?;
@@ -3439,7 +3449,7 @@ pub fn note_pr_failure(conn: &mut Connection, item_id: &str, message: &str) -> R
             DAEMON,
             Some(item_id),
             None,
-            "pr_fail",
+            kind,
             None,
             None,
             Some(&message),

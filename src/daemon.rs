@@ -1094,6 +1094,20 @@ fn board_resolve_pr(shared: &Arc<Shared>, id: &str) -> Response {
             if let Err(err) = crate::git::push_feature_branch(&repo_path, &branch) {
                 return board_fail(err);
             }
+            // Detach before the database lock. A merge holds the git lock first.
+            let worktree = crate::config::worktree_slot(
+                &shared.config.data_dir,
+                &shared.config.work_root,
+                id,
+                "pr",
+            );
+            if let Err(err) = crate::git::detach_idle_pr(&repo_path, &worktree, &branch) {
+                note_log(
+                    &shared.config.data_dir,
+                    id,
+                    &format!("release pull request worktree: {err}"),
+                );
+            }
             let mut conn = match lock_db(&shared.db) {
                 Ok(conn) => conn,
                 Err(err) => return board_fail(err),
@@ -2190,6 +2204,9 @@ fn merge_waiting(shared: &Arc<Shared>) {
     if !shared.auto_revise {
         return;
     }
+    // A finished card's `pr` slot otherwise keeps the branch, and every later
+    // auto-merge stops with "checked out at". Release that before landing.
+    release_finished_prs(shared);
     let ids = {
         let Ok(conn) = lock_db(&shared.db) else {
             return;
@@ -2224,6 +2241,57 @@ fn merge_waiting(shared: &Arc<Shared>) {
     };
     for id in ids {
         merge_item(shared, &id, crate::git::MergeMode::Auto);
+    }
+}
+
+/// Detach `worktrees/<item>/pr` for a merged card that is not resolving.
+/// The directory stays. A dirty tree, an open merge, or a held claim does not.
+fn release_finished_prs(shared: &Shared) {
+    let rows = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, repo, target_branch FROM items
+             WHERE state = 'merged'
+               AND claim_token IS NULL
+               AND (claim_role IS NULL OR claim_role NOT IN ('resolve', 'resolve_review'))
+               AND repo IS NOT NULL AND repo != ''
+               AND target_branch IS NOT NULL AND target_branch != ''
+             ORDER BY updated_at, id",
+        ) else {
+            return;
+        };
+        let Ok(found) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        }) else {
+            return;
+        };
+        found
+            .collect::<std::result::Result<Vec<_>, rusqlite::Error>>()
+            .unwrap_or_default()
+    };
+    for (id, repo, branch) in rows {
+        if !crate::render::safe_id(&id) || crate::git::base_branch(&branch) {
+            continue;
+        }
+        let worktree = crate::config::worktree_slot(
+            &shared.config.data_dir,
+            &shared.config.work_root,
+            &id,
+            "pr",
+        );
+        if let Err(err) = crate::git::detach_idle_pr(Path::new(&repo), &worktree, &branch) {
+            note_log(
+                &shared.config.data_dir,
+                &id,
+                &format!("release pull request worktree: {err}"),
+            );
+        }
     }
 }
 
@@ -4796,7 +4864,13 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
         let fixer = fixer_count(conn, &id, &state_name)?;
         let (diff, ops_ready, ops_note) =
             ops_fields(&state_name, prepare_json.as_deref(), apply_json.as_deref());
-        let note = (state_name == "inbox" && !summary.is_empty()).then_some(summary);
+        let note = if state_name == "inbox" && !summary.is_empty() {
+            Some(summary)
+        } else if state_name == "awaiting_merge" {
+            latest_detail(conn, &id, "merge_wait")?
+        } else {
+            None
+        };
         items.push(BoardItemView {
             id: id.clone(),
             title,
@@ -4832,6 +4906,19 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             .collect(),
         items,
     })
+}
+
+fn latest_detail(conn: &Connection, id: &str, kind: &str) -> Result<Option<String>> {
+    let detail: Option<String> = conn
+        .query_row(
+            "SELECT detail FROM events
+             WHERE item_id = ?1 AND kind = ?2 AND detail IS NOT NULL AND detail != ''
+             ORDER BY id DESC LIMIT 1",
+            params![id, kind],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(detail.filter(|text| !text.is_empty()))
 }
 
 fn ops_fields(
@@ -8614,6 +8701,168 @@ mod tests {
             .unwrap();
         assert_eq!(state_name, "merged");
         assert_eq!(merged, topic);
+    }
+
+    #[test]
+    fn finished_pr_worktree_releases_before_auto_merge() {
+        let _rm = Rm(scratch_dir());
+        let cfg = isolated(&_rm.0, 18);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        open(&cfg.db_path).unwrap();
+        let shared = Arc::new(Shared {
+            db: Mutex::new(open(&cfg.db_path).unwrap()),
+            config: cfg.clone(),
+            auto_revise: true,
+            pr_sweep: AtomicBool::new(false),
+            intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+        });
+        let repo = _rm.0.join("repo");
+        let base = crate::git::init_repo(&repo);
+        let target_tree = _rm.0.join("target");
+        crate::git::add_branch(&repo, &target_tree, "docs/topic", &base).unwrap();
+        crate::git::commit_file(&target_tree, "topic.txt", b"topic\n");
+        crate::git::remove_worktree(&repo, &target_tree).unwrap();
+        let slot = crate::config::worktree_slot(&cfg.data_dir, &cfg.work_root, "k_old", "pr");
+        std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        crate::git::add_existing_branch(&repo, &slot, "docs/topic").unwrap();
+        let held = crate::git::rev_parse(&slot, "HEAD").unwrap();
+        let topic_bytes = std::fs::read(slot.join("topic.txt")).unwrap();
+        let leaf_tree = _rm.0.join("leaf");
+        crate::git::add_branch(&repo, &leaf_tree, "keel/k_side/j_leaf", &base).unwrap();
+        crate::git::commit_file(&leaf_tree, "leaf.txt", b"leaf\n");
+        std::fs::write(repo.join("notes.md"), "keep me\n").unwrap();
+        let main_head = crate::git::snapshot(&repo).unwrap().head;
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, repo, target_branch, base_sha, state,
+                    created_at, updated_at
+                 ) VALUES (
+                    'k_old', 'old', '', 'cli', ?1, 'docs/topic', ?2, 'merged',
+                    '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'
+                 )",
+                params![repo.to_str().unwrap(), base],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (
+                    id, title, body, source, repo, target_branch, base_sha, state,
+                    created_at, updated_at
+                 ) VALUES (
+                    'k_side', 'side', '', 'cli', ?1, 'docs/topic', ?2, 'awaiting_merge',
+                    '2026-11-25T00:00:01Z', '2026-11-25T00:00:01Z'
+                 )",
+                params![repo.to_str().unwrap(), base],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs (
+                    id, item_id, title, acceptance, state, depth, ord, branch, base_sha, updated_at
+                 ) VALUES (
+                    'j_leaf', 'k_side', 'leaf', '', 'accepted', 1, 0,
+                    'keel/k_side/j_leaf', ?1, '2026-11-25T00:00:01Z'
+                 )",
+                params![base],
+            )
+            .unwrap();
+        }
+
+        std::fs::write(slot.join("topic.txt"), b"dirty\n").unwrap();
+        merge_waiting(&shared);
+        merge_waiting(&shared);
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let (state_name, updated): (String, String) = conn
+                .query_row(
+                    "SELECT state, updated_at FROM items WHERE id = 'k_side'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(state_name, "awaiting_merge");
+            assert_eq!(updated, "2026-11-25T00:00:01Z");
+            assert_eq!(crate::git::snapshot(&slot).unwrap().branch, "docs/topic");
+            let waits: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM events WHERE item_id = 'k_side' AND kind = 'merge_wait'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(waits, 1);
+            let view = load_board(&conn, &cfg).unwrap();
+            let note = view
+                .items
+                .iter()
+                .find(|item| item.id == "k_side")
+                .and_then(|item| item.note.clone())
+                .unwrap_or_default();
+            assert!(note.contains("is checked out at"), "{note}");
+            assert!(note.contains("k_old"), "{note}");
+            let html = render::board_page(&view);
+            assert!(html.contains("is checked out at"), "{html}");
+        }
+        std::fs::write(slot.join("topic.txt"), &topic_bytes).unwrap();
+
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items SET claim_token = 'held', claim_role = 'resolve' WHERE id = 'k_old'",
+                [],
+            )
+            .unwrap();
+        }
+        merge_waiting(&shared);
+        assert_eq!(crate::git::snapshot(&slot).unwrap().branch, "docs/topic");
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            conn.execute(
+                "UPDATE items SET claim_token = NULL, claim_role = NULL, state = 'merge_conflict'
+                 WHERE id = 'k_old'",
+                [],
+            )
+            .unwrap();
+        }
+        merge_waiting(&shared);
+        assert_eq!(crate::git::snapshot(&slot).unwrap().branch, "docs/topic");
+        {
+            let conn = open(&cfg.db_path).unwrap();
+            let state_name: String = conn
+                .query_row("SELECT state FROM items WHERE id = 'k_side'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(state_name, "awaiting_merge");
+            conn.execute("UPDATE items SET state = 'merged' WHERE id = 'k_old'", [])
+                .unwrap();
+        }
+
+        merge_waiting(&shared);
+        let primary = crate::git::snapshot(&repo).unwrap();
+        assert_eq!(primary.branch, "main");
+        assert_eq!(primary.head, main_head);
+        assert!(primary.porcelain.contains("notes.md"), "{}", primary.porcelain);
+        let released = crate::git::snapshot(&slot).unwrap();
+        assert_eq!(released.branch, "HEAD");
+        assert_eq!(released.head, held);
+        assert_eq!(std::fs::read(slot.join("topic.txt")).unwrap(), topic_bytes);
+        assert!(slot.is_dir());
+        assert_ne!(crate::git::rev_parse(&repo, "docs/topic").unwrap(), held);
+        let conn = open(&cfg.db_path).unwrap();
+        let state_name: String = conn
+            .query_row("SELECT state FROM items WHERE id = 'k_side'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(state_name, "merged");
+        let view = load_board(&conn, &cfg).unwrap();
+        let note = view
+            .items
+            .iter()
+            .find(|item| item.id == "k_side")
+            .and_then(|item| item.note.clone());
+        assert!(note.is_none());
     }
 
     #[test]
