@@ -709,6 +709,10 @@ fn finish_auto(
     // and let a later item cut in front.
     let land = auto_land(&facts.repo, data_dir, work_root, facts)?;
     if let AutoLand::Wait(reason) = &land {
+        // The sweep retries this. The board reads the event; the log line stays.
+        if let Ok(mut conn) = lock_db(db) {
+            let _ = state::note_merge_wait(&mut conn, item_id, reason);
+        }
         return Err(Error::Invalid(reason.clone()));
     }
     if resume_leaves(db, item_id, facts, leaves, branch, worktree)? {
@@ -1364,13 +1368,22 @@ fn ensure_pr_checkout(repo: &Path, worktree: &Path, branch: &str) -> Result<()> 
         }
     }
     if let Some(found) = linked_checkout(repo, worktree)? {
-        if found.branch != branch {
-            return Err(Error::Invalid(format!(
-                "pull request worktree is on {}, not {branch}",
-                found.branch
-            )));
+        if found.branch == branch {
+            return Ok(());
         }
-        return Ok(());
+        // A finished card detaches this slot. Attach it again only when nothing
+        // uncommitted is here, so a later resolve can reuse the directory.
+        if found.branch == "HEAD" {
+            if !pr_checkout_idle(worktree)? {
+                return Err(Error::Invalid("pull request worktree is dirty".into()));
+            }
+            git_ok(worktree, &["checkout", branch])?;
+            return Ok(());
+        }
+        return Err(Error::Invalid(format!(
+            "pull request worktree is on {}, not {branch}",
+            found.branch
+        )));
     }
     if worktree.exists() {
         return Err(Error::Invalid(format!(
@@ -1385,6 +1398,38 @@ fn ensure_pr_checkout(repo: &Path, worktree: &Path, branch: &str) -> Result<()> 
         return Err(Error::Invalid(format!("branch {branch} does not exist")));
     }
     add_existing_branch(repo, worktree, branch)
+}
+
+/// Drop `branch` from a finished card's `pr` slot without deleting the directory
+/// or moving the commit. A different branch, a detached HEAD, an open merge, or
+/// any uncommitted change stays as it is.
+pub(crate) fn detach_idle_pr(repo: &Path, worktree: &Path, branch: &str) -> Result<bool> {
+    check_rev(branch)?;
+    if base_branch(branch) {
+        return Ok(false);
+    }
+    let _lock = lock_common(repo)?;
+    let Some(found) = linked_checkout(repo, worktree)? else {
+        return Ok(false);
+    };
+    if found.branch != branch {
+        return Ok(false);
+    }
+    if !pr_checkout_idle(worktree)? {
+        return Ok(false);
+    }
+    git_ok(worktree, &["checkout", "--detach", &found.head])?;
+    Ok(true)
+}
+
+/// No merge in progress and no uncommitted path, after machine-local noise is restored.
+fn pr_checkout_idle(worktree: &Path) -> Result<bool> {
+    if conflicts_open(worktree)? {
+        return Ok(false);
+    }
+    restore_local_noise(worktree)?;
+    let porcelain = git_text(worktree, &["status", "--porcelain"])?;
+    Ok(porcelain.trim().is_empty())
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -2157,5 +2202,75 @@ mod pr_merge_tests {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&clean_root);
         let _ = std::fs::remove_dir_all(&held);
+    }
+
+    #[test]
+    fn a_finished_pr_slot_releases_the_branch() {
+        let root = scratch();
+        let repo = remote_repo(&root);
+        super::git_ok(&repo, &["checkout", "-b", "feat"]).unwrap();
+        commit_file(&repo, "feat.txt", b"feat\n");
+        super::git_ok(&repo, &["push", "-u", "origin", "feat"]).unwrap();
+        super::git_ok(&repo, &["checkout", "main"]).unwrap();
+        let slot = root.join("worktrees").join("k_done").join("pr");
+        std::fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        super::add_existing_branch(&repo, &slot, "feat").unwrap();
+        let sha = super::rev_parse(&slot, "HEAD").unwrap();
+        let body = std::fs::read(&slot.join("feat.txt")).unwrap();
+
+        assert!(!super::detach_idle_pr(&repo, &repo, "main").unwrap());
+        assert_eq!(snapshot(&repo).unwrap().branch, "main");
+
+        std::fs::write(slot.join("feat.txt"), b"dirty\n").unwrap();
+        assert!(!super::detach_idle_pr(&repo, &slot, "feat").unwrap());
+        assert_eq!(snapshot(&slot).unwrap().branch, "feat");
+        assert_eq!(std::fs::read(&slot.join("feat.txt")).unwrap(), b"dirty\n");
+
+        std::fs::write(&slot.join("feat.txt"), &body).unwrap();
+        std::fs::write(slot.join("extra.txt"), b"extra\n").unwrap();
+        assert!(!super::detach_idle_pr(&repo, &slot, "feat").unwrap());
+        assert_eq!(snapshot(&slot).unwrap().branch, "feat");
+        std::fs::remove_file(slot.join("extra.txt")).unwrap();
+
+        assert!(super::detach_idle_pr(&repo, &slot, "feat").unwrap());
+        assert!(!super::detach_idle_pr(&repo, &slot, "feat").unwrap());
+        let detached = snapshot(&slot).unwrap();
+        assert_eq!(detached.branch, "HEAD");
+        assert_eq!(detached.head, sha);
+        assert_eq!(std::fs::read(&slot.join("feat.txt")).unwrap(), body);
+        assert!(slot.is_dir());
+
+        let other = root.join("other");
+        super::add_existing_branch(&repo, &other, "feat").unwrap();
+        super::remove_worktree(&repo, &other).unwrap();
+
+        let started = begin_pr_merge(&root, &root, "k_done", &repo, "feat").unwrap();
+        assert!(matches!(started, PrMergeStart::Clean { .. }));
+        let again = snapshot(&slot).unwrap();
+        assert_eq!(again.branch, "feat");
+        assert_eq!(again.head, sha);
+        assert_eq!(std::fs::read(&slot.join("feat.txt")).unwrap(), body);
+        assert_eq!(snapshot(&repo).unwrap().branch, "main");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_open_pr_merge_keeps_its_branch() {
+        let root = scratch();
+        let repo = remote_repo(&root);
+        super::git_ok(&repo, &["checkout", "-b", "feat"]).unwrap();
+        commit_file(&repo, "a.txt", b"feat\n");
+        super::git_ok(&repo, &["push", "-u", "origin", "feat"]).unwrap();
+        super::git_ok(&repo, &["checkout", "main"]).unwrap();
+        commit_file(&repo, "a.txt", b"main\n");
+        super::git_ok(&repo, &["push", "origin", "main"]).unwrap();
+        let started = begin_pr_merge(&root, &root, "k_pr", &repo, "feat").unwrap();
+        assert!(matches!(started, PrMergeStart::Conflict));
+        let slot = root.join("worktrees").join("k_pr").join("pr");
+        assert!(!super::detach_idle_pr(&repo, &slot, "feat").unwrap());
+        assert_eq!(snapshot(&slot).unwrap().branch, "feat");
+        let text = std::fs::read_to_string(slot.join("a.txt")).unwrap();
+        assert!(text.contains("<<<<<<<"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

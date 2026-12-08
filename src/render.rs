@@ -193,7 +193,7 @@ pub struct BoardItemView {
     pub ops_note: Option<String>,
     pub link: Option<String>,
     pub reason: Option<String>,
-    /// Why a board card is still in the inbox, while it is being filled or has no repo.
+    /// Inbox fill status, or why an `awaiting_merge` card has not landed.
     pub note: Option<String>,
     /// Tag without a leading `#`. Empty shows nothing.
     pub project: Option<String>,
@@ -2094,6 +2094,40 @@ mod tests {
         assert!(bad.contains("text is empty"), "{bad}");
         assert!(bad.contains("see &lt;b&gt;"), "{bad}");
         assert!(!bad.contains("<details"), "{bad}");
+    }
+
+    #[test]
+    fn awaiting_merge_shows_why_it_is_waiting() {
+        let html = board_page(&BoardView {
+            columns: vec!["awaiting_merge".into()],
+            items: vec![BoardItemView {
+                id: "k_wait".into(),
+                title: "Wait".into(),
+                state: "awaiting_merge".into(),
+                updated_at: "2026-11-25T00:00:00Z".into(),
+                card_url: "http://127.0.0.1:7431/i/k_wait/card".into(),
+                plan_url: None,
+                pr_url: None,
+                jobs: vec![],
+                latest: None,
+                integrate_worktree: None,
+                fixer: None,
+                diff: None,
+                ops_ready: true,
+                ops_note: None,
+                link: None,
+                reason: None,
+                note: Some("target branch feat is checked out at /tmp/held <x>".into()),
+                project: None,
+                question: None,
+                pane_wait: None,
+            }],
+        });
+        assert!(
+            html.contains("target branch feat is checked out at /tmp/held &lt;x&gt;"),
+            "{html}"
+        );
+        assert!(!html.contains("/tmp/held <x>"), "{html}");
     }
 
     #[test]
