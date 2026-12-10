@@ -894,9 +894,20 @@ fn render_plan(
     lines
 }
 
+fn shown_job_count(card: &keel_wire::CardSnap) -> usize {
+    if card.jobs.is_empty() {
+        card.plan_jobs.len()
+    } else {
+        card.jobs.len()
+    }
+}
+
 fn jobs_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Option<usize>) {
     if card.jobs.is_empty() {
-        return (vec![Line::from(Span::styled("no jobs", md::dim()))], None);
+        if card.plan_jobs.is_empty() {
+            return (vec![Line::from(Span::styled("no jobs", md::dim()))], None);
+        }
+        return planned_job_lines(app, card);
     }
     let mut lines = Vec::new();
     let mut cursor = None;
@@ -979,6 +990,42 @@ fn jobs_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Opt
                     lines.extend(indent_lines(diff_lines(&review.stat), 4));
                 }
             }
+        }
+    }
+    (lines, cursor)
+}
+
+/// Plan-review jobs have no database row yet. They are listed, not acted on.
+fn planned_job_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Option<usize>) {
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    for (index, job) in card.plan_jobs.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::from(Span::styled("  · · ·", md::dim())));
+        }
+        if index == app.job_cursor {
+            cursor = Some(lines.len());
+        }
+        let bar = if index == app.job_cursor { "▌ " } else { "  " };
+        let bar_style = if index == app.job_cursor {
+            Style::default().fg(Color::Cyan)
+        } else {
+            md::dim()
+        };
+        let nest = if job.parent_id.is_some() { "  " } else { "" };
+        let mut spans = vec![
+            Span::styled(bar, bar_style),
+            Span::styled(nest, md::dim()),
+            Span::styled(format!("{:<12}", "planned"), md::dim()),
+            Span::styled(format!(" {}  ", job.kind), md::dim()),
+            Span::styled(job.title.clone(), Style::default()),
+        ];
+        if job.container {
+            spans.push(Span::styled("  container", md::dim()));
+        }
+        lines.push(Line::from(spans));
+        if !job.acceptance.trim().is_empty() {
+            lines.extend(indent_lines(md::render(&job.acceptance), 4));
         }
     }
     (lines, cursor)
@@ -1327,7 +1374,29 @@ fn reload(session: &mut Session, app: &mut App) -> Result<()> {
         return Err(Error::Invalid("board frame was not a board".into()));
     };
     apply_board(app, board);
+    // The board frame is only the list. An open card stays on the snapshot
+    // from when it was opened unless its row has moved.
+    let Some(id) = stale_open_card(app) else {
+        return Ok(());
+    };
+    let response = session.call(&keel_wire::Request::Card { id }, Duration::from_secs(5))?;
+    let keel_wire::Response::Card(_) = &response else {
+        return Err(Error::Invalid("card frame was not a card".into()));
+    };
+    apply_frame(app, response);
     Ok(())
+}
+
+/// The loaded card, when the list now shows a different state or time.
+/// Unchanged rows are not fetched again on the one-second poll.
+fn stale_open_card(app: &App) -> Option<String> {
+    let card = app.card.as_ref()?;
+    let row = app.cache.items.iter().find(|item| item.id == card.id)?;
+    if row.state != card.state || row.updated_at != card.updated_at {
+        Some(card.id.clone())
+    } else {
+        None
+    }
 }
 
 fn apply_board(app: &mut App, board: keel_wire::BoardSnap) {
@@ -1490,8 +1559,15 @@ fn apply_frame(app: &mut App, response: keel_wire::Response) {
         keel_wire::Response::Board(board) => apply_board(app, board),
         keel_wire::Response::Card(card) => {
             let changed = app.card.as_ref().is_none_or(|loaded| loaded.id != card.id);
-            if changed {
+            // p/P holds an older revision. A new plan_rev makes that copy stale.
+            let plan_moved = app
+                .card
+                .as_ref()
+                .is_some_and(|loaded| loaded.id == card.id && loaded.plan_rev != card.plan_rev);
+            if changed || plan_moved {
                 app.plan = None;
+            }
+            if changed {
                 app.reviews.clear();
                 app.job_cursor = 0;
                 app.talk_cursor = 0;
@@ -2069,7 +2145,11 @@ impl App {
             return vec![];
         };
         let Some(job) = card.jobs.get(self.job_cursor) else {
-            self.message = "no job selected".into();
+            self.message = if card.jobs.is_empty() && !card.plan_jobs.is_empty() {
+                "this job is only planned".into()
+            } else {
+                "no job selected".into()
+            };
             return vec![];
         };
         if !job.can_fix {
@@ -2087,7 +2167,11 @@ impl App {
             return vec![];
         };
         let Some(job) = card.jobs.get(self.job_cursor) else {
-            self.message = "no job selected".into();
+            self.message = if card.jobs.is_empty() && !card.plan_jobs.is_empty() {
+                "this job is only planned".into()
+            } else {
+                "no job selected".into()
+            };
             return vec![];
         };
         if !job.can_return {
@@ -2217,7 +2301,7 @@ impl App {
     fn card_move(&mut self, delta: isize) -> Vec<Effect> {
         match self.section {
             Section::Jobs => {
-                let len = self.card.as_ref().map(|card| card.jobs.len()).unwrap_or(0);
+                let len = self.card.as_ref().map(shown_job_count).unwrap_or(0);
                 if len == 0 {
                     return vec![];
                 }
@@ -3222,5 +3306,117 @@ mod tests {
             drop_word: Some("drop".into()),
             integrate_worktree: None,
         }
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn an_open_card_is_refetched_only_when_its_row_moves() {
+        let mut app = app(Vec::new());
+        app.cache.items = vec![sample_board_row("k_1", "inbox")];
+        let mut card = sample_card("k_1", "inbox");
+        card.updated_at = "1".into();
+        app.card = Some(card);
+        assert!(stale_open_card(&app).is_none());
+
+        app.cache.items[0].state = "awaiting_plan_review".into();
+        assert_eq!(stale_open_card(&app).as_deref(), Some("k_1"));
+
+        app.cache.items[0].state = "inbox".into();
+        app.cache.items[0].updated_at = "2".into();
+        assert_eq!(stale_open_card(&app).as_deref(), Some("k_1"));
+    }
+
+    #[test]
+    fn a_new_plan_revision_drops_the_older_copy() {
+        let mut app = app(Vec::new());
+        let mut card = sample_card("k_1", "awaiting_plan_review");
+        card.plan_rev = 1;
+        app.card = Some(card.clone());
+        app.plan = Some(keel_wire::PlanSnap {
+            id: "k_1".into(),
+            title: "title".into(),
+            state: "awaiting_plan_review".into(),
+            summary: "first".into(),
+            rev: 1,
+            updated_at: "t".into(),
+            sections: Vec::new(),
+            jobs: Vec::new(),
+            open_points: Vec::new(),
+        });
+        card.summary = "same revision".into();
+        apply_frame(&mut app, keel_wire::Response::Card(card.clone()));
+        assert!(app.plan.is_some());
+        assert_eq!(app.card.as_ref().unwrap().summary, "same revision");
+
+        card.plan_rev = 2;
+        card.summary = "second".into();
+        apply_frame(&mut app, keel_wire::Response::Card(card));
+        assert!(app.plan.is_none());
+        assert_eq!(app.card.as_ref().unwrap().plan_rev, 2);
+    }
+
+    #[test]
+    fn planned_jobs_are_listed_until_approve_creates_rows() {
+        let mut app = app(Vec::new());
+        app.focus = Focus::Card;
+        app.section = Section::Jobs;
+        let mut card = sample_card("k_1", "awaiting_plan_review");
+        card.plan_jobs = vec![
+            keel_wire::PlanJob {
+                id: None,
+                parent_id: None,
+                title: "Walk".into(),
+                acceptance: "listed".into(),
+                kind: "code".into(),
+                container: true,
+            },
+            keel_wire::PlanJob {
+                id: None,
+                parent_id: Some("box".into()),
+                title: "Read the log".into(),
+                acceptance: String::new(),
+                kind: "findings".into(),
+                container: false,
+            },
+        ];
+        app.card = Some(card.clone());
+        let (lines, cursor) = jobs_lines(&app, &card);
+        let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("planned"), "{text}");
+        assert!(text.contains("Walk"), "{text}");
+        assert!(text.contains("listed"), "{text}");
+        assert!(text.contains("findings"), "{text}");
+        assert!(text.contains("container"), "{text}");
+        assert!(!text.contains("a accept"), "{text}");
+        assert_eq!(cursor, Some(0));
+
+        app.on_key(Key::Char('j'));
+        assert_eq!(app.job_cursor, 1);
+        assert!(app.on_key(Key::Char('F')).is_empty());
+        assert_eq!(app.message, "this job is only planned");
+        assert!(app.on_key(Key::Char('b')).is_empty());
+        assert_eq!(app.message, "this job is only planned");
+
+        card.jobs = vec![keel_wire::JobRow {
+            id: "j_1".into(),
+            title: "Walk".into(),
+            state: "queued".into(),
+            kind: "code".into(),
+            parent_id: None,
+            container: false,
+            outcome: None,
+            failure: None,
+            can_accept: false,
+            can_fix: false,
+            can_return: false,
+            has_review: false,
+        }];
+        let (lines, _) = jobs_lines(&app, &card);
+        let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("queued"), "{text}");
+        assert!(!text.contains("planned"), "{text}");
     }
 }
