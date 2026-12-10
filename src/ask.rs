@@ -310,9 +310,19 @@ pub(crate) fn tui_view(question: &Value) -> TuiAsk {
             options: Vec::new(),
         };
     };
-    if parts.len() != 1 {
+    let multi = parts
+        .first()
+        .and_then(|part| part.get("multi"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if parts.len() != 1 || multi {
+        let text = if parts.len() == 1 {
+            "Answer on the card.".into()
+        } else {
+            format!("{} questions. Answer on the card.", parts.len())
+        };
         return TuiAsk {
-            text: format!("{} questions. Answer on the card.", parts.len()),
+            text,
             options: Vec::new(),
         };
     }

@@ -132,7 +132,12 @@ pub fn write_request_with<S: Write>(
 }
 
 pub fn read_request<S: Read>(stream: &mut S) -> Result<Request> {
-    let (head, prefetched) = read_head(stream)?;
+    read_request_prefixed(stream, &[])
+}
+
+/// `prefix` was already read, usually so the caller could look at the first four bytes.
+pub fn read_request_prefixed<S: Read>(stream: &mut S, prefix: &[u8]) -> Result<Request> {
+    let (head, prefetched) = read_head_from(stream, prefix.to_vec())?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
@@ -249,7 +254,10 @@ pub fn read_response<S: Read>(stream: &mut S) -> Result<Response> {
 }
 
 fn read_head<S: Read>(stream: &mut S) -> Result<(String, Vec<u8>)> {
-    let mut buf = Vec::new();
+    read_head_from(stream, Vec::new())
+}
+
+fn read_head_from<S: Read>(stream: &mut S, mut buf: Vec<u8>) -> Result<(String, Vec<u8>)> {
     let mut tmp = [0u8; 1024];
     loop {
         if buf.len() > HEADER_MAX {
