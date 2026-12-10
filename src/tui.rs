@@ -252,7 +252,13 @@ struct App {
     others: Vec<String>,
     notes: String,
     pending_job: Option<String>,
+    list_width: u16,
 }
+
+const LIST_WIDTH: u16 = 36;
+const LIST_MIN: u16 = 20;
+const LIST_MAX: u16 = 80;
+const CARD_MIN: u16 = 24;
 
 pub fn run(config: &Config) -> Result<()> {
     if !io::stdout().is_terminal() {
@@ -323,7 +329,10 @@ fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .split(area);
     if area.width >= 80 {
-        let split = Layout::horizontal([Constraint::Length(36), Constraint::Min(20)]).split(chunks[0]);
+        let list_width = list_pane_width(app.list_width, area.width);
+        let split =
+            Layout::horizontal([Constraint::Length(list_width), Constraint::Min(CARD_MIN)])
+                .split(chunks[0]);
         draw_list(frame, app, split[0]);
         draw_card(frame, app, split[1]);
     } else {
@@ -341,6 +350,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
         Paragraph::new(status_line(app, chunks[2].width as usize)),
         chunks[2],
     );
+}
+
+fn list_pane_width(wanted: u16, total: u16) -> u16 {
+    let room = total.saturating_sub(CARD_MIN);
+    wanted.clamp(LIST_MIN, LIST_MAX).min(room.max(LIST_MIN))
 }
 
 fn chrome(title: Line<'static>, focused: bool) -> Block<'static> {
@@ -1244,7 +1258,9 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
         (Mode::Help, _, _) => "esc closes",
         (Mode::Edit(_), _, _) => "ctrl-s  esc",
         (Mode::MergeArmed, _, _) => "M confirms   anything else cancels",
-        (Mode::Normal, Focus::List, _) => "j/k  enter card  i file  f filter  a act  ? help  q quit",
+        (Mode::Normal, Focus::List, _) => {
+            "j/k  < > width  enter card  i file  f filter  a act  ? help  q quit"
+        }
         (Mode::Normal, Focus::Card, Section::Jobs) => "[ ] section  j/k job  a accept  F fix  b return  esc list",
         (Mode::Normal, Focus::Card, Section::Talk) => "[ ] section  j/k  space  s send  c compose  n comment",
         (Mode::Normal, Focus::Card, Section::Plan) => "[ ] section  j/k  p older  P current  n comment",
@@ -1283,6 +1299,7 @@ list
   y n A   permit
   1-9     one question
   r       refresh
+  < >     list width, also left and right on the list
   tab     card
 
 card
@@ -1533,7 +1550,14 @@ impl App {
             others: Vec::new(),
             notes: String::new(),
             pending_job: None,
+            list_width: LIST_WIDTH,
         }
+    }
+
+    fn resize_list(&mut self, delta: i16) {
+        let next = (self.list_width as i16 + delta).clamp(LIST_MIN as i16, LIST_MAX as i16);
+        self.list_width = next as u16;
+        self.message = format!("list width {}", self.list_width);
     }
 
     fn mode_allows_poll(&self) -> bool {
@@ -1568,6 +1592,14 @@ impl App {
             }
             Key::Down | Key::Char('j') => {
                 self.move_by(1);
+                vec![]
+            }
+            Key::Left | Key::Char('<') => {
+                self.resize_list(-4);
+                vec![]
+            }
+            Key::Right | Key::Char('>') => {
+                self.resize_list(4);
                 vec![]
             }
             Key::Char('q') => vec![Effect::Quit],
@@ -1616,6 +1648,14 @@ impl App {
             Key::Char('r') => vec![Effect::Refresh],
             Key::Char('?') => {
                 self.mode = Mode::Help;
+                vec![]
+            }
+            Key::Char('<') => {
+                self.resize_list(-4);
+                vec![]
+            }
+            Key::Char('>') => {
+                self.resize_list(4);
                 vec![]
             }
             Key::Char('[') | Key::Left => {
@@ -3109,6 +3149,27 @@ mod tests {
             repo_open: false,
             comment_open: true,
         }
+    }
+
+    #[test]
+    fn angle_brackets_resize_the_list_and_do_nothing_else() {
+        let mut app = App::new();
+        assert_eq!(app.list_width, LIST_WIDTH);
+        assert!(app.on_key(Key::Char('<')).is_empty());
+        assert_eq!(app.list_width, LIST_WIDTH - 4);
+        assert!(app.message.starts_with("list width "));
+        app.focus = Focus::Card;
+        assert!(app.on_key(Key::Char('>')).is_empty());
+        assert_eq!(app.list_width, LIST_WIDTH);
+        app.focus = Focus::List;
+        app.list_width = LIST_MIN;
+        app.on_key(Key::Left);
+        assert_eq!(app.list_width, LIST_MIN);
+        app.list_width = LIST_MAX;
+        app.on_key(Key::Right);
+        assert_eq!(app.list_width, LIST_MAX);
+        assert_eq!(list_pane_width(60, 80), 56);
+        assert_eq!(list_pane_width(36, 120), 36);
     }
 
     #[test]
