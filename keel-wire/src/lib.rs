@@ -1,0 +1,552 @@
+//! Versioned postcard frames for the board session.
+//!
+//! The header is 16 bytes. The payload is one postcard enum, chosen by the tag.
+//! Variant order is the schema. Append a variant. Do not reorder one, and do not
+//! insert a field in front of another. Either change bumps `VERSION`.
+//! Both ends of a session link this crate. The daemon does not live here.
+
+use std::io::{Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+pub const MAGIC: &[u8; 4] = b"KEEL";
+/// `1` was the list session (`Approve` carried a sha, and `Done` was index 2).
+/// `2` is the board schema. Variant order matches the board, so the byte moved.
+pub const VERSION: u8 = 2;
+pub const HEADER_LEN: usize = 16;
+/// Same cap as the HTTP body: a 256 KiB plan, the JSON-escape allowance, and the header slack.
+pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
+
+pub const TAG_REQUEST: u8 = 1;
+pub const TAG_RESPONSE: u8 = 2;
+pub const TAG_ERROR: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetKind {
+    Item,
+    Job,
+}
+
+/// Recipient object. Field order matches `teams::ReplyTarget`, minus nothing:
+/// kind, chat, team, channel, message, sender id, sender name, sender kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyTo {
+    pub kind: String,
+    pub chat_id: Option<String>,
+    pub team_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub message_id: Option<String>,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub sender_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Section {
+    pub heading: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Point {
+    pub id: String,
+    pub text: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Labeled {
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub who: String,
+    pub text: String,
+    pub dim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub recipient: String,
+    pub text: String,
+    pub state: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskOption {
+    pub label: String,
+    pub description: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskPart {
+    pub header: String,
+    pub body: String,
+    pub multi: bool,
+    pub options: Vec<AskOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    pub parts: Vec<AskPart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanJob {
+    pub id: Option<String>,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub acceptance: String,
+    pub kind: String,
+    pub container: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRow {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub kind: String,
+    pub parent_id: Option<String>,
+    pub container: bool,
+    pub outcome: Option<String>,
+    pub failure: Option<String>,
+    pub can_accept: bool,
+    pub can_fix: bool,
+    pub can_return: bool,
+    pub has_review: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardRow {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub updated_at: String,
+    pub project: Option<String>,
+    pub latest: Option<String>,
+    pub note: Option<String>,
+    pub reason: Option<String>,
+    pub pr_url: Option<String>,
+    pub link: Option<String>,
+    pub fixer_passes: Option<i64>,
+    pub fixer_cap: Option<i64>,
+    pub ops_ready: bool,
+    pub ops_note: Option<String>,
+    pub diff_excerpt: Option<String>,
+    pub jobs: Vec<JobRow>,
+    pub has_question: bool,
+    pub pane_wait: Option<String>,
+    pub drop_word: Option<String>,
+    pub integrate_worktree: Option<String>,
+}
+
+/// A waiting claim. An item mark stamps its row. A job mark is its own row.
+/// `item_id` is the parent card for a job, and absent for an item lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermitMark {
+    pub kind: TargetKind,
+    pub id: String,
+    pub item_id: Option<String>,
+    /// `permission`, `question`, `ask`, or whatever the lease kind is.
+    pub permit_kind: String,
+    pub text: String,
+    /// Digit labels. Empty when the question is not a one-part shortcut.
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackRow {
+    pub job_id: String,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardSnap {
+    pub items: Vec<BoardRow>,
+    pub permits: Vec<PermitMark>,
+    pub plan_review: Vec<String>,
+    pub feedback: Vec<FeedbackRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSnap {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub project: Option<String>,
+    pub source: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub repo: Option<String>,
+    pub target_branch: Option<String>,
+    pub kind: String,
+    pub link: Option<String>,
+    pub drop_reason: Option<String>,
+    pub drop_word: Option<String>,
+    pub fixer: Option<String>,
+    pub pr_url: Option<String>,
+    pub failures: Vec<Labeled>,
+    pub results: Vec<Labeled>,
+    pub file_note: Option<String>,
+    pub integrate_worktree: Option<String>,
+    pub body: String,
+    pub has_plan: bool,
+    pub summary: String,
+    pub sections: Vec<Section>,
+    pub open_points: Vec<Point>,
+    pub plan_rev: i64,
+    pub plan_jobs: Vec<PlanJob>,
+    pub jobs: Vec<JobRow>,
+    pub ask: Option<Ask>,
+    pub pane_wait: Option<String>,
+    pub turns: Vec<Turn>,
+    pub messages: Vec<Message>,
+    pub teams_on: bool,
+    pub can_compose: bool,
+    pub diff: Option<String>,
+    pub ops_ready: bool,
+    pub ops_note: Option<String>,
+    pub repo_open: bool,
+    pub comment_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSnap {
+    pub id: String,
+    pub title: String,
+    pub state: String,
+    pub summary: String,
+    pub rev: i64,
+    pub updated_at: String,
+    pub sections: Vec<Section>,
+    pub jobs: Vec<PlanJob>,
+    pub open_points: Vec<Point>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewSnap {
+    pub item_id: String,
+    pub job_id: String,
+    pub verdict: String,
+    pub summary: String,
+    pub findings: String,
+    pub residual: String,
+    pub base: String,
+    pub head: String,
+    pub stat: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    Ping,
+    Board,
+    Card { id: String },
+    Plan { id: String, rev: Option<u32> },
+    Review { item_id: String, job_id: String },
+    Inbox { text: String },
+    Note { id: String, text: String },
+    /// No sha. The daemon pins the branch tip, or `"-"` for an ops plan.
+    Approve { id: String },
+    Apply { id: String },
+    Reject { id: String, text: String },
+    Drop { id: String, word: String },
+    Repo { id: String, repo: String, branch: String },
+    ResolvePr { id: String },
+    Merge { id: String },
+    Accept { item_id: String, job_id: String },
+    Fix { item_id: String, job_id: String },
+    Return { item_id: String, job_id: String, text: String },
+    Send { item_id: String, message_id: String, text: String },
+    Discard { item_id: String, message_id: String },
+    Compose { id: String, text: String, to: Option<ReplyTo> },
+    Answer {
+        kind: TargetKind,
+        id: String,
+        picks: Vec<Vec<String>>,
+        others: Vec<String>,
+        notes: String,
+    },
+    Permit { kind: TargetKind, id: String, choice: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Response {
+    Pong,
+    Board(BoardSnap),
+    Card(CardSnap),
+    Plan(PlanSnap),
+    Review(ReviewSnap),
+    Done { id: String, state: String, detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProtoError {
+    Decode(String),
+    UnknownVersion(u8),
+    UnknownTag(u8),
+    TooLarge(u32),
+    Failed { status: u16, message: String },
+}
+
+impl ProtoError {
+    pub fn message(&self) -> String {
+        match self {
+            ProtoError::Decode(message) => format!("frame did not decode: {message}"),
+            ProtoError::UnknownVersion(version) => format!("frame version {version} is not {VERSION}"),
+            ProtoError::UnknownTag(tag) => format!("frame tag {tag} is not a request"),
+            ProtoError::TooLarge(len) => format!("frame is {len} bytes"),
+            ProtoError::Failed { message, .. } => message.clone(),
+        }
+    }
+}
+
+pub fn decode_response(bytes: &[u8]) -> Result<Response, String> {
+    postcard::from_bytes(bytes).map_err(|err| err.to_string())
+}
+
+pub fn decode_error(bytes: &[u8]) -> Result<ProtoError, String> {
+    postcard::from_bytes(bytes).map_err(|err| err.to_string())
+}
+
+pub fn request_name(request: &Request) -> &'static str {
+    match request {
+        Request::Ping => "Ping",
+        Request::Board => "Board",
+        Request::Card { .. } => "Card",
+        Request::Plan { .. } => "Plan",
+        Request::Review { .. } => "Review",
+        Request::Inbox { .. } => "Inbox",
+        Request::Note { .. } => "Note",
+        Request::Approve { .. } => "Approve",
+        Request::Apply { .. } => "Apply",
+        Request::Reject { .. } => "Reject",
+        Request::Drop { .. } => "Drop",
+        Request::Repo { .. } => "Repo",
+        Request::ResolvePr { .. } => "ResolvePr",
+        Request::Merge { .. } => "Merge",
+        Request::Accept { .. } => "Accept",
+        Request::Fix { .. } => "Fix",
+        Request::Return { .. } => "Return",
+        Request::Send { .. } => "Send",
+        Request::Discard { .. } => "Discard",
+        Request::Compose { .. } => "Compose",
+        Request::Answer { .. } => "Answer",
+        Request::Permit { .. } => "Permit",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub version: u8,
+    pub tag: u8,
+    pub corr: u32,
+    pub len: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HeaderError {
+    Short,
+    BadMagic,
+    UnknownVersion(u8),
+    TooLarge(u32),
+}
+
+pub fn parse_header(bytes: &[u8; HEADER_LEN]) -> Result<Header, HeaderError> {
+    if &bytes[0..4] != MAGIC {
+        return Err(HeaderError::BadMagic);
+    }
+    let version = bytes[4];
+    if version != VERSION {
+        return Err(HeaderError::UnknownVersion(version));
+    }
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    if len as usize > FRAME_MAX {
+        return Err(HeaderError::TooLarge(len));
+    }
+    Ok(Header {
+        version,
+        tag: bytes[5],
+        corr: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        len,
+    })
+}
+
+pub fn write_message<W: Write, T: Serialize>(
+    writer: &mut W,
+    tag: u8,
+    corr: u32,
+    value: &T,
+) -> std::io::Result<()> {
+    let payload = postcard::to_allocvec(value).map_err(|err| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+    })?;
+    if payload.len() > FRAME_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame is too large",
+        ));
+    }
+    let mut header = [0u8; HEADER_LEN];
+    header[0..4].copy_from_slice(MAGIC);
+    header[4] = VERSION;
+    header[5] = tag;
+    header[8..12].copy_from_slice(&corr.to_le_bytes());
+    header[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    writer.write_all(&header)?;
+    writer.write_all(&payload)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Read one header and its payload. `prefix` was already taken off the socket.
+pub fn read_raw<R: Read>(
+    reader: &mut R,
+    mut prefix: Option<Vec<u8>>,
+) -> Result<(Header, Vec<u8>), ReadError> {
+    let mut header_bytes = [0u8; HEADER_LEN];
+    let mut filled = 0;
+    if let Some(bytes) = prefix.take() {
+        if bytes.len() > HEADER_LEN {
+            return Err(ReadError::BadMagic);
+        }
+        header_bytes[..bytes.len()].copy_from_slice(&bytes);
+        filled = bytes.len();
+    }
+    if filled < HEADER_LEN {
+        reader
+            .read_exact(&mut header_bytes[filled..])
+            .map_err(ReadError::Io)?;
+    }
+    let header = parse_header(&header_bytes)?;
+    let mut payload = vec![0u8; header.len as usize];
+    if header.len > 0 {
+        reader.read_exact(&mut payload).map_err(ReadError::Io)?;
+    }
+    Ok((header, payload))
+}
+
+/// Read one frame and decode the payload as `T`.
+pub fn read_message<R: Read, T: for<'de> Deserialize<'de>>(
+    reader: &mut R,
+    prefix: Option<Vec<u8>>,
+) -> Result<(Header, T), ReadError> {
+    let (header, payload) = read_raw(reader, prefix)?;
+    let value = postcard::from_bytes(&payload).map_err(|err| ReadError::Decode(err.to_string()))?;
+    Ok((header, value))
+}
+
+#[derive(Debug)]
+pub enum ReadError {
+    Io(std::io::Error),
+    BadMagic,
+    UnknownVersion(u8),
+    TooLarge(u32),
+    Decode(String),
+}
+
+impl From<HeaderError> for ReadError {
+    fn from(err: HeaderError) -> Self {
+        match err {
+            HeaderError::Short => ReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short header",
+            )),
+            HeaderError::BadMagic => ReadError::BadMagic,
+            HeaderError::UnknownVersion(version) => ReadError::UnknownVersion(version),
+            HeaderError::TooLarge(len) => ReadError::TooLarge(len),
+        }
+    }
+}
+
+impl PartialEq for ReadError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ReadError::BadMagic, ReadError::BadMagic) => true,
+            (ReadError::UnknownVersion(a), ReadError::UnknownVersion(b)) => a == b,
+            (ReadError::TooLarge(a), ReadError::TooLarge(b)) => a == b,
+            (ReadError::Decode(a), ReadError::Decode(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_and_pong_are_the_zero_variant() {
+        let ping = postcard::to_allocvec(&Request::Ping).unwrap();
+        let pong = postcard::to_allocvec(&Response::Pong).unwrap();
+        assert_eq!(ping, [0]);
+        assert_eq!(pong, [0]);
+    }
+
+    #[test]
+    fn done_lays_out_id_state_then_detail() {
+        let done = Response::Done {
+            id: "i".into(),
+            state: "s".into(),
+            detail: "d".into(),
+        };
+        let bytes = postcard::to_allocvec(&done).unwrap();
+        // Pong, Board, Card, Plan, Review, then Done.
+        assert_eq!(bytes[0], 5);
+        let back: Response = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, done);
+    }
+
+    #[test]
+    fn an_empty_board_is_the_variant_then_two_empty_lists() {
+        let board = Response::Board(BoardSnap {
+            items: Vec::new(),
+            permits: Vec::new(),
+            plan_review: Vec::new(),
+            feedback: Vec::new(),
+        });
+        assert_eq!(postcard::to_allocvec(&board).unwrap(), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_header_rejects_a_bad_magic_a_new_version_and_a_huge_length() {
+        let mut short = [0u8; HEADER_LEN];
+        short[0..4].copy_from_slice(b"GET ");
+        assert_eq!(parse_header(&short), Err(HeaderError::BadMagic));
+        let mut version = [0u8; HEADER_LEN];
+        version[0..4].copy_from_slice(MAGIC);
+        version[4] = 9;
+        assert_eq!(parse_header(&version), Err(HeaderError::UnknownVersion(9)));
+        let mut huge = [0u8; HEADER_LEN];
+        huge[0..4].copy_from_slice(MAGIC);
+        huge[4] = VERSION;
+        huge[12..16].copy_from_slice(&((FRAME_MAX as u32).saturating_add(1)).to_le_bytes());
+        assert!(matches!(parse_header(&huge), Err(HeaderError::TooLarge(_))));
+    }
+
+    #[test]
+    fn a_round_trip_keeps_the_correlation_and_does_not_allocate_past_the_cap() {
+        let note = Request::Note {
+            id: "k_1".into(),
+            text: "line".into(),
+        };
+        let mut buf = Vec::new();
+        write_message(&mut buf, TAG_REQUEST, 7, &note).unwrap();
+        assert_eq!(&buf[0..4], MAGIC);
+        let (header, back): (Header, Request) = read_message(&mut buf.as_slice(), None).unwrap();
+        assert_eq!(header.corr, 7);
+        assert_eq!(header.tag, TAG_REQUEST);
+        assert_eq!(back, note);
+        let mut huge = [0u8; HEADER_LEN];
+        huge[0..4].copy_from_slice(MAGIC);
+        huge[4] = VERSION;
+        huge[12..16].copy_from_slice(&((FRAME_MAX as u32).saturating_add(1)).to_le_bytes());
+        let err = read_message::<_, Request>(&mut huge.as_slice(), None).unwrap_err();
+        assert_eq!(err, ReadError::TooLarge((FRAME_MAX as u32).saturating_add(1)));
+    }
+}

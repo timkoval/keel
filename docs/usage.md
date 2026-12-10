@@ -20,21 +20,29 @@ keel open --board
 
 `keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port. Serve forwards the whole port, so the only writes on it are the board's comment, approve, apply, reject, inbox, and reply forms.
 
-`keel tui` is the action list over the socket. It is not a second queue.
+`keel tui` is the board in the terminal. The list is on the left and the card is on the right. It uses the same socket as the other commands. It does not open the database, and it does not open a browser. The web board is still there.
+
+The card has five sections: facts, plan, jobs, talk, and rest. Talk is the thread: comments to the agent, the agent's turns, and Teams messages. Rest is what is left after the plan: the original description, an ops note, and the diff. `?` lists the keys. A prompt appears at the bottom only while a key is asking for text. Ctrl-S sends that text.
 
 | Key | Action |
 |---|---|
-| `j` / `k` or arrows | Move |
+| `j` / `k` or arrows | Move in the list, or scroll the card |
+| Enter, `o`, or Tab | Open the card in the right pane |
+| `f` | Cycle the list: all, plan review, feedback |
+| `i` | File a card |
 | `r` | Refresh |
-| `o` | Open the card in a browser |
-| `n` | Note on the selected item, unless a permit is waiting |
-| `a`, then the base SHA, then Enter | Approve the plan |
+| `a` | Approve the plan, or apply a ready dry-run. No SHA is typed |
+| `x` | Reject a dry-run |
+| `d` | Drop. The prompt shows the word |
+| `n` | On the list, answer a permit. On the card, comment |
 | `y` / `n` / `A` | Answer a waiting permit: once, deny, or always for this claim |
 | `1`–`9` | Pick a numbered question |
-| `m`, then `M` | Merge the selected item locally. The daemon opens the pull request |
+| `c` | New Teams message, when the card has a recipient |
+| `s` / `D` | Send or discard the draft under the cursor |
+| `m`, then `M` | Merge locally. This key does not push. The daemon still opens the pull request |
 | `q` | Quit |
 
-Esc cancels a note or an approval. Any key other than `M` cancels an armed merge.
+Esc leaves the card for the list, or cancels the prompt. Any key other than `M` cancels an armed merge.
 
 ## Add an item
 

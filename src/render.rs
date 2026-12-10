@@ -919,7 +919,7 @@ pub(crate) fn review_has_risk(json: &str) -> bool {
     )
 }
 
-fn finding_lines(stored: &Value) -> Vec<String> {
+pub(crate) fn finding_lines(stored: &Value) -> Vec<String> {
     match stored.get("findings") {
         Some(Value::String(text)) if !text.is_empty() => vec![text.clone()],
         Some(Value::Array(items)) => items.iter().filter_map(finding_text).collect(),
@@ -944,7 +944,7 @@ fn finding_text(value: &Value) -> Option<String> {
     None
 }
 
-fn residual_text(stored: &Value) -> String {
+pub(crate) fn residual_text(stored: &Value) -> String {
     for key in ["residual_risk", "residual"] {
         if let Some(text) = stored.get(key).and_then(Value::as_str) {
             return text.to_string();
@@ -1000,8 +1000,8 @@ pub fn board_page(board: &BoardView) -> String {
 pub fn board_page_with(board: &BoardView, form: &InboxForm) -> String {
     let mut order: Vec<usize> = (0..board.items.len()).collect();
     order.sort_by(|&left, &right| {
-        attention_rank(&board.items[left])
-            .cmp(&attention_rank(&board.items[right]))
+        attention_rank(item_facts(&board.items[left]))
+            .cmp(&attention_rank(item_facts(&board.items[right])))
             .then_with(|| {
                 board.items[right]
                     .updated_at
@@ -1097,28 +1097,45 @@ fn inbox_form_html(form: &InboxForm) -> String {
     out
 }
 
+/// The four facts the board page and the TUI both have. The rank is not reimplemented.
+pub(crate) struct RankFacts<'a> {
+    pub state: &'a str,
+    pub has_question: bool,
+    pub has_pane_wait: bool,
+    pub job_waiting_accept: bool,
+}
+
+fn item_facts(item: &BoardItemView) -> RankFacts<'_> {
+    RankFacts {
+        state: &item.state,
+        has_question: item.question.is_some(),
+        has_pane_wait: item.pane_wait.is_some(),
+        job_waiting_accept: item.jobs.iter().any(|job| job.accept_path.is_some()),
+    }
+}
+
 /// Lower comes first. Waiting on a person outranks a card that is only moving.
 /// Finished and dropped rows stay at the bottom. The exact state is not a column.
-fn attention_rank(item: &BoardItemView) -> u8 {
-    if item.state == "merge_conflict" {
+pub(crate) fn attention_rank(facts: RankFacts<'_>) -> u8 {
+    if facts.state == "merge_conflict" {
         return 0;
     }
-    if item.question.is_some() || item.pane_wait.is_some() {
+    if facts.has_question || facts.has_pane_wait {
         return 1;
     }
-    if item.state == "awaiting_plan_review" {
+    if facts.state == "awaiting_plan_review" {
         return 2;
     }
-    if item.state == "awaiting_approval" {
+    if facts.state == "awaiting_approval" {
         return 3;
     }
-    if item.jobs.iter().any(|job| job.accept_path.is_some()) {
+    if facts.job_waiting_accept {
         return 4;
     }
-    if item.state == "merged" || item.state == "done" {
+    if facts.state == "merged" || facts.state == "done" {
         return 6;
     }
-    if item.state == "dropped" {
+    if facts.state == "dropped" {
         return 7;
     }
     5
@@ -1129,7 +1146,7 @@ fn row_class(item: &BoardItemView) -> &'static str {
         "card bad"
     } else if item.state == "merged" || item.state == "done" || item.state == "dropped" {
         "card dim"
-    } else if attention_rank(item) < 5 {
+    } else if attention_rank(item_facts(item)) < 5 {
         "card wait"
     } else {
         "card"
@@ -1137,7 +1154,7 @@ fn row_class(item: &BoardItemView) -> &'static str {
 }
 
 /// One word for where the card is. Dropped has no stop. The exact state stays beside it.
-fn stop_name(state: &str) -> Option<&'static str> {
+pub(crate) fn stop_name(state: &str) -> Option<&'static str> {
     match state {
         "inbox" => Some("inbox"),
         "planning" | "awaiting_plan_review" | "revision_requested" | "revising" => Some("plan"),

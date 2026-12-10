@@ -273,7 +273,24 @@ fn handle_unix(mut stream: UnixStream, shared: Arc<Shared>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let req = match http::read_request(&mut stream) {
+    let mut magic = [0u8; 4];
+    let read = match stream.read(&mut magic) {
+        Ok(0) => return,
+        Ok(n) => n,
+        Err(err) if quiet_io(&err) => return,
+        Err(err) => {
+            let _ = http::write_response(&mut stream, &http::error_response(400, &err.into()));
+            return;
+        }
+    };
+    if read < 4 && stream.read_exact(&mut magic[read..]).is_err() {
+        return;
+    }
+    if &magic == keel_wire::MAGIC {
+        frame_session(stream, shared, magic);
+        return;
+    }
+    let req = match http::read_request_prefixed(&mut stream, &magic) {
         Ok(req) => req,
         Err(err) if quiet(&err) => return,
         Err(err) => {
@@ -283,6 +300,462 @@ fn handle_unix(mut stream: UnixStream, shared: Arc<Shared>) {
     };
     let response = route_unix(&req, &shared);
     let _ = http::write_response(&mut stream, &response);
+}
+
+fn quiet_io(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+/// One long-lived postcard session. The four magic bytes are already in `magic`.
+fn frame_session(mut stream: UnixStream, shared: Arc<Shared>, magic: [u8; 4]) {
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut prefix = Some(magic.to_vec());
+    loop {
+        let (header, request): (keel_wire::Header, keel_wire::Request) =
+            match keel_wire::read_message(&mut stream, prefix.take()) {
+                Ok(frame) => frame,
+                Err(keel_wire::ReadError::Io(err)) if quiet_io(&err) => return,
+                Err(keel_wire::ReadError::UnknownVersion(version)) => {
+                    reject_frame(&shared, &format!("version {version}"));
+                    return;
+                }
+                Err(keel_wire::ReadError::TooLarge(len)) => {
+                    reject_frame(&shared, &format!("length {len}"));
+                    return;
+                }
+                Err(keel_wire::ReadError::BadMagic) => {
+                    reject_frame(&shared, "bad magic");
+                    return;
+                }
+                Err(keel_wire::ReadError::Decode(message)) => {
+                    let err = keel_wire::ProtoError::Decode(message);
+                    if write_error(&mut stream, 0, &err).is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Err(keel_wire::ReadError::Io(err)) => {
+                    reject_frame(&shared, &err.to_string());
+                    return;
+                }
+            };
+        if std::env::var_os("KEEL_FRAME_TRACE").is_some() {
+            reject_frame(
+                &shared,
+                &format!(
+                    "trace {} len={} corr={}",
+                    keel_wire::request_name(&request),
+                    header.len,
+                    header.corr
+                ),
+            );
+        }
+        if header.tag != keel_wire::TAG_REQUEST {
+            let err = keel_wire::ProtoError::UnknownTag(header.tag);
+            if write_error(&mut stream, header.corr, &err).is_err() {
+                return;
+            }
+            continue;
+        }
+        match handle_frame(&shared, &request) {
+            Ok(response) => {
+                if keel_wire::write_message(
+                    &mut stream,
+                    keel_wire::TAG_RESPONSE,
+                    header.corr,
+                    &response,
+                )
+                .is_err()
+                {
+                    return;
+                }
+            }
+            Err(err) => {
+                if write_error(&mut stream, header.corr, &err).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn write_error(stream: &mut UnixStream, corr: u32, err: &keel_wire::ProtoError) -> std::io::Result<()> {
+    keel_wire::write_message(stream, keel_wire::TAG_ERROR, corr, err)
+}
+
+fn reject_frame(shared: &Shared, reason: &str) {
+    let logs = shared.config.data_dir.join("logs");
+    let _ = fs::create_dir_all(&logs);
+    append_log(&logs.join("daemon.log"), &format!("frame rejected {reason}"));
+}
+
+fn handle_frame(
+    shared: &Arc<Shared>,
+    request: &keel_wire::Request,
+) -> std::result::Result<keel_wire::Response, keel_wire::ProtoError> {
+    let done = match request {
+        keel_wire::Request::Ping => return Ok(keel_wire::Response::Pong),
+        keel_wire::Request::Board => return board_frame(shared),
+        keel_wire::Request::Card { id } => {
+            require_frame_id(id)?;
+            return card_frame(shared, id);
+        }
+        keel_wire::Request::Plan { id, rev } => {
+            require_frame_id(id)?;
+            return plan_frame(shared, id, *rev);
+        }
+        keel_wire::Request::Review { item_id, job_id } => {
+            require_frame_id(item_id)?;
+            require_frame_id(job_id)?;
+            return review_frame(shared, item_id, job_id);
+        }
+        keel_wire::Request::Inbox { text } => act_inbox(shared, text),
+        keel_wire::Request::Note { id, text } => {
+            require_frame_id(id)?;
+            act_note(shared, id, text)
+        }
+        keel_wire::Request::Approve { id } => {
+            require_frame_id(id)?;
+            act_approve(shared, id)
+        }
+        keel_wire::Request::Apply { id } => {
+            require_frame_id(id)?;
+            act_apply(shared, id)
+        }
+        keel_wire::Request::Reject { id, text } => {
+            require_frame_id(id)?;
+            act_reject(shared, id, text)
+        }
+        keel_wire::Request::Drop { id, word } => {
+            require_frame_id(id)?;
+            act_drop(shared, id, word)
+        }
+        keel_wire::Request::Repo { id, repo, branch } => {
+            require_frame_id(id)?;
+            act_repo(shared, id, repo, branch)
+        }
+        keel_wire::Request::ResolvePr { id } => {
+            require_frame_id(id)?;
+            act_resolve_pr(shared, id)
+        }
+        keel_wire::Request::Merge { id } => {
+            require_frame_id(id)?;
+            act_merge(shared, id)
+        }
+        keel_wire::Request::Accept { item_id, job_id } => {
+            require_frame_id(item_id)?;
+            require_frame_id(job_id)?;
+            act_accept(shared, item_id, job_id)
+        }
+        keel_wire::Request::Fix { item_id, job_id } => {
+            require_frame_id(item_id)?;
+            require_frame_id(job_id)?;
+            act_fix(shared, item_id, job_id)
+        }
+        keel_wire::Request::Return {
+            item_id,
+            job_id,
+            text,
+        } => {
+            require_frame_id(item_id)?;
+            require_frame_id(job_id)?;
+            act_return(shared, item_id, job_id, text)
+        }
+        keel_wire::Request::Send {
+            item_id,
+            message_id,
+            text,
+        } => {
+            require_frame_id(item_id)?;
+            require_frame_id(message_id)?;
+            act_send(shared, item_id, message_id, text)
+        }
+        keel_wire::Request::Discard {
+            item_id,
+            message_id,
+        } => {
+            require_frame_id(item_id)?;
+            require_frame_id(message_id)?;
+            act_discard(shared, item_id, message_id)
+        }
+        keel_wire::Request::Compose { id, text, to } => {
+            require_frame_id(id)?;
+            act_compose(shared, id, text, to.as_ref())
+        }
+        keel_wire::Request::Answer {
+            kind,
+            id,
+            picks,
+            others,
+            notes,
+        } => {
+            require_frame_id(id)?;
+            act_answer(shared, *kind, id, picks, others, notes)
+        }
+        keel_wire::Request::Permit { kind, id, choice } => {
+            require_frame_id(id)?;
+            act_permit(shared, *kind, id, choice)
+        }
+    };
+    done.map(act_wire).map_err(proto_fail)
+}
+
+fn frame_target(kind: keel_wire::TargetKind) -> Target {
+    match kind {
+        keel_wire::TargetKind::Item => Target::Item,
+        keel_wire::TargetKind::Job => Target::Job,
+    }
+}
+
+fn require_frame_id(id: &str) -> std::result::Result<(), keel_wire::ProtoError> {
+    if render::safe_id(id) {
+        Ok(())
+    } else {
+        Err(keel_wire::ProtoError::Failed {
+            status: 400,
+            message: "bad id".into(),
+        })
+    }
+}
+
+fn board_frame(
+    shared: &Shared,
+) -> std::result::Result<keel_wire::Response, keel_wire::ProtoError> {
+    let conn = lock_db(&shared.db).map_err(proto_fail)?;
+    let view = load_board(&conn, &shared.config).map_err(proto_fail)?;
+    let plan = load_queue(&conn, &shared.config, QueueKind::Plan).map_err(proto_fail)?;
+    let feedback = load_queue(&conn, &shared.config, QueueKind::Feedback).map_err(proto_fail)?;
+    let status = load_status(&conn, &shared.config).map_err(proto_fail)?;
+    let mut permits = Vec::new();
+    if let Some(leases) = status.get("leases").and_then(Value::as_array) {
+        for lease in leases {
+            let kind = lease.get("kind").and_then(Value::as_str);
+            if kind != Some("item") && kind != Some("job") {
+                continue;
+            }
+            let Some(id) = lease.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !render::safe_id(id) {
+                continue;
+            }
+            let resolved = match claim::resolve_id(&conn, id) {
+                Ok(resolved) => resolved,
+                Err(_) => continue,
+            };
+            let mut body = match lease_row(&conn, resolved.target, &resolved.id) {
+                Ok(body) => body,
+                Err(_) => continue,
+            };
+            if let Some(pending) = grok::pending_public(&resolved.id) {
+                body["pending_permit"] = pending;
+            }
+            if let Some(object) = body.as_object_mut() {
+                object.remove("claim_token");
+                object.remove("secret");
+            }
+            if let Some(mark) = permit_mark(&conn, &body) {
+                permits.push(mark);
+            }
+        }
+    }
+    let mut items = Vec::new();
+    for item in &view.items {
+        items.push(board_row(&conn, item).map_err(proto_fail)?);
+    }
+    drop(conn);
+    Ok(keel_wire::Response::Board(keel_wire::BoardSnap {
+        items,
+        permits,
+        plan_review: plan.rows.into_iter().map(|row| row.id).collect(),
+        feedback: feedback
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                row.item_id.map(|item_id| keel_wire::FeedbackRow {
+                    job_id: row.id,
+                    item_id,
+                })
+            })
+            .collect(),
+    }))
+}
+
+fn board_row(conn: &Connection, item: &render::BoardItemView) -> Result<keel_wire::BoardRow> {
+    let drop_word = state::drop_confirm_word(conn, &item.id)?.map(str::to_string);
+    Ok(keel_wire::BoardRow {
+        id: item.id.clone(),
+        title: item.title.clone(),
+        state: item.state.clone(),
+        updated_at: item.updated_at.clone(),
+        project: item.project.clone(),
+        latest: item.latest.clone(),
+        note: item.note.clone(),
+        reason: item.reason.clone(),
+        pr_url: item.pr_url.clone(),
+        link: item.link.clone(),
+        fixer_passes: item.fixer.as_ref().map(|fixer| fixer.passes),
+        fixer_cap: item.fixer.as_ref().map(|fixer| fixer.cap),
+        ops_ready: item.ops_ready,
+        ops_note: item.ops_note.clone(),
+        diff_excerpt: item.diff.as_ref().map(|text| clip_chars(text, 1500)),
+        jobs: item.jobs.iter().map(job_row_wire).collect(),
+        has_question: item.question.is_some(),
+        pane_wait: item.pane_wait.clone(),
+        drop_word,
+        integrate_worktree: item.integrate_worktree.clone(),
+    })
+}
+
+fn job_row_wire(job: &render::BoardJobView) -> keel_wire::JobRow {
+    keel_wire::JobRow {
+        id: job.id.clone(),
+        title: job.title.clone(),
+        state: job.state.clone(),
+        kind: job.kind.clone(),
+        parent_id: job.parent_id.clone(),
+        container: job.container,
+        outcome: job.outcome.clone(),
+        failure: job.failure.clone(),
+        can_accept: job.accept_path.is_some(),
+        can_fix: job.fix_path.is_some(),
+        can_return: job.return_path.is_some(),
+        has_review: job.review_url.is_some(),
+    }
+}
+
+fn clip_chars(text: &str, cap: usize) -> String {
+    let mut shown: String = text.chars().take(cap).collect();
+    if text.chars().count() > cap {
+        shown.push('…');
+    }
+    shown
+}
+
+fn permit_mark(conn: &Connection, body: &Value) -> Option<keel_wire::PermitMark> {
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    if !render::safe_id(&id) {
+        return None;
+    }
+    let kind = if body.get("kind").and_then(Value::as_str) == Some("job") {
+        keel_wire::TargetKind::Job
+    } else {
+        keel_wire::TargetKind::Item
+    };
+    let item_id = if kind == keel_wire::TargetKind::Job {
+        conn.query_row(
+            "SELECT item_id FROM jobs WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let (permit_kind, text, options) = if let Some(mark) = waiting_mark(body) {
+        mark
+    } else {
+        let question = body.get("question").filter(|value| !value.is_null())?;
+        let view = crate::ask::tui_view(question);
+        ("ask".into(), view.text, view.options)
+    };
+    Some(keel_wire::PermitMark {
+        kind,
+        id,
+        item_id,
+        permit_kind,
+        text,
+        options,
+    })
+}
+
+fn waiting_mark(body: &Value) -> Option<(String, String, Vec<String>)> {
+    let pending = body.get("pending_permit").filter(|value| !value.is_null())?;
+    if pending.get("phase").and_then(Value::as_str) != Some("waiting") {
+        return None;
+    }
+    let kind = pending
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("permission")
+        .to_string();
+    let options = if kind == "question" {
+        pending
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|options| {
+                options
+                    .iter()
+                    .filter_map(|opt| {
+                        opt.get("name")
+                            .or_else(|| opt.get("label"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some((kind, format_permit_text(pending), options))
+}
+
+fn format_permit_text(pending: &Value) -> String {
+    let kind = pending
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("permission");
+    let tool = pending
+        .get("tool")
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let mut out = format!("permit {kind}: {tool}");
+    if let Some(question) = pending.get("question").and_then(Value::as_str) {
+        if !question.is_empty() {
+            out.push('\n');
+            out.push_str(question);
+        }
+    }
+    if let Some(options) = pending.get("options").and_then(Value::as_array) {
+        for (index, opt) in options.iter().enumerate() {
+            let name = opt
+                .get("name")
+                .or_else(|| opt.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            out.push('\n');
+            if kind == "question" {
+                out.push_str(&format!("  {}. {name}", index + 1));
+            } else {
+                let id = opt.get("optionId").and_then(Value::as_str).unwrap_or("");
+                let opt_kind = opt.get("kind").and_then(Value::as_str).unwrap_or("");
+                out.push_str(&format!("  {id}  {name}  [{opt_kind}]"));
+            }
+        }
+    }
+    out.push('\n');
+    if kind == "question" {
+        out.push_str("digit or n");
+    } else {
+        out.push_str("y / n / A");
+    }
+    out
+}
+
+fn proto_fail(err: Error) -> keel_wire::ProtoError {
+    keel_wire::ProtoError::Failed {
+        status: http::status_code(&err),
+        message: err.to_string(),
+    }
 }
 
 fn handle_tcp(mut stream: TcpStream, shared: Arc<Shared>) {
@@ -829,27 +1302,417 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
 }
 
 /// File one inbox card from a description. The row stays in inbox until a filing run sets the repo.
-fn board_inbox(shared: &Arc<Shared>, req: &Request) -> Response {
-    let text = match form_optional(&req.body, "text") {
-        Ok(value) => value,
-        Err(err) => return board_fail(err),
-    };
-    let form = render::InboxForm {
-        error: None,
-        text: text.clone(),
-    };
-    if text.trim().is_empty() {
-        return inbox_invalid(shared, &form, Error::Invalid("text is empty".into()));
+struct ActDone {
+    id: String,
+    state: String,
+    detail: String,
+}
+
+fn act_wire(done: ActDone) -> keel_wire::Response {
+    keel_wire::Response::Done {
+        id: done.id,
+        state: done.state,
+        detail: done.detail,
     }
-    let resolved = match shared.config.item_adapter("board", None) {
-        Ok(value) => value,
-        Err(err) => return inbox_invalid(shared, &form, err),
+}
+
+fn card_frame(
+    shared: &Shared,
+    id: &str,
+) -> std::result::Result<keel_wire::Response, keel_wire::ProtoError> {
+    let conn = lock_db(&shared.db).map_err(proto_fail)?;
+    let card = load_card(&conn, id, &shared.config).map_err(proto_fail)?;
+    let jobs = load_board_jobs(&conn, &shared.config, id).map_err(proto_fail)?;
+    let integrate = integrate_path(&conn, &shared.config, id, &card.state).map_err(proto_fail)?;
+    Ok(keel_wire::Response::Card(card_snap(&card, &jobs, integrate)))
+}
+
+fn integrate_path(
+    conn: &Connection,
+    config: &Config,
+    id: &str,
+    state_name: &str,
+) -> Result<Option<String>> {
+    if state_name != "merge_conflict" {
+        return Ok(None);
+    }
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT conflict_kind FROM items WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let slot = if kind.as_deref() == Some("pr") {
+        "pr"
+    } else {
+        "integrate"
     };
+    Ok(Some(
+        crate::config::worktree_slot(&config.data_dir, &config.work_root, id, slot)
+            .display()
+            .to_string(),
+    ))
+}
+
+fn card_snap(
+    card: &render::CardView,
+    jobs: &[render::BoardJobView],
+    integrate: Option<String>,
+) -> keel_wire::CardSnap {
+    let has_plan = card.plan_summary.is_some();
+    keel_wire::CardSnap {
+        id: card.id.clone(),
+        title: card.title.clone(),
+        state: card.state.clone(),
+        project: card.project.clone().filter(|text| !text.is_empty()),
+        source: card.source.clone(),
+        created_at: card.created_at.clone(),
+        updated_at: card.updated_at.clone(),
+        repo: card.repo.clone().filter(|text| !text.is_empty()),
+        target_branch: card.target_branch.clone().filter(|text| !text.is_empty()),
+        kind: card.kind.clone(),
+        link: card.link.clone(),
+        drop_reason: card.drop_reason.clone(),
+        drop_word: card.drop_word.clone(),
+        fixer: card
+            .fixer
+            .as_ref()
+            .map(|fixer| render::fixer_label(fixer.passes, fixer.cap)),
+        pr_url: card.pr_url.clone(),
+        failures: card
+            .failures
+            .iter()
+            .map(|(title, text)| keel_wire::Labeled {
+                title: title.clone(),
+                text: text.clone(),
+            })
+            .collect(),
+        results: card
+            .results
+            .iter()
+            .map(|(title, text)| keel_wire::Labeled {
+                title: title.clone(),
+                text: text.clone(),
+            })
+            .collect(),
+        file_note: (card.state == "inbox" && !card.summary.is_empty()).then(|| card.summary.clone()),
+        integrate_worktree: integrate,
+        body: card.body.clone(),
+        has_plan,
+        summary: card.plan_summary.clone().unwrap_or_default(),
+        sections: card
+            .sections
+            .iter()
+            .map(|section| keel_wire::Section {
+                heading: section.heading.clone(),
+                body: section.body.clone(),
+            })
+            .collect(),
+        open_points: card
+            .open_points
+            .iter()
+            .map(|point| keel_wire::Point {
+                id: point.id.clone(),
+                text: point.text.clone(),
+                status: point.status.clone(),
+            })
+            .collect(),
+        plan_rev: card.plan_rev,
+        plan_jobs: card.plan_jobs.iter().map(plan_job_wire).collect(),
+        jobs: jobs.iter().map(job_row_wire).collect(),
+        ask: card.question.as_ref().map(ask_snap),
+        pane_wait: card.pane_wait.clone(),
+        turns: card
+            .turns
+            .iter()
+            .map(|turn| keel_wire::Turn {
+                who: turn.who.clone(),
+                text: turn.text.clone(),
+                dim: turn.dim,
+            })
+            .collect(),
+        messages: card
+            .messages
+            .iter()
+            .map(|message| keel_wire::Message {
+                id: message.id.clone(),
+                recipient: message.recipient.clone(),
+                text: message.text.clone(),
+                state: message.state.clone(),
+                note: message.note.clone(),
+            })
+            .collect(),
+        teams_on: card.teams_on,
+        can_compose: card.can_compose,
+        diff: card.diff.clone(),
+        ops_ready: card.ops_ready,
+        ops_note: card.ops_note.clone(),
+        repo_open: repo_form_open(card),
+        comment_open: !matches!(card.state.as_str(), "merged" | "dropped" | "done"),
+    }
+}
+
+fn plan_job_wire(job: &render::PlanJobView) -> keel_wire::PlanJob {
+    keel_wire::PlanJob {
+        id: job.id.clone(),
+        parent_id: job.parent_id.clone(),
+        title: job.title.clone(),
+        acceptance: job.acceptance.clone(),
+        kind: job.kind.clone(),
+        container: job.container,
+    }
+}
+
+fn ask_snap(question: &Value) -> keel_wire::Ask {
+    let parts = question
+        .get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    keel_wire::Ask {
+        parts: parts
+            .map(|part| {
+                let options = part
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|opt| keel_wire::AskOption {
+                        label: opt.get("label").and_then(Value::as_str).unwrap_or("").into(),
+                        description: opt
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .into(),
+                        preview: opt.get("preview").and_then(Value::as_str).unwrap_or("").into(),
+                    })
+                    .collect();
+                keel_wire::AskPart {
+                    header: part
+                        .get("header")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or("Question")
+                        .into(),
+                    body: part.get("question").and_then(Value::as_str).unwrap_or("").into(),
+                    multi: part.get("multi").and_then(Value::as_bool).unwrap_or(false),
+                    options,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn repo_form_open(card: &render::CardView) -> bool {
+    card.kind != "ops"
+        && !card.repo.as_deref().is_some_and(|path| !path.is_empty())
+        && !matches!(card.state.as_str(), "merged" | "dropped" | "done")
+}
+
+fn plan_frame(
+    shared: &Shared,
+    id: &str,
+    rev: Option<u32>,
+) -> std::result::Result<keel_wire::Response, keel_wire::ProtoError> {
+    let conn = lock_db(&shared.db).map_err(proto_fail)?;
+    let current = load_plan(&conn, id, &shared.config).map_err(proto_fail)?;
+    let Some(current) = current else {
+        return Err(proto_fail(Error::NotFound(id.to_string())));
+    };
+    let wanted = rev.map(|value| value as i64).unwrap_or(current.plan_rev);
+    if wanted == current.plan_rev {
+        return Ok(keel_wire::Response::Plan(plan_snap_from_view(&current)));
+    }
+    if wanted < 1 || wanted > current.plan_rev {
+        return Err(proto_fail(Error::Invalid(
+            "plan revision is not on this card".into(),
+        )));
+    }
+    drop(conn);
+    let html = fs::read_to_string(plan_file(shared, id, wanted)).map_err(|err| proto_fail(Error::Io(err)))?;
+    let snap = plan_snap_from_html(id, &html).ok_or_else(|| {
+        proto_fail(Error::Invalid("plan file has no document".into()))
+    })?;
+    Ok(keel_wire::Response::Plan(snap))
+}
+
+fn plan_snap_from_view(plan: &render::PlanView) -> keel_wire::PlanSnap {
+    keel_wire::PlanSnap {
+        id: plan.id.clone(),
+        title: plan.title.clone(),
+        state: plan.state.clone(),
+        summary: plan.summary.clone(),
+        rev: plan.plan_rev,
+        updated_at: plan.updated_at.clone(),
+        sections: plan
+            .sections
+            .iter()
+            .map(|section| keel_wire::Section {
+                heading: section.heading.clone(),
+                body: section.body.clone(),
+            })
+            .collect(),
+        jobs: plan.jobs.iter().map(plan_job_wire).collect(),
+        open_points: plan
+            .open_points
+            .iter()
+            .map(|point| keel_wire::Point {
+                id: point.id.clone(),
+                text: point.text.clone(),
+                status: point.status.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn plan_snap_from_html(id: &str, html: &str) -> Option<keel_wire::PlanSnap> {
+    const START: &str = "<script type=\"application/json\" id=\"keel-doc\">";
+    let rest = html.split_once(START)?.1;
+    let json = rest.split_once("</script>")?.0;
+    let value: Value = serde_json::from_str(json).ok()?;
+    let sections = html_sections(html);
+    let jobs = value
+        .get("jobs")
+        .and_then(Value::as_array)
+        .map(|jobs| {
+            jobs.iter()
+                .map(|job| keel_wire::PlanJob {
+                    id: job.get("id").and_then(Value::as_str).map(str::to_string),
+                    parent_id: job
+                        .get("parent_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    title: job.get("title").and_then(Value::as_str).unwrap_or("").into(),
+                    acceptance: job
+                        .get("acceptance")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into(),
+                    kind: job.get("kind").and_then(Value::as_str).unwrap_or("").into(),
+                    container: false,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut jobs = jobs;
+    let parents: Vec<String> = jobs.iter().filter_map(|job| job.parent_id.clone()).collect();
+    for job in &mut jobs {
+        if job.id.as_ref().is_some_and(|id| parents.iter().any(|parent| parent == id)) {
+            job.container = true;
+        }
+    }
+    let open_points = value
+        .get("open_points")
+        .and_then(Value::as_array)
+        .map(|points| {
+            points
+                .iter()
+                .map(|point| keel_wire::Point {
+                    id: point.get("id").and_then(Value::as_str).unwrap_or("").into(),
+                    text: point.get("text").and_then(Value::as_str).unwrap_or("").into(),
+                    status: point
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(keel_wire::PlanSnap {
+        id: value
+            .get("item_id")
+            .and_then(Value::as_str)
+            .unwrap_or(id)
+            .into(),
+        title: value.get("title").and_then(Value::as_str).unwrap_or("").into(),
+        state: value.get("state").and_then(Value::as_str).unwrap_or("").into(),
+        summary: value
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
+        rev: value.get("rev").and_then(Value::as_i64).unwrap_or(0),
+        updated_at: value
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
+        sections,
+        jobs,
+        open_points,
+    })
+}
+
+fn html_sections(html: &str) -> Vec<keel_wire::Section> {
+    let mut rest = html;
+    let mut sections = Vec::new();
+    while let Some(start) = rest.find("<section><h2>") {
+        rest = &rest[start + "<section><h2>".len()..];
+        let Some(end_heading) = rest.find("</h2>") else {
+            break;
+        };
+        let heading = unescape_html(&rest[..end_heading]);
+        rest = &rest[end_heading + "</h2>".len()..];
+        let Some(pre) = rest.find("<pre class=\"body\">") else {
+            break;
+        };
+        rest = &rest[pre + "<pre class=\"body\">".len()..];
+        let Some(end_body) = rest.find("</pre>") else {
+            break;
+        };
+        let body = unescape_html(&rest[..end_body]);
+        rest = &rest[end_body + "</pre>".len()..];
+        if heading.is_empty() && body.is_empty() {
+            continue;
+        }
+        sections.push(keel_wire::Section { heading, body });
+    }
+    sections
+}
+
+fn unescape_html(text: &str) -> String {
+    text.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn review_frame(
+    shared: &Shared,
+    item_id: &str,
+    job_id: &str,
+) -> std::result::Result<keel_wire::Response, keel_wire::ProtoError> {
+    let conn = lock_db(&shared.db).map_err(proto_fail)?;
+    let review = load_review(&conn, item_id, job_id).map_err(proto_fail)?;
+    let Some(review) = review else {
+        return Err(proto_fail(Error::NotFound(job_id.to_string())));
+    };
+    Ok(keel_wire::Response::Review(keel_wire::ReviewSnap {
+        item_id: review.item_id,
+        job_id: review.job_id,
+        verdict: review.verdict,
+        summary: review.summary,
+        findings: render::finding_lines(&review.stored).join("\n"),
+        residual: render::residual_text(&review.stored),
+        base: review.base,
+        head: review.head,
+        stat: review.stat,
+    }))
+}
+
+fn act_inbox(shared: &Arc<Shared>, text: &str) -> Result<ActDone> {
+    if text.trim().is_empty() {
+        return Err(Error::Invalid("text is empty".into()));
+    }
+    let resolved = shared.config.item_adapter("board", None)?;
     let raw = state::RawIntake {
         source: "board".into(),
         external_id: None,
-        title: board_placeholder_title(&text),
-        body: text,
+        title: board_placeholder_title(text),
+        body: text.to_string(),
         repo: None,
         target_branch: None,
         kind: "code".into(),
@@ -859,21 +1722,624 @@ fn board_inbox(shared: &Arc<Shared>, req: &Request) -> Response {
         reply_target: None,
         project: shared.config.project.clone(),
     };
-    let created = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::create_item(&mut conn, raw)
+    let id = {
+        let mut conn = lock_db(&shared.db)?;
+        state::create_item(&mut conn, raw)?
     };
-    let id = match created {
-        Ok(id) => id,
-        Err(err) => return inbox_invalid(shared, &form, err),
-    };
-    // The row is committed. A failed card write is repaired on the next read.
     let _ = publish_card(shared, &id);
     spawn_board_file(shared);
-    see_other("/board")
+    Ok(ActDone {
+        id: id.clone(),
+        state: "inbox".into(),
+        detail: format!("filed {id}"),
+    })
+}
+
+fn act_note(shared: &Arc<Shared>, id: &str, text: &str) -> Result<ActDone> {
+    if text.trim().chars().count() > 4000 {
+        return Err(Error::Invalid("note text is too long".into()));
+    }
+    let state_name = {
+        let mut conn = lock_db(&shared.db)?;
+        state::note(&mut conn, id, text)?;
+        read_item_state(&conn, id)?
+    };
+    publish_plan(shared, id)?;
+    let _ = publish_card(shared, id);
+    maybe_auto_revise(shared, id);
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("noted {state_name}"),
+    })
+}
+
+fn act_approve(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
+    let (state_name, kind, repo, branch) = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT state, kind, repo, target_branch FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(id.to_string()))?
+    };
+    if state_name != "awaiting_plan_review" {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "approve requires awaiting_plan_review".into(),
+        });
+    }
+    let sha = if kind == "ops" {
+        "-".to_string()
+    } else {
+        if repo.is_empty() || branch.is_empty() {
+            return Err(Error::Conflict {
+                state: state_name,
+                message: "repo and target_branch must be set".into(),
+            });
+        }
+        crate::git::rev_parse(std::path::Path::new(&repo), &branch)?
+    };
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::approve(&mut conn, id, &sha)?;
+    }
+    if kind == "ops" {
+        maybe_auto_prepare(shared, id);
+    } else {
+        publish_plan(shared, id)?;
+        maybe_auto_implement_item(shared, id);
+    }
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("approved {state_name}"),
+    })
+}
+
+fn act_apply(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::approve_change(&mut conn, id)?;
+    }
+    maybe_auto_apply(shared, id);
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("applied {state_name}"),
+    })
+}
+
+fn act_reject(shared: &Arc<Shared>, id: &str, text: &str) -> Result<ActDone> {
+    if text.trim().chars().count() > 4000 {
+        return Err(Error::Invalid("reject text is too long".into()));
+    }
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::reject_change(&mut conn, id, text)?;
+    }
+    maybe_auto_prepare(shared, id);
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("rejected {state_name}"),
+    })
+}
+
+fn act_drop(shared: &Arc<Shared>, id: &str, word: &str) -> Result<ActDone> {
+    let word = word.trim();
+    let expected = {
+        let conn = lock_db(&shared.db)?;
+        state::drop_confirm_word(&conn, id)?.map(str::to_string)
+    };
+    if let Some(expected) = &expected {
+        if word != expected {
+            return Err(Error::Invalid(format!("type {expected}")));
+        }
+    }
+    let force = expected.as_deref() == Some("drop force");
+    if force {
+        claim::empty_spawned_groups(&shared.db, id)?;
+    }
+    {
+        let mut conn = lock_db(&shared.db)?;
+        if let Err(err) = state::drop_item(&mut conn, id, force) {
+            if let Error::Conflict { message, .. } = &err {
+                if message == "drop requires --force" {
+                    return Err(Error::Invalid("type drop force".into()));
+                }
+            }
+            return Err(err);
+        }
+    }
+    let _ = publish_card(shared, id);
+    Ok(ActDone {
+        id: id.to_string(),
+        state: "dropped".into(),
+        detail: "dropped".into(),
+    })
+}
+
+fn act_repo(shared: &Arc<Shared>, id: &str, repo: &str, branch: &str) -> Result<ActDone> {
+    {
+        let conn = lock_db(&shared.db)?;
+        let card = load_card(&conn, id, &shared.config)?;
+        if !repo_form_open(&card) {
+            return Err(Error::Conflict {
+                state: card.state,
+                message: "repo is already set".into(),
+            });
+        }
+    }
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::set_item_repo(&mut conn, id, repo, branch)?;
+    }
+    publish_card(shared, id)?;
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("repo {state_name}"),
+    })
+}
+
+fn act_resolve_pr(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
+    let (state_name, repo, branch, pr_url, claimed) = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT state, repo, target_branch, pr_url, claim_token IS NOT NULL
+             FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    row.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(id.to_string()))?
+    };
+    if state_name != "merged" {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "pull request conflict requires merged".into(),
+        });
+    }
+    if claimed {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "item is claimed".into(),
+        });
+    }
+    if repo.is_empty() || branch.is_empty() {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "repo and target_branch must be set".into(),
+        });
+    }
+    if !state::https_url(&pr_url) {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "pull request url is not https".into(),
+        });
+    }
+    if crate::git::base_branch(&branch) {
+        return Err(Error::Invalid(format!("{branch} is the pull request base")));
+    }
+    let busy = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT 1 FROM items
+             WHERE repo = ?1 AND id != ?2
+               AND (state = 'merge_conflict' OR claim_role IN ('resolve', 'resolve_review'))
+             LIMIT 1",
+            params![repo, id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(Error::Sqlite)?
+        .is_some()
+    };
+    if busy {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "another card in this repo is already resolving a merge".into(),
+        });
+    }
+    let repo_path = std::path::PathBuf::from(&repo);
+    match crate::git::pr_mergeable(&repo_path, &pr_url)? {
+        crate::git::PrMergeable::Conflicting => {}
+        crate::git::PrMergeable::Clear => {
+            return Err(Error::Conflict {
+                state: state_name,
+                message: "This pull request has no conflicts.".into(),
+            });
+        }
+        crate::git::PrMergeable::Unknown => {
+            return Err(Error::Conflict {
+                state: state_name,
+                message: "GitHub has not said whether this pull request conflicts.".into(),
+            });
+        }
+        crate::git::PrMergeable::Closed => {
+            return Err(Error::Conflict {
+                state: state_name,
+                message: "This pull request is not open.".into(),
+            });
+        }
+    }
+    let started = crate::git::begin_pr_merge(
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        id,
+        &repo_path,
+        &branch,
+    )?;
+    match started {
+        crate::git::PrMergeStart::Clean { sha } => {
+            crate::git::push_feature_branch(&repo_path, &branch)?;
+            let worktree = crate::config::worktree_slot(
+                &shared.config.data_dir,
+                &shared.config.work_root,
+                id,
+                "pr",
+            );
+            if let Err(err) = crate::git::detach_idle_pr(&repo_path, &worktree, &branch) {
+                note_log(
+                    &shared.config.data_dir,
+                    id,
+                    &format!("release pull request worktree: {err}"),
+                );
+            }
+            let mut conn = lock_db(&shared.db)?;
+            state::record_feature_tip(&mut conn, id, &sha)?;
+            Ok(ActDone {
+                id: id.to_string(),
+                state: "merged".into(),
+                detail: format!("resolve merged {sha}"),
+            })
+        }
+        crate::git::PrMergeStart::Conflict => {
+            {
+                let mut conn = lock_db(&shared.db)?;
+                state::mark_pr_conflict(&mut conn, id)?;
+            }
+            launch_resolve(shared, id, state::Role::Resolve);
+            Ok(ActDone {
+                id: id.to_string(),
+                state: "merge_conflict".into(),
+                detail: "resolve merge_conflict".into(),
+            })
+        }
+    }
+}
+
+fn act_merge(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
+    let report = crate::git::merge_local(
+        &shared.db,
+        &shared.config.data_dir,
+        &shared.config.work_root,
+        id,
+        crate::git::MergeMode::Plain,
+    )?;
+    let mut detail = format!("merge {}", report.state);
+    if let Some(sha) = report.merged_sha.as_deref().filter(|sha| !sha.is_empty()) {
+        detail.push(' ');
+        detail.push_str(sha);
+    }
+    if let Some(kind) = report.conflict_kind.as_deref().filter(|kind| !kind.is_empty()) {
+        detail.push(' ');
+        detail.push_str(kind);
+        let path = report.worktree.display().to_string();
+        if !path.is_empty() {
+            detail.push(' ');
+            detail.push_str(&path);
+        }
+    }
+    Ok(ActDone {
+        id: report.id,
+        state: report.state,
+        detail,
+    })
+}
+
+fn act_accept(shared: &Shared, item_id: &str, job_id: &str) -> Result<ActDone> {
+    let state_name = {
+        let mut conn = lock_db(&shared.db)?;
+        let owner: String = conn
+            .query_row(
+                "SELECT item_id FROM jobs WHERE id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound(job_id.to_string()))?;
+        if owner != item_id {
+            return Err(Error::NotFound(job_id.to_string()));
+        }
+        state::accept_job(&mut conn, job_id)?;
+        conn.query_row(
+            "SELECT state FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get::<_, String>(0),
+        )?
+    };
+    Ok(ActDone {
+        id: job_id.to_string(),
+        state: state_name.clone(),
+        detail: format!("accepted {state_name}"),
+    })
+}
+
+fn act_fix(shared: &Arc<Shared>, item_id: &str, job_id: &str) -> Result<ActDone> {
+    let (owner, state_name, json) = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT item_id, state, review_json FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(job_id.to_string()))?
+    };
+    if owner != item_id {
+        return Err(Error::NotFound(job_id.to_string()));
+    }
+    if state_name != "feedback_pending" {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "fix requires feedback_pending".into(),
+        });
+    }
+    let Some(json) = json.filter(|text| !text.is_empty()) else {
+        return Err(Error::Invalid("review is empty".into()));
+    };
+    let Some(note) = fix_note(&json) else {
+        return Err(Error::Invalid("review has no verdict".into()));
+    };
+    if let Err(err) = publish_review(shared, item_id, job_id) {
+        note_log(
+            &shared.config.data_dir,
+            job_id,
+            &format!("review html: {err}"),
+        );
+    }
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::reject_job(&mut conn, job_id, &note)?;
+    }
+    maybe_auto_implement(shared, job_id);
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT state FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get::<_, String>(0),
+        )?
+    };
+    Ok(ActDone {
+        id: job_id.to_string(),
+        state: state_name.clone(),
+        detail: format!("fix {state_name}"),
+    })
+}
+
+fn act_return(shared: &Arc<Shared>, item_id: &str, job_id: &str, text: &str) -> Result<ActDone> {
+    if text.trim().is_empty() {
+        return Err(Error::Invalid("reject text is empty".into()));
+    }
+    if text.trim().chars().count() > 4000 {
+        return Err(Error::Invalid("return text is too long".into()));
+    }
+    let (owner, state_name) = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT item_id, state FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(job_id.to_string()))?
+    };
+    if owner != item_id {
+        return Err(Error::NotFound(job_id.to_string()));
+    }
+    if state_name != "awaiting_accept" {
+        return Err(Error::Conflict {
+            state: state_name,
+            message: "send back requires awaiting_accept".into(),
+        });
+    }
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::reject_job(&mut conn, job_id, text.trim())?;
+    }
+    maybe_auto_implement(shared, job_id);
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT state FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get::<_, String>(0),
+        )?
+    };
+    Ok(ActDone {
+        id: job_id.to_string(),
+        state: state_name.clone(),
+        detail: format!("returned {state_name}"),
+    })
+}
+
+fn act_send(shared: &Shared, item_id: &str, message_id: &str, text: &str) -> Result<ActDone> {
+    let sent = perform_send(shared, message_id, Some(text))?;
+    if sent != item_id {
+        return Err(Error::NotFound(message_id.to_string()));
+    }
+    let _ = publish_card(shared, &sent);
+    Ok(ActDone {
+        id: sent,
+        state: "queued".into(),
+        detail: "sent queued".into(),
+    })
+}
+
+fn act_discard(shared: &Shared, item_id: &str, message_id: &str) -> Result<ActDone> {
+    let discarded = perform_discard(shared, message_id)?;
+    if discarded != item_id {
+        return Err(Error::NotFound(message_id.to_string()));
+    }
+    let _ = publish_card(shared, &discarded);
+    Ok(ActDone {
+        id: discarded,
+        state: "discarded".into(),
+        detail: "discarded".into(),
+    })
+}
+
+fn act_compose(
+    shared: &Shared,
+    id: &str,
+    text: &str,
+    to: Option<&keel_wire::ReplyTo>,
+) -> Result<ActDone> {
+    if shared
+        .config
+        .teams
+        .as_ref()
+        .is_none_or(|teams| !teams.enabled)
+    {
+        return Err(Error::Invalid("Teams sending is off.".into()));
+    }
+    let target_json = match to {
+        None => None,
+        Some(to) => {
+            let parsed = crate::teams::parse_reply_to(&reply_to_value(to))?;
+            Some(crate::teams::target_json(&parsed))
+        }
+    };
+    let created = create_draft(shared, id, text, target_json, Vec::new())?;
+    let item_id = perform_send(shared, &created, None)?;
+    let _ = publish_card(shared, &item_id);
+    Ok(ActDone {
+        id: item_id,
+        state: "queued".into(),
+        detail: "sent queued".into(),
+    })
+}
+
+fn reply_to_value(to: &keel_wire::ReplyTo) -> Value {
+    let mut value = json!({
+        "kind": to.kind,
+        "senderId": to.sender_id,
+        "senderName": to.sender_name,
+        "senderKind": to.sender_kind,
+    });
+    let obj = value.as_object_mut().expect("object");
+    if let Some(id) = &to.chat_id {
+        obj.insert("chatId".into(), json!(id));
+    }
+    if let Some(id) = &to.team_id {
+        obj.insert("teamId".into(), json!(id));
+    }
+    if let Some(id) = &to.channel_id {
+        obj.insert("channelId".into(), json!(id));
+    }
+    if let Some(id) = &to.message_id {
+        obj.insert("messageId".into(), json!(id));
+    }
+    value
+}
+
+fn act_answer(
+    shared: &Shared,
+    kind: keel_wire::TargetKind,
+    id: &str,
+    picks: &[Vec<String>],
+    others: &[String],
+    notes: &str,
+) -> Result<ActDone> {
+    let answer = crate::ask::AnswerIn {
+        picks: picks.to_vec(),
+        others: others.to_vec(),
+        notes: notes.to_string(),
+    };
+    deliver_answer(shared, kind == keel_wire::TargetKind::Job, id, &answer)?;
+    let label = picks
+        .first()
+        .and_then(|part| part.first())
+        .cloned()
+        .filter(|text| !text.is_empty())
+        .or_else(|| others.first().cloned())
+        .unwrap_or_default();
+    Ok(ActDone {
+        id: id.to_string(),
+        state: String::new(),
+        detail: format!("answered {label}"),
+    })
+}
+
+fn act_permit(
+    shared: &Shared,
+    kind: keel_wire::TargetKind,
+    id: &str,
+    choice: &str,
+) -> Result<ActDone> {
+    let _ = grok::answer(&shared.db, frame_target(kind), id, choice)?;
+    Ok(ActDone {
+        id: id.to_string(),
+        state: String::new(),
+        detail: format!("permit {choice}"),
+    })
+}
+
+fn board_inbox(shared: &Arc<Shared>, req: &Request) -> Response {
+    let text = match form_optional(&req.body, "text") {
+        Ok(value) => value,
+        Err(err) => return board_fail(err),
+    };
+    let form = render::InboxForm {
+        error: None,
+        text: text.clone(),
+    };
+    match act_inbox(shared, &text) {
+        Ok(_) => see_other("/board"),
+        Err(err) => inbox_invalid(shared, &form, err),
+    }
 }
 
 /// First non-empty line, at most 120 characters. The filing run replaces it.
@@ -922,20 +2388,10 @@ fn board_repo(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
         Ok(branch) => branch,
         Err(err) => return board_fail(err),
     };
-    let stored = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::set_item_repo(&mut conn, id, &repo, &branch)
-    };
-    if let Err(err) = stored {
-        return board_fail(err);
+    match act_repo(shared, id, &repo, &branch) {
+        Ok(_) => see_other(&format!("/i/{id}/card")),
+        Err(err) => board_fail(err),
     }
-    if let Err(err) = publish_card(shared, id) {
-        return board_fail(err);
-    }
-    see_other(&format!("/i/{id}/card"))
 }
 
 fn board_note(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
@@ -943,353 +2399,44 @@ fn board_note(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
         Ok(text) => text,
         Err(err) => return board_fail(err),
     };
-    if text.trim().chars().count() > 4000 {
-        return board_fail(Error::Invalid("note text is too long".into()));
+    match act_note(shared, id, &text) {
+        Ok(_) => see_other(&format!("/i/{id}/card")),
+        Err(err) => board_fail(err),
     }
-    let noted = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::note(&mut conn, id, &text)
-    };
-    if let Err(err) = noted {
-        return board_fail(err);
-    }
-    if let Err(err) = publish_plan(shared, id) {
-        return board_fail(err);
-    }
-    let _ = publish_card(shared, id);
-    maybe_auto_revise(shared, id);
-    see_other(&format!("/i/{id}/card"))
 }
 
 fn board_approve(shared: &Arc<Shared>, id: &str) -> Response {
-    let located = {
-        let conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        match conn.query_row(
-            "SELECT state, kind, repo, target_branch FROM items WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                ))
-            },
-        ) {
-            Ok(row) => Ok(row),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(id.to_string())),
-            Err(err) => Err(Error::Sqlite(err)),
-        }
-    };
-    let (state_name, kind, repo, branch) = match located {
-        Ok(row) => row,
-        Err(err) => return board_fail(err),
-    };
-    if kind == "ops" {
-        if state_name != "awaiting_plan_review" {
-            return board_fail(Error::Conflict {
-                state: state_name,
-                message: "approve requires awaiting_plan_review".into(),
-            });
-        }
-        let approved = {
-            let mut conn = match lock_db(&shared.db) {
-                Ok(conn) => conn,
-                Err(err) => return board_fail(err),
-            };
-            state::approve(&mut conn, id, "-")
-        };
-        if let Err(err) = approved {
-            return board_fail(err);
-        }
-        maybe_auto_prepare(shared, id);
-        return see_other("/board");
+    match act_approve(shared, id) {
+        Ok(_) => see_other("/board"),
+        Err(err) => board_fail(err),
     }
-    if state_name != "awaiting_plan_review" {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "approve requires awaiting_plan_review".into(),
-        });
-    }
-    if repo.is_empty() || branch.is_empty() {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "repo and target_branch must be set".into(),
-        });
-    }
-    let sha = match crate::git::rev_parse(std::path::Path::new(&repo), &branch) {
-        Ok(sha) => sha,
-        Err(err) => return board_fail(err),
-    };
-    let approved = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::approve(&mut conn, id, &sha)
-    };
-    if let Err(err) = approved {
-        return board_fail(err);
-    }
-    if let Err(err) = publish_plan(shared, id) {
-        return board_fail(err);
-    }
-    maybe_auto_implement_item(shared, id);
-    see_other("/board")
 }
 
-/// Merge `origin/main` into the feature branch of a merged card. A clean merge
-/// is pushed. A conflict starts the same resolve worker. The GitHub pull
-/// request is not merged. Nothing here runs from the sweep.
 fn board_resolve_pr(shared: &Arc<Shared>, id: &str) -> Response {
-    let loaded = {
-        let conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        match conn.query_row(
-            "SELECT state, repo, target_branch, pr_url, claim_token IS NOT NULL
-             FROM items WHERE id = ?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                    row.get::<_, bool>(4)?,
-                ))
-            },
-        ) {
-            Ok(row) => Ok(row),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(id.to_string())),
-            Err(err) => Err(Error::Sqlite(err)),
-        }
-    };
-    let (state_name, repo, branch, pr_url, claimed) = match loaded {
-        Ok(row) => row,
-        Err(err) => return board_fail(err),
-    };
-    if state_name != "merged" {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "pull request conflict requires merged".into(),
-        });
-    }
-    if claimed {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "item is claimed".into(),
-        });
-    }
-    if repo.is_empty() || branch.is_empty() {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "repo and target_branch must be set".into(),
-        });
-    }
-    if !state::https_url(&pr_url) {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "pull request url is not https".into(),
-        });
-    }
-    if crate::git::base_branch(&branch) {
-        return board_fail(Error::Invalid(format!("{branch} is the pull request base")));
-    }
-    let busy = {
-        let conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        match conn
-            .query_row(
-                "SELECT 1 FROM items
-                 WHERE repo = ?1 AND id != ?2
-                   AND (state = 'merge_conflict' OR claim_role IN ('resolve', 'resolve_review'))
-                 LIMIT 1",
-                params![repo, id],
-                |_| Ok(()),
-            )
-            .optional()
+    match act_resolve_pr(shared, id) {
+        Ok(_) => see_other("/board"),
+        Err(Error::Conflict { message, .. })
+            if message.starts_with("This pull request")
+                || message.starts_with("GitHub has not said") =>
         {
-            Ok(found) => found.is_some(),
-            Err(err) => return board_fail(Error::Sqlite(err)),
+            board_message(409, &message)
         }
-    };
-    if busy {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "another card in this repo is already resolving a merge".into(),
-        });
-    }
-    let repo_path = std::path::PathBuf::from(&repo);
-    match crate::git::pr_mergeable(&repo_path, &pr_url) {
-        Ok(crate::git::PrMergeable::Conflicting) => {}
-        Ok(crate::git::PrMergeable::Clear) => {
-            return board_message(409, "This pull request has no conflicts.");
-        }
-        Ok(crate::git::PrMergeable::Unknown) => {
-            return board_message(
-                409,
-                "GitHub has not said whether this pull request conflicts.",
-            );
-        }
-        Ok(crate::git::PrMergeable::Closed) => {
-            return board_message(409, "This pull request is not open.");
-        }
-        Err(err) => return board_fail(err),
-    }
-    let started = match crate::git::begin_pr_merge(
-        &shared.config.data_dir,
-        &shared.config.work_root,
-        id,
-        &repo_path,
-        &branch,
-    ) {
-        Ok(started) => started,
-        Err(err) => return board_fail(err),
-    };
-    match started {
-        crate::git::PrMergeStart::Clean { sha } => {
-            if let Err(err) = crate::git::push_feature_branch(&repo_path, &branch) {
-                return board_fail(err);
-            }
-            // Detach before the database lock. A merge holds the git lock first.
-            let worktree = crate::config::worktree_slot(
-                &shared.config.data_dir,
-                &shared.config.work_root,
-                id,
-                "pr",
-            );
-            if let Err(err) = crate::git::detach_idle_pr(&repo_path, &worktree, &branch) {
-                note_log(
-                    &shared.config.data_dir,
-                    id,
-                    &format!("release pull request worktree: {err}"),
-                );
-            }
-            let mut conn = match lock_db(&shared.db) {
-                Ok(conn) => conn,
-                Err(err) => return board_fail(err),
-            };
-            if let Err(err) = state::record_feature_tip(&mut conn, id, &sha) {
-                return board_fail(err);
-            }
-            see_other("/board")
-        }
-        crate::git::PrMergeStart::Conflict => {
-            let marked = {
-                let mut conn = match lock_db(&shared.db) {
-                    Ok(conn) => conn,
-                    Err(err) => return board_fail(err),
-                };
-                state::mark_pr_conflict(&mut conn, id)
-            };
-            if let Err(err) = marked {
-                return board_fail(err);
-            }
-            launch_resolve(shared, id, state::Role::Resolve);
-            see_other("/board")
-        }
+        Err(err) => board_fail(err),
     }
 }
 
 fn board_accept(shared: &Shared, item_id: &str, job_id: &str) -> Response {
-    let accepted = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        let owner: Result<String> = conn
-            .query_row(
-                "SELECT item_id FROM jobs WHERE id = ?1",
-                params![job_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
-            .and_then(|found| found.ok_or_else(|| Error::NotFound(job_id.to_string())));
-        match owner {
-            Ok(owner) if owner == item_id => state::accept_job(&mut conn, job_id),
-            Ok(_) => Err(Error::NotFound(job_id.to_string())),
-            Err(err) => Err(err),
-        }
-    };
-    if let Err(err) = accepted {
-        return board_fail(err);
+    match act_accept(shared, item_id, job_id) {
+        Ok(_) => see_other("/board"),
+        Err(err) => board_fail(err),
     }
-    see_other("/board")
 }
 
-/// Send an approved review back. The implementer reads that review and fixes
-/// the points it still leaves open. This does not accept the leaf or merge.
 fn board_fix(shared: &Arc<Shared>, item_id: &str, job_id: &str) -> Response {
-    let loaded = {
-        let conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        match conn.query_row(
-            "SELECT item_id, state, review_json FROM jobs WHERE id = ?1",
-            params![job_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        ) {
-            Ok(row) => Ok(row),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(job_id.to_string())),
-            Err(err) => Err(Error::Sqlite(err)),
-        }
-    };
-    let (owner, state_name, json) = match loaded {
-        Ok(row) => row,
-        Err(err) => return board_fail(err),
-    };
-    if owner != item_id {
-        return board_fail(Error::NotFound(job_id.to_string()));
+    match act_fix(shared, item_id, job_id) {
+        Ok(_) => see_other("/board"),
+        Err(err) => board_fail(err),
     }
-    if state_name != "feedback_pending" {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "fix requires feedback_pending".into(),
-        });
-    }
-    let Some(json) = json.filter(|text| !text.is_empty()) else {
-        return board_fail(Error::Invalid("review is empty".into()));
-    };
-    let Some(note) = fix_note(&json) else {
-        return board_fail(Error::Invalid("review has no verdict".into()));
-    };
-    if let Err(err) = publish_review(shared, item_id, job_id) {
-        note_log(
-            &shared.config.data_dir,
-            job_id,
-            &format!("review html: {err}"),
-        );
-    }
-    let rejected = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::reject_job(&mut conn, job_id, &note)
-    };
-    if let Err(err) = rejected {
-        return board_fail(err);
-    }
-    maybe_auto_implement(shared, job_id);
-    see_other("/board")
 }
 
 fn fix_note(json: &str) -> Option<String> {
@@ -1310,49 +2457,10 @@ fn board_return(shared: &Arc<Shared>, item_id: &str, job_id: &str, req: &Request
         Ok(text) => text,
         Err(err) => return board_fail(err),
     };
-    if text.trim().is_empty() {
-        return board_fail(Error::Invalid("reject text is empty".into()));
+    match act_return(shared, item_id, job_id, &text) {
+        Ok(_) => see_other("/board"),
+        Err(err) => board_fail(err),
     }
-    let loaded = {
-        let conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        match conn.query_row(
-            "SELECT item_id, state FROM jobs WHERE id = ?1",
-            params![job_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        ) {
-            Ok(row) => Ok(row),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::NotFound(job_id.to_string())),
-            Err(err) => Err(Error::Sqlite(err)),
-        }
-    };
-    let (owner, state_name) = match loaded {
-        Ok(row) => row,
-        Err(err) => return board_fail(err),
-    };
-    if owner != item_id {
-        return board_fail(Error::NotFound(job_id.to_string()));
-    }
-    if state_name != "awaiting_accept" {
-        return board_fail(Error::Conflict {
-            state: state_name,
-            message: "send back requires awaiting_accept".into(),
-        });
-    }
-    let rejected = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::reject_job(&mut conn, job_id, text.trim())
-    };
-    if let Err(err) = rejected {
-        return board_fail(err);
-    }
-    maybe_auto_implement(shared, job_id);
-    see_other("/board")
 }
 
 fn see_other(location: &str) -> Response {
@@ -1654,71 +2762,24 @@ fn maybe_auto_apply(shared: &Arc<Shared>, id: &str) {
 }
 
 fn board_apply(shared: &Arc<Shared>, id: &str) -> Response {
-    let applied = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::approve_change(&mut conn, id)
-    };
-    if let Err(err) = applied {
-        return board_fail(err);
+    match act_apply(shared, id) {
+        Ok(_) => see_other("/board"),
+        Err(err) => board_fail(err),
     }
-    maybe_auto_apply(shared, id);
-    see_other("/board")
 }
 
 fn board_drop(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
     let word = match form_field(&req.body, "confirm") {
-        Ok(word) => word.trim().to_string(),
+        Ok(word) => word,
         Err(err) => return board_fail(err),
     };
-    let expected = {
-        let conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        match state::drop_confirm_word(&conn, id) {
-            Ok(word) => word.map(str::to_string),
-            Err(err) => return board_fail(err),
+    match act_drop(shared, id, &word) {
+        Ok(_) => see_other(&format!("/i/{id}/card")),
+        Err(Error::Invalid(message)) if message.starts_with("type ") => {
+            card_drop_refused(shared, id, &message)
         }
-    };
-    let Some(expected) = expected else {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        return match state::drop_item(&mut conn, id, false) {
-            Ok(()) => see_other(&format!("/i/{id}/card")),
-            Err(err) => board_fail(err),
-        };
-    };
-    if word != expected {
-        return card_drop_refused(shared, id, &format!("type {expected}"));
+        Err(err) => board_fail(err),
     }
-    let force = expected == "drop force";
-    if force {
-        if let Err(err) = claim::empty_spawned_groups(&shared.db, id) {
-            return board_fail(err);
-        }
-    }
-    let dropped = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::drop_item(&mut conn, id, force)
-    };
-    if let Err(err) = dropped {
-        if let Error::Conflict { message, .. } = &err {
-            if message == "drop requires --force" {
-                return card_drop_refused(shared, id, "type drop force");
-            }
-        }
-        return board_fail(err);
-    }
-    let _ = publish_card(shared, id);
-    see_other(&format!("/i/{id}/card"))
 }
 
 fn card_drop_refused(shared: &Shared, id: &str, message: &str) -> Response {
@@ -1742,18 +2803,10 @@ fn board_reject(shared: &Arc<Shared>, id: &str, req: &Request) -> Response {
         Ok(text) => text,
         Err(err) => return board_fail(err),
     };
-    let rejected = {
-        let mut conn = match lock_db(&shared.db) {
-            Ok(conn) => conn,
-            Err(err) => return board_fail(err),
-        };
-        state::reject_change(&mut conn, id, &text)
-    };
-    if let Err(err) = rejected {
-        return board_fail(err);
+    match act_reject(shared, id, &text) {
+        Ok(_) => see_other("/board"),
+        Err(err) => board_fail(err),
     }
-    maybe_auto_prepare(shared, id);
-    see_other("/board")
 }
 
 fn maybe_auto_implement_item(shared: &Arc<Shared>, item_id: &str) {
@@ -3389,15 +4442,8 @@ fn board_compose(shared: &Shared, item_id: &str, req: &Request) -> Response {
         Ok(text) => text,
         Err(err) => return board_fail(err),
     };
-    let created = match create_draft(shared, item_id, &text, None, Vec::new()) {
-        Ok(id) => id,
-        Err(err) => return board_fail(err),
-    };
-    match perform_send(shared, &created, None) {
-        Ok(item_id) => {
-            let _ = publish_card(shared, &item_id);
-            see_other(&format!("/i/{item_id}/card"))
-        }
+    match act_compose(shared, item_id, &text, None) {
+        Ok(done) => see_other(&format!("/i/{}/card", done.id)),
         Err(err) => board_fail(err),
     }
 }
@@ -3407,23 +4453,15 @@ fn board_send_message(shared: &Shared, item_id: &str, message_id: &str, req: &Re
         Ok(text) => text,
         Err(err) => return board_fail(err),
     };
-    match perform_send(shared, message_id, Some(&text)) {
-        Ok(sent_item) if sent_item == item_id => {
-            let _ = publish_card(shared, &sent_item);
-            see_other(&format!("/i/{sent_item}/card"))
-        }
-        Ok(_) => board_fail(Error::NotFound(message_id.to_string())),
+    match act_send(shared, item_id, message_id, &text) {
+        Ok(done) => see_other(&format!("/i/{}/card", done.id)),
         Err(err) => board_fail(err),
     }
 }
 
 fn board_discard_message(shared: &Shared, item_id: &str, message_id: &str) -> Response {
-    match perform_discard(shared, message_id) {
-        Ok(discarded) if discarded == item_id => {
-            let _ = publish_card(shared, &discarded);
-            see_other(&format!("/i/{discarded}/card"))
-        }
-        Ok(_) => board_fail(Error::NotFound(message_id.to_string())),
+    match act_discard(shared, item_id, message_id) {
+        Ok(done) => see_other(&format!("/i/{}/card", done.id)),
         Err(err) => board_fail(err),
     }
 }
@@ -7144,6 +8182,51 @@ mod tests {
         );
         assert_eq!(bad.status, 400, "{}", String::from_utf8_lossy(&bad.body));
         assert!(String::from_utf8_lossy(&bad.body).contains("project"));
+        drop(running);
+    }
+
+    #[test]
+    fn a_frame_ping_shares_the_socket_with_http_and_the_document_port_stays_http() {
+        let root = scratch_dir();
+        let _rm = Rm(root.clone());
+        let (cfg, running) = boot_at(&root).unwrap();
+        let mut stream = UnixStream::connect(&cfg.socket_path).unwrap();
+        keel_wire::write_message(&mut stream, keel_wire::TAG_REQUEST, 4, &keel_wire::Request::Ping)
+            .unwrap();
+        let (header, response): (keel_wire::Header, keel_wire::Response) =
+            keel_wire::read_message(&mut stream, None).unwrap();
+        assert_eq!(header.corr, 4);
+        assert_eq!(response, keel_wire::Response::Pong);
+        keel_wire::write_message(
+            &mut stream,
+            keel_wire::TAG_REQUEST,
+            5,
+            &keel_wire::Request::Board,
+        )
+        .unwrap();
+        let (_, board): (keel_wire::Header, keel_wire::Response) =
+            keel_wire::read_message(&mut stream, None).unwrap();
+        assert_eq!(
+            board,
+            keel_wire::Response::Board(keel_wire::BoardSnap {
+                items: Vec::new(),
+                permits: Vec::new(),
+                plan_review: Vec::new(),
+                feedback: Vec::new(),
+            })
+        );
+        drop(stream);
+        let status = api(&cfg, "GET", "/v1/status", None);
+        assert_eq!(status.status, 200);
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", cfg.port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        keel_wire::write_message(&mut tcp, keel_wire::TAG_REQUEST, 1, &keel_wire::Request::Ping)
+            .unwrap();
+        std::io::Write::write_all(&mut tcp, b"\r\n\r\n").unwrap();
+        let response = http::read_response(&mut tcp).unwrap();
+        assert_ne!(response.status, 200);
+        assert!(!response.body.starts_with(&[0]));
         drop(running);
     }
 
