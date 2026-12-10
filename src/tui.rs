@@ -1308,7 +1308,9 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
         (Mode::Normal, Focus::List, _) => {
             "j/k  < > width  enter card  i file  f filter  a act  ? help  q quit"
         }
-        (Mode::Normal, Focus::Card, Section::Jobs) => "[ ] section  j/k job  a accept  F fix  b return  esc list",
+        (Mode::Normal, Focus::Card, Section::Jobs) => {
+            "[ ] section  j/k job  a accept  A all  F fix  b return  esc list"
+        }
         (Mode::Normal, Focus::Card, Section::Talk) => "[ ] section  j/k  space  s send  c compose  n comment",
         (Mode::Normal, Focus::Card, Section::Plan) => "[ ] section  j/k  p older  P current  n comment",
         (Mode::Normal, Focus::Card, _) => "[ ] section  j/k  n comment  d drop  e repo  ? help",
@@ -1355,6 +1357,7 @@ card
   n       comment
   e       repo and branch, when the card has none
   a       accept the selected job, otherwise approve
+  A       accept every ready job. A selected permit still takes A as always
   F       send a review back
   b       send a manual job back
   s D     send or discard the draft under the cursor
@@ -1756,6 +1759,13 @@ impl App {
             Key::Char('n') => self.begin_comment(),
             Key::Char('e') => self.begin_repo(),
             Key::Char('a') => self.card_approve(),
+            Key::Char('A') => {
+                let permit = self.permit('A');
+                if !permit.is_empty() {
+                    return permit;
+                }
+                self.accept_ready_jobs()
+            }
             Key::Char('F') => self.fix_job(),
             Key::Char('b') => self.begin_return(),
             Key::Char('s') => self.begin_send(),
@@ -1770,7 +1780,7 @@ impl App {
             Key::Char('x') => self.begin_reject(),
             Key::Char('d') => self.begin_drop(),
             Key::Char('m') => self.arm_merge(),
-            Key::Char(ch @ ('y' | 'A')) => self.permit(ch),
+            Key::Char('y') => self.permit('y'),
             Key::Char(ch) if ch.is_ascii_digit() && ch != '0' => self.digit(ch),
             _ => vec![],
         }
@@ -2036,6 +2046,33 @@ impl App {
             }
         }
         self.approve_item()
+    }
+
+    /// Every job the board would show an accept control for. A permit still
+    /// owns capital A, so this runs only when the selected row is not one.
+    fn accept_ready_jobs(&mut self) -> Vec<Effect> {
+        let Some(card) = self.card.as_ref() else {
+            self.message = "open the card first".into();
+            return vec![];
+        };
+        let ready: Vec<String> = card
+            .jobs
+            .iter()
+            .filter(|job| job.can_accept)
+            .map(|job| job.id.clone())
+            .collect();
+        if ready.is_empty() {
+            self.message = "no job is ready to accept".into();
+            return vec![];
+        }
+        let item_id = card.id.clone();
+        ready
+            .into_iter()
+            .map(|job_id| Effect::Accept {
+                item_id: item_id.clone(),
+                job_id,
+            })
+            .collect()
     }
 
     fn approve_item(&mut self) -> Vec<Effect> {
@@ -3418,5 +3455,61 @@ mod tests {
         let text = lines.iter().map(line_text).collect::<Vec<_>>().join("\n");
         assert!(text.contains("queued"), "{text}");
         assert!(!text.contains("planned"), "{text}");
+    }
+
+    fn job_row(id: &str, accept: bool) -> keel_wire::JobRow {
+        keel_wire::JobRow {
+            id: id.into(),
+            title: id.into(),
+            state: "feedback_pending".into(),
+            kind: "code".into(),
+            parent_id: None,
+            container: false,
+            outcome: None,
+            failure: None,
+            can_accept: accept,
+            can_fix: false,
+            can_return: false,
+            has_review: false,
+        }
+    }
+
+    #[test]
+    fn capital_a_accepts_every_ready_job_unless_a_permit_is_selected() {
+        let mut app = app(vec![item("k_1", "implementing")]);
+        app.focus = Focus::Card;
+        let mut card = sample_card("k_1", "implementing");
+        card.jobs = vec![job_row("j_yes", true), job_row("j_no", false), job_row("j_also", true)];
+        app.card = Some(card);
+        assert_eq!(
+            app.on_key(Key::Char('A')),
+            vec![
+                Effect::Accept {
+                    item_id: "k_1".into(),
+                    job_id: "j_yes".into(),
+                },
+                Effect::Accept {
+                    item_id: "k_1".into(),
+                    job_id: "j_also".into(),
+                },
+            ]
+        );
+
+        app.rows = vec![job("j_perm", Some("permission"))];
+        app.selected = 0;
+        assert_eq!(
+            app.on_key(Key::Char('A')),
+            vec![Effect::Permit {
+                kind: Kind::Job,
+                id: "j_perm".into(),
+                choice: "A".into(),
+            }]
+        );
+
+        app.rows = vec![item("k_1", "implementing")];
+        app.selected = 0;
+        app.card.as_mut().unwrap().jobs = vec![job_row("j_no", false)];
+        assert!(app.on_key(Key::Char('A')).is_empty());
+        assert_eq!(app.message, "no job is ready to accept");
     }
 }
