@@ -296,8 +296,9 @@ fn commit_release(
 }
 
 /// Startup passes `startup` so a spawned group is killed even if the timer has
-/// not expired. A null pid is left leased. External pids are not signaled.
-/// The id list is not the signal decision: each row is read again first.
+/// not expired. A null pid is left leased for session recovery. External pids
+/// are not signaled. The id list is not the signal decision: each row is read
+/// again first.
 pub fn reap(db: &Mutex<Connection>, data_dir: &Path, startup: bool) -> Result<()> {
     reap_at(db, data_dir, data_dir, startup)
 }
@@ -2022,11 +2023,14 @@ fn build_prompt(
                 out.push('\n');
             }
             out.push_str(
-                "Result schema (JSON object):\n{\"diff\":\"\",\"ready\":false,\"summary\":\"\"}\n",
+                "Result schema (JSON object):\n{\"diff\":\"\",\"ready\":false,\"summary\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]}\n",
             );
             out.push_str("diff is the dry-run output. It must not be empty.\n");
             out.push_str(
                 "ready is true only when this dry run can be applied. false keeps approve hidden. summary is required then, and it is the note on the board.\n",
+            );
+            out.push_str(
+                "You cannot post to Teams. messages is optional. When it is set, it replaces this card's unsent agent drafts. Omit it and those drafts stay. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
             );
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
@@ -2421,6 +2425,10 @@ mod tests {
         let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
         assert!(prompt.contains("\"ready\""), "{prompt}");
         assert!(prompt.contains("ready is true only when"), "{prompt}");
+        assert!(
+            prompt.contains("replaces this card's unsent agent drafts"),
+            "{prompt}"
+        );
         release(&db, Target::Item, &id, Release::human(), &root).unwrap();
 
         db.lock()

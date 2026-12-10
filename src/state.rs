@@ -202,6 +202,9 @@ impl Role {
 pub enum ReleaseCause {
     Human,
     Expiry,
+    /// The daemon restarted, or the lease expired with no process id.
+    /// This is not a failed plan. Auto-plan may start the same step again.
+    Restart,
 }
 
 /// One release or expiry. The pid fact, the optional MCP token, and the row
@@ -238,6 +241,16 @@ impl Release {
             force: false,
             claim_token: None,
             pid_gone,
+            stamp: None,
+        }
+    }
+
+    pub fn restart() -> Self {
+        Self {
+            cause: ReleaseCause::Restart,
+            force: false,
+            claim_token: None,
+            pid_gone: false,
             stamp: None,
         }
     }
@@ -1003,7 +1016,7 @@ pub fn release_item(conn: &mut Connection, item_id: &str, release: Release) -> R
             ItemState::Revising => ItemState::AwaitingPlanReview,
             // The conflict stays. Releasing the fixer or the reviewer does not merge.
             ItemState::MergeConflict => ItemState::MergeConflict,
-            // A dead prepare or apply is not started again.
+            // A human release stays here. A restart is claimed again by the sweep.
             ItemState::Preparing => ItemState::Preparing,
             ItemState::Applying => ItemState::Applying,
             _ => {
@@ -1031,7 +1044,7 @@ pub fn release_item(conn: &mut Connection, item_id: &str, release: Release) -> R
             kind,
             Some(item.state.as_str()),
             Some(next.as_str()),
-            None,
+            release_detail(&release),
         )?;
         Ok(())
     })
@@ -1075,7 +1088,7 @@ pub fn release_job(conn: &mut Connection, job_id: &str, release: Release) -> Res
             kind,
             Some(job.state.as_str()),
             Some(next.as_str()),
-            None,
+            release_detail(&release),
         )?;
         Ok(())
     })
@@ -1756,6 +1769,9 @@ pub fn submit_prepare(
     } else {
         Some(result_text(&object, "summary")?)
     };
+    // Absent leaves the card's drafts alone. Present, including an empty
+    // array, replaces unsent agent drafts with this list.
+    let drafts = optional_message_drafts(&object)?;
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
         if item.kind != "ops" || item.state != ItemState::Preparing {
@@ -1767,6 +1783,10 @@ pub fn submit_prepare(
             "UPDATE items SET prepare_json = ?1, apply_json = NULL, updated_at = ?2 WHERE id = ?3",
             params![document, now, item_id],
         )?;
+        if let Some(drafts) = &drafts {
+            discard_unsent_agent_drafts(tx, item_id)?;
+            store_drafts(tx, item_id, None, "agent", drafts, &now)?;
+        }
         clear_item_claim(
             tx,
             item_id,
@@ -1973,6 +1993,28 @@ pub(crate) fn is_stuck_block(err: &Error) -> bool {
 
 fn message_drafts(document: &str) -> Result<Vec<MessageDraft>> {
     message_drafts_from(&result_object(document)?)
+}
+
+/// `None` when `messages` is omitted. An empty array is present and clears drafts.
+fn optional_message_drafts(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<Vec<MessageDraft>>> {
+    match object.get("messages") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(_) => Ok(Some(message_drafts_from(object)?)),
+    }
+}
+
+/// Agent drafts still on the card, not yet handed to the outbox. A person's
+/// draft, a queued message, and a job's own draft stay.
+fn discard_unsent_agent_drafts(tx: &Transaction, item_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE messages SET state = 'discarded'
+         WHERE item_id = ?1 AND job_id IS NULL AND author = 'agent'
+           AND state = 'draft' AND file_name IS NULL",
+        params![item_id],
+    )?;
+    Ok(())
 }
 
 /// `mentions` is the list the flow posts. `mention` is the older single person.
@@ -4711,6 +4753,14 @@ struct HeldLease {
     pid: Option<i64>,
 }
 
+fn release_detail(release: &Release) -> Option<&'static str> {
+    if release.cause == ReleaseCause::Restart {
+        Some("restart")
+    } else {
+        None
+    }
+}
+
 fn held_lease(token: Option<&str>, external: bool, pid: Option<i64>) -> Option<HeldLease> {
     token.map(|token| HeldLease {
         token: token.to_string(),
@@ -4734,7 +4784,8 @@ fn authorize_release(
             if release.force {
                 return Err(Error::Invalid("expiry has no --force".into()));
             }
-            // A null pid is the pre-spawn window. Only a human release clears it.
+            // A null pid is the pre-spawn window. Only a human release, or a
+            // restart of a lost session, clears it. Expiry still refuses.
             if held.pid.is_none() {
                 return Err(conflict(state, "null claim_pid is not expired"));
             }
@@ -4760,6 +4811,12 @@ fn authorize_release(
                 ));
             }
             Ok((HUMAN, "release"))
+        }
+        ReleaseCause::Restart => {
+            if held.pid.is_some() {
+                return Err(conflict(state, "restart is for a session with no pid"));
+            }
+            Ok((REAPER, "release"))
         }
     }
 }
@@ -6187,6 +6244,21 @@ mod tests {
         assert_eq!(item_state(&mut conn, &id), "inbox");
         let (state, _) = conflict_of(release_item(&mut conn, &id, Release::human()));
         assert_eq!(state, "inbox");
+
+        claim_item(&mut conn, &id, ClaimSpec::daemon("claude:plan", Role::Plan)).unwrap();
+        release_item(&mut conn, &id, Release::restart()).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "inbox");
+        let (kind, detail): (String, Option<String>) = conn
+            .query_row(
+                "SELECT kind, detail FROM events
+                 WHERE item_id = ?1 AND kind = 'release'
+                 ORDER BY id DESC LIMIT 1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "release");
+        assert_eq!(detail.as_deref(), Some("restart"));
     }
 
     #[test]
@@ -6562,6 +6634,87 @@ mod tests {
             &id,
             &held.token,
             r#"{"diff":"old=0 new=1","ready":true}"#,
+        )
+        .unwrap();
+        // messages was omitted, so a draft already on the card would stay.
+        // A later prepare that sets messages replaces only unsent agent drafts.
+        conn.execute(
+            "UPDATE items SET state = 'preparing', reply_target = ?2 WHERE id = ?1",
+            params![id, CHAT_TARGET],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (
+                id, item_id, target_json, text, state, author, created_at
+             ) VALUES
+                ('m_agent', ?1, ?2, 'old draft', 'draft', 'agent', '2026-01-01T00:00:00Z'),
+                ('m_human', ?1, ?2, 'keep mine', 'draft', 'human', '2026-01-01T00:00:01Z'),
+                ('m_sent', ?1, ?2, 'already out', 'queued', 'agent', '2026-01-01T00:00:02Z')",
+            params![id, CHAT_TARGET],
+        )
+        .unwrap();
+        // The queued row needs a file name so it counts as handed off.
+        conn.execute(
+            "UPDATE messages SET file_name = 'keel-sent.json' WHERE id = 'm_sent'",
+            [],
+        )
+        .unwrap();
+        let drafting = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:prepare", Role::Prepare),
+        )
+        .unwrap();
+        submit_prepare(
+            &mut conn,
+            &id,
+            &drafting.token,
+            r#"{"diff":"old=0 new=1","ready":true,"messages":[{"text":"flag is about to change"}]}"#,
+        )
+        .unwrap();
+        let rows = message_rows(&conn, &id);
+        assert!(rows
+            .iter()
+            .any(|row| row.0 == "draft" && row.1 == "keep mine"));
+        assert!(rows
+            .iter()
+            .any(|row| row.0 == "queued" && row.1 == "already out"));
+        assert!(rows
+            .iter()
+            .any(|row| row.0 == "draft" && row.1 == "flag is about to change"));
+        assert!(rows
+            .iter()
+            .any(|row| row.0 == "discarded" && row.1 == "old draft"));
+        assert!(!rows
+            .iter()
+            .any(|row| row.0 == "draft" && row.1 == "old draft"));
+        reject_change(&mut conn, &id, "leave the drafts").unwrap();
+        let held_again = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:prepare", Role::Prepare),
+        )
+        .unwrap();
+        submit_prepare(
+            &mut conn,
+            &id,
+            &held_again.token,
+            r#"{"diff":"old=0 new=1","ready":true,"messages":[]}"#,
+        )
+        .unwrap();
+        let rows = message_rows(&conn, &id);
+        assert!(rows
+            .iter()
+            .any(|row| { row.0 == "discarded" && row.1 == "flag is about to change" }));
+        assert!(!rows
+            .iter()
+            .any(|row| row.0 == "draft" && row.1 == "flag is about to change"));
+        assert!(rows
+            .iter()
+            .any(|row| row.0 == "draft" && row.1 == "keep mine"));
+        conn.execute(
+            "UPDATE items SET reply_target = NULL WHERE id = ?1",
+            params![id],
         )
         .unwrap();
 

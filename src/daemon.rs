@@ -152,12 +152,15 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
     });
     // Before accept, so a restart cannot hand the worktree to a new claim
     // while the previous group is still alive. Failures leave the row leased.
+    // A null pid is left leased. Recovery runs after this so a group the reap
+    // kills is not one recovery just started.
     let _ = claim::reap_at(
         &shared.db,
         &shared.config.data_dir,
         &shared.config.work_root,
         true,
     );
+    recover_lost_sessions(&shared, false);
     // Do not wait for the first reap. A card left in the inbox is filed now.
     spawn_board_file(&shared);
     let mut next_reap = Instant::now() + Duration::from_secs(30);
@@ -198,9 +201,15 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                     &shared.config.work_root,
                     false,
                 );
+                // An expired Herdr lease has no pid. Submit a result, resume
+                // a live session, or start the step again. A `keel claim` is
+                // not in this set.
+                recover_lost_sessions(&shared, true);
                 sweep_auto_plan(&shared);
                 sweep_auto_revise(&shared);
                 sweep_auto_implement(&shared);
+                sweep_auto_prepare(&shared);
+                sweep_auto_apply(&shared);
                 sweep_dirty_local(&shared);
                 sweep_auto_review(&shared);
                 sweep_feedback(&shared);
@@ -2637,22 +2646,11 @@ fn wants_auto_revise(conn: &Connection, id: &str) -> Result<bool> {
     let Some(point_at) = newest else {
         return Ok(false);
     };
-    let claimed_at = conn
-        .query_row(
-            "SELECT MAX(e.at) FROM events e
-             WHERE e.item_id = ?1 AND e.kind = 'claim' AND e.detail = 'revise'
-               AND NOT EXISTS (
-                 SELECT 1 FROM events r
-                 WHERE r.item_id = e.item_id AND r.kind = 'release' AND r.at = e.at
-               )",
-            params![id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
+    let claimed_at = role_claim_at(conn, id, "revise")?;
     // Same-second claim and remark compare equal. A later claim is newer and
     // stays put, so a revise that dies after it started does not loop. A claim
-    // released in that same second never started, so it does not count.
+    // released in that same second never started, so it does not count. A
+    // later release marked restart closed the claim without a failed revise.
     Ok(claimed_at.is_none_or(|at| point_at >= at))
 }
 
@@ -2746,7 +2744,8 @@ fn spawn_board_file(shared: &Arc<Shared>) {
     );
 }
 
-/// Plan approval, or a rejected diff, starts prepare. A released prepare is not started again.
+/// Plan approval, or a rejected diff, starts prepare. A human release stays
+/// in `preparing`. A restart is claimed again by `sweep_auto_prepare`.
 fn maybe_auto_prepare(shared: &Arc<Shared>, id: &str) {
     if !shared.auto_revise {
         return;
@@ -2759,6 +2758,74 @@ fn maybe_auto_apply(shared: &Arc<Shared>, id: &str) {
         return;
     }
     start_auto(shared, Target::Item, id, state::Role::Apply);
+}
+
+fn sweep_auto_prepare(shared: &Arc<Shared>) {
+    sweep_restarted_items(
+        shared,
+        "preparing",
+        "preparing",
+        "prepare",
+        state::Role::Prepare,
+    );
+}
+
+fn sweep_auto_apply(shared: &Arc<Shared>) {
+    sweep_restarted_items(shared, "applying", "applying", "apply", state::Role::Apply);
+}
+
+/// A human release of prepare or apply stays where it is. Only a restart,
+/// with no later claim of that role, starts the step again.
+fn sweep_restarted_items(
+    shared: &Arc<Shared>,
+    state_name: &str,
+    from_state: &str,
+    detail: &str,
+    role: state::Role,
+) {
+    if !shared.auto_revise {
+        return;
+    }
+    let ids = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT id FROM items
+             WHERE state = ?1 AND claim_token IS NULL
+             ORDER BY updated_at, id",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return,
+        };
+        let rows = match stmt.query_map(params![state_name], |row| row.get::<_, String>(0)) {
+            Ok(rows) => rows,
+            Err(_) => return,
+        };
+        rows.flatten().collect::<Vec<_>>()
+    };
+    for id in ids {
+        let restart = {
+            let Ok(conn) = lock_db(&shared.db) else {
+                return;
+            };
+            match pending_restart(&conn, &id, from_state, detail) {
+                Ok(restart) => restart,
+                Err(err) => {
+                    note_log(
+                        &shared.config.data_dir,
+                        &id,
+                        &format!("auto {detail}: {err}"),
+                    );
+                    continue;
+                }
+            }
+        };
+        if !restart || ticket_is_busy(shared, Target::Item, &id) {
+            continue;
+        }
+        start_auto(shared, Target::Item, &id, role);
+    }
 }
 
 fn board_apply(shared: &Arc<Shared>, id: &str) -> Response {
@@ -3089,15 +3156,8 @@ fn wants_auto_review(conn: &Connection, id: &str) -> Result<bool> {
     let Some(trigger_at) = trigger else {
         return Ok(false);
     };
-    let claimed_at = conn
-        .query_row(
-            "SELECT MAX(at) FROM events
-             WHERE job_id = ?1 AND kind = 'claim' AND detail = 'review'",
-            params![id],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
+    // A restart closed the review without a verdict. The next sweep starts it.
+    let claimed_at = open_claim_at(conn, "job_id", id, "review", "in_review")?;
     Ok(claimed_at.is_none_or(|at| trigger_at > at))
 }
 
@@ -3287,14 +3347,30 @@ fn wants_auto_implement(conn: &Connection, id: &str) -> Result<bool> {
     };
     // A claim, or a handoff that died before the agent did any work, is newer
     // than approve until a person retries. Same-second rows compare by id.
+    // A release marked restart closed the claim. It is not a failed implement.
     let blocker = latest_event(
         conn,
-        "SELECT at, id FROM events
-         WHERE job_id = ?1 AND (
-            (kind = 'claim' AND detail = 'implement')
-            OR kind IN ('fail_clean', 'fail_dirty')
+        "SELECT at, id FROM events e
+         WHERE e.job_id = ?1 AND (
+            (e.kind = 'claim' AND e.detail = 'implement'
+             AND NOT EXISTS (
+               SELECT 1 FROM events r
+               WHERE r.job_id = e.job_id
+                 AND r.kind = 'release'
+                 AND r.detail = 'restart'
+                 AND r.from_state = 'implementing'
+                 AND (r.at > e.at OR (r.at = e.at AND r.id > e.id))
+                 AND NOT EXISTS (
+                   SELECT 1 FROM events c
+                   WHERE c.job_id = e.job_id
+                     AND c.kind = 'claim'
+                     AND (c.at > e.at OR (c.at = e.at AND c.id > e.id))
+                     AND (c.at < r.at OR (c.at = r.at AND c.id < r.id))
+                 )
+             ))
+            OR e.kind IN ('fail_clean', 'fail_dirty')
          )
-         ORDER BY at DESC, id DESC LIMIT 1",
+         ORDER BY e.at DESC, e.id DESC LIMIT 1",
         id,
     )?;
     Ok(blocker.is_none_or(|(at, event_id)| {
@@ -4006,17 +4082,88 @@ fn max_event(
 }
 
 fn role_claim_at(conn: &Connection, id: &str, detail: &str) -> Result<Option<String>> {
-    let at = conn.query_row(
+    open_claim_at(conn, "item_id", id, detail, restart_from_state(detail))
+}
+
+/// Latest claim of this role that was not closed in the same second, and not
+/// closed later by a restart of the same step. A restart on another step of
+/// the same card does not count: its `from_state` is different, and a claim
+/// of any role between the two events keeps the earlier claim.
+fn open_claim_at(
+    conn: &Connection,
+    column: &str,
+    id: &str,
+    detail: &str,
+    from_state: &str,
+) -> Result<Option<String>> {
+    let column = match column {
+        "item_id" | "job_id" => column,
+        _ => return Err(Error::Invalid("claim scope".into())),
+    };
+    let sql = format!(
         "SELECT MAX(e.at) FROM events e
-         WHERE e.item_id = ?1 AND e.kind = 'claim' AND e.detail = ?2
+         WHERE e.{column} = ?1 AND e.kind = 'claim' AND e.detail = ?2
            AND NOT EXISTS (
              SELECT 1 FROM events r
-             WHERE r.item_id = e.item_id AND r.kind = 'release' AND r.at = e.at
-           )",
-        params![id, detail],
-        |row| row.get::<_, Option<String>>(0),
-    )?;
+             WHERE r.{column} = e.{column} AND r.kind = 'release' AND r.at = e.at
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM events r
+             WHERE r.{column} = e.{column}
+               AND r.kind = 'release'
+               AND r.detail = 'restart'
+               AND r.from_state = ?3
+               AND (r.at > e.at OR (r.at = e.at AND r.id > e.id))
+               AND NOT EXISTS (
+                 SELECT 1 FROM events c
+                 WHERE c.{column} = e.{column}
+                   AND c.kind = 'claim'
+                   AND (c.at > e.at OR (c.at = e.at AND c.id > e.id))
+                   AND (c.at < r.at OR (c.at = r.at AND c.id < r.id))
+               )
+           )"
+    );
+    let at = conn.query_row(&sql, params![id, detail, from_state], |row| {
+        row.get::<_, Option<String>>(0)
+    })?;
     Ok(at)
+}
+
+fn restart_from_state(detail: &str) -> &'static str {
+    match detail {
+        "plan" => "planning",
+        "revise" => "revising",
+        "prepare" => "preparing",
+        "apply" => "applying",
+        "implement" => "implementing",
+        "review" => "in_review",
+        "resolve" | "resolve_review" => "merge_conflict",
+        _ => "",
+    }
+}
+
+/// A restart released this step and nothing has claimed it since.
+fn pending_restart(conn: &Connection, id: &str, from_state: &str, detail: &str) -> Result<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM events r
+             WHERE r.item_id = ?1
+               AND r.kind = 'release'
+               AND r.detail = 'restart'
+               AND r.from_state = ?2
+               AND NOT EXISTS (
+                 SELECT 1 FROM events c
+                 WHERE c.item_id = r.item_id
+                   AND c.kind = 'claim'
+                   AND c.detail = ?3
+                   AND (c.at > r.at OR (c.at = r.at AND c.id > r.id))
+               )
+             LIMIT 1",
+            params![id, from_state, detail],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 fn later_at(left: Option<String>, right: Option<String>) -> Option<String> {
@@ -4109,6 +4256,297 @@ fn record_handoff_failure(
             id,
             &format!("auto {}: {record}", role.as_str()),
         );
+    }
+}
+
+struct LostSession {
+    target: Target,
+    id: String,
+    item_id: String,
+    token: String,
+    role: state::Role,
+    claude: bool,
+    job_worktree: Option<String>,
+    permission_mode: Option<String>,
+    plan_json: Option<String>,
+}
+
+/// Pid-less Claude and Grok leases the daemon opened. `expired_only` is the
+/// timer: a live waiter is still renewing, so only an expired Claude lease
+/// is touched. Startup passes false and also picks up a lease that has not
+/// expired yet. `keel claim` uses another worker prefix and is left leased.
+fn recover_lost_sessions(shared: &Arc<Shared>, expired_only: bool) {
+    let rows = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match lost_sessions(&conn, expired_only) {
+            Ok(rows) => rows,
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    "daemon",
+                    &format!("recover: {err}"),
+                );
+                return;
+            }
+        }
+    };
+    for row in rows {
+        recover_one(shared, row);
+    }
+}
+
+fn lost_sessions(conn: &Connection, expired_only: bool) -> Result<Vec<LostSession>> {
+    let expired = if expired_only { 1 } else { 0 };
+    let mut stmt = conn.prepare(
+        "SELECT kind, id, item_id, claim_token, claim_role, claim_worker,
+                worktree, permission_mode, plan_json
+         FROM (
+            SELECT 'item' AS kind, i.id AS id, i.id AS item_id,
+                   i.claim_token AS claim_token, i.claim_role AS claim_role,
+                   i.claim_worker AS claim_worker, NULL AS worktree,
+                   NULL AS permission_mode, i.plan_json AS plan_json
+            FROM items i
+            WHERE i.claim_token IS NOT NULL
+              AND i.claim_pid IS NULL
+              AND i.claim_external = 0
+              AND i.claim_role IS NOT NULL
+              AND (i.claim_worker LIKE 'claude:%' OR i.claim_worker LIKE 'grok:%')
+              AND (?1 = 0 OR (
+                    i.claim_worker LIKE 'claude:%'
+                    AND i.lease_until IS NOT NULL
+                    AND i.lease_until <= strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                  ))
+            UNION ALL
+            SELECT 'job', j.id, j.item_id, j.claim_token, j.claim_role,
+                   j.claim_worker, j.worktree, j.permission_mode, i.plan_json
+            FROM jobs j
+            JOIN items i ON i.id = j.item_id
+            WHERE j.claim_token IS NOT NULL
+              AND j.claim_pid IS NULL
+              AND j.claim_external = 0
+              AND j.claim_role IS NOT NULL
+              AND (j.claim_worker LIKE 'claude:%' OR j.claim_worker LIKE 'grok:%')
+              AND (?1 = 0 OR (
+                    j.claim_worker LIKE 'claude:%'
+                    AND j.lease_until IS NOT NULL
+                    AND j.lease_until <= strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                  ))
+         )
+         ORDER BY kind, id",
+    )?;
+    let rows = stmt.query_map(params![expired], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+            row.get::<_, Option<String>>(8)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (kind, id, item_id, token, role, worker, worktree, mode, plan_json) = row?;
+        let Ok(role) = state::Role::parse(&role) else {
+            continue;
+        };
+        out.push(LostSession {
+            target: if kind == "job" {
+                Target::Job
+            } else {
+                Target::Item
+            },
+            id,
+            item_id,
+            token,
+            role,
+            claude: worker.starts_with("claude:"),
+            job_worktree: worktree,
+            permission_mode: mode,
+            plan_json,
+        });
+    }
+    Ok(out)
+}
+
+fn recover_one(shared: &Arc<Shared>, row: LostSession) {
+    let path = claim::result_path(&shared.config.data_dir, &row.id, row.role);
+    match claude::read_result(&path) {
+        Ok(Some(text)) => {
+            note_log(
+                &shared.config.data_dir,
+                &row.id,
+                &format!("recover {}: submit saved result", row.role.as_str()),
+            );
+            submit_saved_result(shared, &row, text);
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            note_log(
+                &shared.config.data_dir,
+                &row.id,
+                &format!("recover result: {err}"),
+            );
+            return;
+        }
+    }
+    if !row.claude {
+        restart_step(shared, &row);
+        return;
+    }
+    let herdr_bin = match crate::herdr::ensure_herdr_on_path() {
+        Ok(bin) => bin,
+        Err(err) => {
+            note_log(&shared.config.data_dir, &row.id, &format!("recover: {err}"));
+            return;
+        }
+    };
+    let mode = match session_mode(&row) {
+        Ok(mode) => mode,
+        Err(err) => {
+            note_log(&shared.config.data_dir, &row.id, &format!("recover: {err}"));
+            return;
+        }
+    };
+    let agent = crate::herdr::agent_name(&row.item_id, &claude::session_suffix(row.role, &mode));
+    match crate::herdr::agent_presence(&herdr_bin, &agent) {
+        Ok(crate::herdr::AgentPresence::Busy) => {
+            note_log(
+                &shared.config.data_dir,
+                &row.id,
+                &format!("recover {}: resume session", row.role.as_str()),
+            );
+            resume_session(Arc::clone(shared), row, herdr_bin, agent);
+        }
+        Ok(crate::herdr::AgentPresence::Absent | crate::herdr::AgentPresence::Finished) => {
+            restart_step(shared, &row);
+        }
+        Err(err) => note_log(&shared.config.data_dir, &row.id, &format!("recover: {err}")),
+    }
+}
+
+fn session_mode(row: &LostSession) -> Result<String> {
+    if let Some(mode) = row
+        .permission_mode
+        .as_deref()
+        .filter(|mode| !mode.is_empty())
+    {
+        return Ok(mode.to_string());
+    }
+    claude::mode_from_plan(row.role, row.plan_json.as_deref())
+}
+
+fn submit_saved_result(shared: &Arc<Shared>, row: &LostSession, text: String) {
+    let worktree = session_dir(&shared.config, row);
+    let shared = Arc::clone(shared);
+    let target = row.target;
+    let id = row.id.clone();
+    let role = row.role;
+    let token = row.token.clone();
+    let adapter = if row.claude { "claude" } else { "grok" };
+    thread::spawn(move || {
+        let expected = worktree
+            .as_ref()
+            .and_then(|path| crate::git::rev_parse(path, "HEAD").ok());
+        let launch = WorkerLaunch {
+            adapter,
+            target,
+            id,
+            role,
+            token,
+            worktree,
+            cohort: Vec::new(),
+        };
+        finish_worker(&shared, &launch, expected.as_deref(), Ok(Some(text)));
+    });
+}
+
+fn resume_session(shared: Arc<Shared>, row: LostSession, herdr_bin: PathBuf, agent: String) {
+    let output = claim::result_path(&shared.config.data_dir, &row.id, row.role);
+    let worktree = session_dir(&shared.config, &row);
+    thread::spawn(move || {
+        let expected = worktree
+            .as_ref()
+            .and_then(|path| crate::git::rev_parse(path, "HEAD").ok());
+        let launch = WorkerLaunch {
+            adapter: "claude",
+            target: row.target,
+            id: row.id.clone(),
+            role: row.role,
+            token: row.token.clone(),
+            worktree,
+            cohort: Vec::new(),
+        };
+        let result = claude::watch(
+            &shared.db, row.target, &row.id, &row.token, &herdr_bin, &agent, &output,
+        );
+        finish_worker(&shared, &launch, expected.as_deref(), result);
+    });
+}
+
+fn restart_step(shared: &Arc<Shared>, row: &LostSession) {
+    if let Err(err) = claim::release_at(
+        &shared.db,
+        row.target,
+        &row.id,
+        state::Release::restart(),
+        &shared.config.data_dir,
+        &shared.config.work_root,
+    ) {
+        note_log(
+            &shared.config.data_dir,
+            &row.id,
+            &format!("recover release: {err}"),
+        );
+        return;
+    }
+    note_log(
+        &shared.config.data_dir,
+        &row.id,
+        &format!("recover {}: restart", row.role.as_str()),
+    );
+    start_auto(shared, row.target, &row.id, row.role);
+}
+
+fn session_dir(config: &Config, row: &LostSession) -> Option<PathBuf> {
+    if let Some(path) = row.job_worktree.as_deref().filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let scratch = crate::config::scratch_dir(&config.work_root)
+        .join(&row.item_id)
+        .join(row.role.as_str());
+    if scratch.is_dir() {
+        return Some(scratch);
+    }
+    for slot in session_slots(&row.id, row.role) {
+        let path =
+            crate::config::worktree_slot(&config.data_dir, &config.work_root, &row.item_id, &slot);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn session_slots(id: &str, role: state::Role) -> Vec<String> {
+    match role {
+        state::Role::Plan => vec!["plan".into()],
+        state::Role::Revise => vec!["revise".into()],
+        state::Role::Implement => vec![id.into()],
+        state::Role::Review => vec![format!("{id}-review")],
+        state::Role::Resolve | state::Role::ResolveReview => {
+            vec!["integrate".into(), "pr".into()]
+        }
+        state::Role::Prepare | state::Role::Apply => Vec::new(),
     }
 }
 
@@ -8093,6 +8531,44 @@ mod tests {
         )
         .unwrap();
         assert!(!wants_auto_plan(&conn, &id, &teams).unwrap());
+        // Another step's restart does not reopen this plan.
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail, from_state)
+             VALUES ('2026-12-04T00:00:02Z', 'reaper', ?1, 'release', 'restart', 'implementing')",
+            params![id],
+        )
+        .unwrap();
+        assert!(!wants_auto_plan(&conn, &id, &teams).unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail, from_state)
+             VALUES ('2026-12-04T00:00:03Z', 'reaper', ?1, 'release', 'restart', 'planning')",
+            params![id],
+        )
+        .unwrap();
+        assert!(wants_auto_plan(&conn, &id, &teams).unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail, from_state)
+             VALUES ('2026-12-04T00:00:04Z', 'daemon', ?1, 'claim', 'plan', 'inbox'),
+                    ('2026-12-04T00:00:05Z', 'human', ?1, 'release', '', 'planning')",
+            params![id],
+        )
+        .unwrap();
+        assert!(!wants_auto_plan(&conn, &id, &teams).unwrap());
+        assert!(!pending_restart(&conn, &id, "preparing", "prepare").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail, from_state)
+             VALUES ('2026-12-04T00:00:06Z', 'reaper', ?1, 'release', 'restart', 'preparing')",
+            params![id],
+        )
+        .unwrap();
+        assert!(pending_restart(&conn, &id, "preparing", "prepare").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, kind, detail)
+             VALUES ('2026-12-04T00:00:07Z', 'daemon', ?1, 'claim', 'prepare')",
+            params![id],
+        )
+        .unwrap();
+        assert!(!pending_restart(&conn, &id, "preparing", "prepare").unwrap());
 
         let mut board = raw.clone();
         board.source = "board".into();
@@ -8102,6 +8578,64 @@ mod tests {
             .unwrap();
         let board_sources = BTreeSet::from(["board".to_string()]);
         assert!(wants_auto_plan(&conn, &unfiled, &board_sources).unwrap());
+    }
+
+    #[test]
+    fn lost_sessions_skip_a_cli_claim_and_an_unexpired_timer_row() {
+        let mut conn = crate::db::open_in_memory().unwrap();
+        let raw = RawIntake {
+            source: "cli".into(),
+            external_id: None,
+            title: "Held".into(),
+            body: "body".into(),
+            repo: None,
+            target_branch: None,
+            kind: "code".into(),
+            drop_reason: None,
+            link: None,
+            adapter: None,
+            reply_target: None,
+            project: None,
+        };
+        let cli = state::create_item(&mut conn, raw.clone()).unwrap();
+        state::claim_item(
+            &mut conn,
+            &cli,
+            state::ClaimSpec::daemon("cli:one", state::Role::Plan),
+        )
+        .unwrap();
+        let claude = state::create_item(&mut conn, raw.clone()).unwrap();
+        state::claim_item(
+            &mut conn,
+            &claude,
+            state::ClaimSpec::daemon("claude:one", state::Role::Plan),
+        )
+        .unwrap();
+        let grok = state::create_item(&mut conn, raw).unwrap();
+        state::claim_item(
+            &mut conn,
+            &grok,
+            state::ClaimSpec::daemon("grok:one", state::Role::Plan),
+        )
+        .unwrap();
+        let startup = lost_sessions(&conn, false).unwrap();
+        let ids: Vec<_> = startup.iter().map(|row| row.id.clone()).collect();
+        assert!(ids.contains(&claude), "{ids:?}");
+        assert!(ids.contains(&grok), "{ids:?}");
+        assert!(!ids.contains(&cli), "{ids:?}");
+        conn.execute("UPDATE items SET lease_until = '2999-01-01T00:00:00Z'", [])
+            .unwrap();
+        assert!(lost_sessions(&conn, true).unwrap().is_empty());
+        conn.execute(
+            "UPDATE items SET lease_until = '2000-01-01T00:00:00Z' WHERE id = ?1",
+            params![claude],
+        )
+        .unwrap();
+        let expired = lost_sessions(&conn, true).unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].id, claude);
+        assert!(expired[0].claude);
+        assert_eq!(expired[0].role, state::Role::Plan);
     }
 
     #[test]
@@ -8191,8 +8725,13 @@ mod tests {
         let _rm = Rm(root.clone());
         let (cfg, running) = boot_at(&root).unwrap();
         let mut stream = UnixStream::connect(&cfg.socket_path).unwrap();
-        keel_wire::write_message(&mut stream, keel_wire::TAG_REQUEST, 4, &keel_wire::Request::Ping)
-            .unwrap();
+        keel_wire::write_message(
+            &mut stream,
+            keel_wire::TAG_REQUEST,
+            4,
+            &keel_wire::Request::Ping,
+        )
+        .unwrap();
         let (header, response): (keel_wire::Header, keel_wire::Response) =
             keel_wire::read_message(&mut stream, None).unwrap();
         assert_eq!(header.corr, 4);
@@ -8221,8 +8760,13 @@ mod tests {
         let mut tcp = std::net::TcpStream::connect(("127.0.0.1", cfg.port)).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
-        keel_wire::write_message(&mut tcp, keel_wire::TAG_REQUEST, 1, &keel_wire::Request::Ping)
-            .unwrap();
+        keel_wire::write_message(
+            &mut tcp,
+            keel_wire::TAG_REQUEST,
+            1,
+            &keel_wire::Request::Ping,
+        )
+        .unwrap();
         std::io::Write::write_all(&mut tcp, b"\r\n\r\n").unwrap();
         let response = http::read_response(&mut tcp).unwrap();
         assert_ne!(response.status, 200);
@@ -9184,6 +9728,28 @@ mod tests {
             )
             .unwrap();
             assert!(wants_auto_implement(&conn, &leaf).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, job_id, kind, detail, from_state)
+                 VALUES ('2100-01-02T00:00:00Z', 'daemon', ?1, ?2, 'claim', 'implement', 'queued')",
+                params![id, leaf],
+            )
+            .unwrap();
+            assert!(!wants_auto_implement(&conn, &leaf).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, job_id, kind, detail, from_state)
+                 VALUES ('2100-01-02T00:00:01Z', 'reaper', ?1, ?2, 'release', 'restart', 'implementing')",
+                params![id, leaf],
+            )
+            .unwrap();
+            assert!(wants_auto_implement(&conn, &leaf).unwrap());
+            conn.execute(
+                "INSERT INTO events (at, actor, item_id, job_id, kind, detail, from_state)
+                 VALUES ('2100-01-02T00:00:02Z', 'daemon', ?1, ?2, 'claim', 'implement', 'queued'),
+                        ('2100-01-02T00:00:03Z', 'human', ?1, ?2, 'release', '', 'implementing')",
+                params![id, leaf],
+            )
+            .unwrap();
+            assert!(!wants_auto_implement(&conn, &leaf).unwrap());
         }
         drop(running);
     }
@@ -9232,6 +9798,13 @@ mod tests {
         )
         .unwrap();
         assert!(!wants_auto_review(&conn, "j_leaf").unwrap());
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, job_id, kind, detail, from_state)
+             VALUES ('2026-11-29T00:00:02Z', 'reaper', ?1, 'j_leaf', 'release', 'restart', 'in_review')",
+            params![id],
+        )
+        .unwrap();
+        assert!(wants_auto_review(&conn, "j_leaf").unwrap());
         conn.execute(
             "INSERT INTO events (at, actor, item_id, job_id, kind, from_state, to_state)
              VALUES ('2026-11-29T00:00:03Z', 'worker', ?1, 'j_leaf',

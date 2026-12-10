@@ -55,10 +55,12 @@ enum Leader {
     Reused,
 }
 
-/// Reaper predicate. A null pid is the unsupervised window and is never expired.
-/// An external pid is expired only when that pid is gone or was reused, and the
-/// caller must not signal it. A spawned leader whose starttime does not match
-/// is not expired here: signaling it would hit the wrong process.
+/// Reaper predicate. A null pid is left leased. It may be a Herdr session
+/// whose result is already on disk, or a `keel claim`. Session recovery
+/// tells those apart. An external pid is expired only when that pid is gone
+/// or was reused, and the caller must not signal it. A spawned leader whose
+/// starttime does not match is not expired here: signaling it would hit the
+/// wrong process.
 pub(crate) fn should_expire(lease: &ProcLease, startup: bool, expired: bool) -> bool {
     let Some(pid) = lease.pid else {
         return false;
@@ -787,6 +789,19 @@ mod tests {
     }
 
     #[test]
+    fn a_null_pid_is_left_for_session_recovery() {
+        let lease = ProcLease {
+            external: false,
+            pid: None,
+            pgid: None,
+            starttime: None,
+        };
+        assert!(!should_expire(&lease, true, true));
+        assert!(!should_expire(&lease, false, false));
+        assert!(!should_expire(&lease, false, true));
+    }
+
+    #[test]
     fn null_pid_is_not_requeued_and_a_live_external_pid_is_not_signaled() {
         let db = Mutex::new(open_in_memory().unwrap());
         let root = scratch();
@@ -832,6 +847,19 @@ mod tests {
             )
             .unwrap();
         claim::reap(&db, &root, true).unwrap();
+        let state_name: String = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_name, "planning");
+        // The timer does not expire a null pid either. Recovery does, and only
+        // for a daemon session, so a result on disk is not thrown away.
+        claim::reap(&db, &root, false).unwrap();
         let state_name: String = db
             .lock()
             .unwrap()
