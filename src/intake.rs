@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -70,6 +70,7 @@ pub(crate) fn build_prompt(
     skill: &str,
     cursor: &str,
     output: &Path,
+    checkpoint: &Path,
 ) -> String {
     let cursor = if cursor.is_empty() {
         "(none)".to_string()
@@ -79,14 +80,21 @@ pub(crate) fn build_prompt(
     format!(
         "You are Claude in the keel workspace. Do this intake yourself.\n\
          Do not spawn a subagent. Do not git checkout and do not git push.\n\
+         Run every command in the foreground, never in the background. Do not end your \
+         turn until the result file is written: Keel treats a finished turn as the end \
+         of the run and discards anything still running.\n\
          Keel command: env KEEL_PROFILE={profile} {keel}\n\
          Skill: {skill_name}\n\
          Cursor: {cursor}\n\
          Write the result JSON to {out}. The object is {{\"cursor\":\"...\"}}.\n\
-         A missing cursor keeps the previous one.\n\n\
+         A missing cursor keeps the previous one.\n\
+         Checkpoint: {checkpoint}. Overwrite it with {{\"cursor\":\"...\"}} each time every \
+         message up to that point is recorded. If this run stops before the result, \
+         Keel keeps that cursor, so the next run starts there.\n\n\
          {skill}\n",
         keel = keel_bin.display(),
         out = output.display(),
+        checkpoint = checkpoint.display(),
     )
 }
 
@@ -122,23 +130,27 @@ pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSourc
         herdr::AgentPresence::Finished => herdr::close_agent(&herdr_bin, &agent)?,
         herdr::AgentPresence::Absent => {}
     }
+    let output = config
+        .data_dir
+        .join("results")
+        .join(format!("intake-{}.json", source.name));
+    let checkpoint = config
+        .data_dir
+        .join("results")
+        .join(format!("intake-{}.checkpoint.json", source.name));
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // A run whose daemon went away (a restart) may have left a result or a
+    // checkpoint nobody read. Keep its cursor before the files are cleared.
+    let _ = keep_progress(db, &source.name, &[&output, &checkpoint]);
+    remove_if_present(&output)?;
+    remove_if_present(&checkpoint)?;
     mark_ran(db, &source.name)?;
     let cursor = stored_cursor(db, &source.name)?;
     let scratch =
         crate::config::scratch_dir(&config.work_root).join(format!("intake-{}", source.name));
     fs::create_dir_all(&scratch)?;
-    let output = config
-        .data_dir
-        .join("results")
-        .join(format!("intake-{}.json", source.name));
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::remove_file(&output) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
     let keel_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("keel"));
     let prompt = build_prompt(
         &keel_bin,
@@ -147,16 +159,68 @@ pub(crate) fn tick(db: &Mutex<Connection>, config: &Config, source: &IntakeSourc
         &skill,
         &cursor,
         &output,
+        &checkpoint,
     );
     herdr::prompt_claude(&herdr_bin, &agent, &scratch, "auto", &prompt, &[], None)?;
-    let text = wait_for_result(&herdr_bin, &agent, &output)?;
+    let deadline = Instant::now() + source.timeout;
+    let text = match wait_for_result(&herdr_bin, &agent, &output, deadline)? {
+        Waited::Result(text) => text,
+        stopped => {
+            if matches!(stopped, Waited::TimedOut) {
+                herdr::close_agent(&herdr_bin, &agent)?;
+            }
+            let kept = keep_progress(db, &source.name, &[&checkpoint])?;
+            let _ = fs::remove_file(&checkpoint);
+            let why = match stopped {
+                Waited::TimedOut => format!(
+                    "intake session passed its {}s timeout",
+                    source.timeout.as_secs()
+                ),
+                _ => "intake session ended before the result".to_string(),
+            };
+            let kept = match kept {
+                Some(cursor) => format!("checkpoint cursor {cursor} kept"),
+                None => "no checkpoint, cursor unchanged".to_string(),
+            };
+            return Err(Error::Invalid(format!("{why}; {kept}")));
+        }
+    };
     let parsed = cursor_from_result(&text);
     if let Ok(Some(next)) = &parsed {
         save_cursor(db, &source.name, next)?;
+    } else {
+        // A result with no usable cursor still keeps what the checkpoint reached.
+        let _ = keep_progress(db, &source.name, &[&checkpoint]);
     }
+    let _ = fs::remove_file(&checkpoint);
     // Close even when the cursor is rejected, so the next interval can start.
     herdr::close_agent(&herdr_bin, &agent)?;
     parsed.map(|_| ())
+}
+
+/// Save the cursor from the first file that holds one. Returns that cursor.
+fn keep_progress(db: &Mutex<Connection>, name: &str, files: &[&Path]) -> Result<Option<String>> {
+    for file in files {
+        let Ok(text) = fs::read_to_string(file) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if let Ok(Some(cursor)) = cursor_from_result(&text) {
+            save_cursor(db, name, &cursor)?;
+            return Ok(Some(cursor));
+        }
+    }
+    Ok(None)
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn due(db: &Mutex<Connection>, name: &str, every: Duration) -> Result<bool> {
@@ -207,18 +271,26 @@ fn save_cursor(db: &Mutex<Connection>, name: &str, cursor: &str) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_result(bin: &Path, agent: &str, output: &Path) -> Result<String> {
+enum Waited {
+    Result(String),
+    /// The session finished its turn or went away with no result.
+    Ended,
+    TimedOut,
+}
+
+fn wait_for_result(bin: &Path, agent: &str, output: &Path, deadline: Instant) -> Result<Waited> {
     loop {
         if output.is_file() {
             let text = fs::read_to_string(output)?;
             if !text.trim().is_empty() {
-                return Ok(text);
+                return Ok(Waited::Result(text));
             }
         }
         if !herdr::agent_alive(bin, agent)? {
-            return Err(Error::Invalid(
-                "intake session ended before the result".into(),
-            ));
+            return Ok(Waited::Ended);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Waited::TimedOut);
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -363,9 +435,22 @@ fn run_board_file_claude(
     }
     let prompt = board_file_prompt(draft, &output, &skill);
     herdr::prompt_claude(&herdr_bin, &agent, &scratch, "auto", &prompt, &[], None)?;
-    let text = wait_for_result(&herdr_bin, &agent, &output);
+    let deadline = Instant::now() + crate::config::INTAKE_TIMEOUT;
+    let waited = wait_for_result(&herdr_bin, &agent, &output, deadline);
     let _ = herdr::close_agent(&herdr_bin, &agent);
-    let text = text?;
+    let text = match waited? {
+        Waited::Result(text) => text,
+        Waited::Ended => {
+            return Err(Error::Invalid(
+                "board file session ended before the result".into(),
+            ))
+        }
+        Waited::TimedOut => {
+            return Err(Error::Invalid(
+                "board file session passed its timeout".into(),
+            ))
+        }
+    };
     let mut conn = lock(db)?;
     crate::state::apply_board_file(&mut conn, &draft.id, &text)
 }
@@ -388,8 +473,11 @@ mod tests {
             "search mentions",
             "",
             Path::new("/tmp/out.json"),
+            Path::new("/tmp/out.checkpoint.json"),
         );
         assert!(prompt.contains("env KEEL_PROFILE=default /usr/bin/keel"));
+        assert!(prompt.contains("Checkpoint: /tmp/out.checkpoint.json"));
+        assert!(prompt.contains("never in the background"));
         assert!(prompt.contains("Cursor: (none)"));
         assert!(prompt.contains("search mentions"));
         assert!(prompt.contains("/tmp/out.json"));
@@ -444,5 +532,56 @@ mod tests {
         save_cursor(&db, "teams", "2026-12-04T00:00:00Z").unwrap();
         assert_eq!(stored_cursor(&db, "teams").unwrap(), "2026-12-04T00:00:00Z");
         assert_eq!(stored_cursor(&db, "missing").unwrap(), "");
+    }
+
+    #[test]
+    fn progress_comes_from_the_first_file_with_a_cursor() {
+        let db = Mutex::new(crate::db::open_in_memory().unwrap());
+        mark_ran(&db, "teams").unwrap();
+        save_cursor(&db, "teams", "2026-12-08T14:14:41Z").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "keel-progress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let result = dir.join("intake-teams.json");
+        let checkpoint = dir.join("intake-teams.checkpoint.json");
+        // Nothing on disk keeps the stored cursor.
+        assert_eq!(
+            keep_progress(&db, "teams", &[&result, &checkpoint]).unwrap(),
+            None
+        );
+        assert_eq!(stored_cursor(&db, "teams").unwrap(), "2026-12-08T14:14:41Z");
+        // A checkpoint alone moves it.
+        fs::write(&checkpoint, r#"{"cursor":"2026-12-09T06:00:00Z"}"#).unwrap();
+        assert_eq!(
+            keep_progress(&db, "teams", &[&result, &checkpoint])
+                .unwrap()
+                .as_deref(),
+            Some("2026-12-09T06:00:00Z")
+        );
+        // A result wins over the checkpoint; a broken result falls through.
+        fs::write(&result, "not json").unwrap();
+        assert_eq!(
+            keep_progress(&db, "teams", &[&result, &checkpoint])
+                .unwrap()
+                .as_deref(),
+            Some("2026-12-09T06:00:00Z")
+        );
+        fs::write(&result, r#"{"cursor":"2026-12-10T05:22:27Z"}"#).unwrap();
+        assert_eq!(
+            keep_progress(&db, "teams", &[&result, &checkpoint])
+                .unwrap()
+                .as_deref(),
+            Some("2026-12-10T05:22:27Z")
+        );
+        assert_eq!(stored_cursor(&db, "teams").unwrap(), "2026-12-10T05:22:27Z");
+        remove_if_present(&result).unwrap();
+        remove_if_present(&result).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
