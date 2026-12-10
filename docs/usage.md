@@ -27,6 +27,7 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | Key | Action |
 |---|---|
 | `j` / `k` or arrows | Move in the list, or scroll the card |
+| `<` / `>` | Narrow or widen the list. On the list, left and right do the same |
 | Enter, `o`, or Tab | Open the card in the right pane |
 | `f` | Cycle the list: all, plan review, feedback |
 | `i` | File a card |
