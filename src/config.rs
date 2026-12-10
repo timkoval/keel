@@ -23,6 +23,9 @@ pub struct IntakeSource {
     pub adapter: Option<String>,
     /// When true, an inbox item from this source is claimed for `plan`.
     pub auto_plan: bool,
+    /// Longest one run may take before its session is closed. At least 60 seconds,
+    /// 45 minutes when the key is omitted. The run's checkpoint is still saved.
+    pub timeout: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -450,12 +453,17 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             .get("skill")
             .filter(|value| !value.is_empty())
             .ok_or_else(|| Error::Invalid(format!("intake.{name}.skill is required")))?;
+        let timeout = match table.get("timeout") {
+            None => INTAKE_TIMEOUT,
+            Some(value) => parse_intake_timeout(value)?,
+        };
         parsed.push(IntakeSource {
             name,
             every: parse_every(every)?,
             skill: skill.clone(),
             adapter,
             auto_plan: plans,
+            timeout,
         });
     }
     let teams = if teams.is_empty() {
@@ -575,6 +583,17 @@ fn parse_every(value: &str) -> Result<Duration> {
     let seconds = span_seconds(value, "every")?;
     if seconds < 60 {
         return Err(Error::Invalid("intake every must be at least 60s".into()));
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+/// An intake run with no `timeout` key is closed after this long.
+pub const INTAKE_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+
+fn parse_intake_timeout(value: &str) -> Result<Duration> {
+    let seconds = span_seconds(value, "timeout")?;
+    if seconds < 60 {
+        return Err(Error::Invalid("intake timeout must be at least 60s".into()));
     }
     Ok(Duration::from_secs(seconds))
 }
@@ -829,7 +848,17 @@ skill = \"keel:teams-intake\"
         assert_eq!(parsed.intakes[0].every, Duration::from_secs(15 * 60));
         assert_eq!(parsed.intakes[0].skill, "keel:teams-intake");
         assert!(!parsed.intakes[0].auto_plan);
+        assert_eq!(parsed.intakes[0].timeout, INTAKE_TIMEOUT);
         assert!(parsed.auto_plan.is_empty());
+        let timed = parse_config(
+            "[intake.teams]\nenabled = true\nevery = \"15m\"\nskill = \"x\"\ntimeout = \"20m\"\n",
+        )
+        .unwrap();
+        assert_eq!(timed.intakes[0].timeout, Duration::from_secs(20 * 60));
+        assert!(parse_config(
+            "[intake.teams]\nenabled = true\nevery = \"15m\"\nskill = \"x\"\ntimeout = \"10s\"\n"
+        )
+        .is_err());
         assert!(
             parse_config("[intake.teams]\nenabled = true\nevery = \"30s\"\nskill = \"x\"\n")
                 .is_err()
