@@ -168,7 +168,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 `keel drop ID` leaves the queue. The card has the same control under the description. The field has to be `drop`, or `drop force` while an agent is holding the card. Any other word leaves the card where it is. `--force` is required while an agent is holding the item, and it stops a Keel-spawned process group. It does not signal an external claim.
 
-`keel reopen ID` returns a done ops item to `preparing`. The daemon then starts prepare, the same way a rejected dry run does. It does not apply the change.
+`keel reopen ID` returns a done ops item to `preparing`. The daemon then starts prepare, the same way a rejected dry run does. It does not apply the change. A prepare result may include `messages`. When that field is set, it replaces the card's unsent agent drafts. Leaving it out keeps them. A person sends each draft.
 
 `keel release ID` drops a claim you no longer want. A plan or revise worktree is removed. An implement worktree stays, so the next implement run reuses it.
 
@@ -210,7 +210,7 @@ A job moves `queued` → `implementing` → `ready_for_review` → `in_review` �
 
 A plan job's `kind` is `code`, `findings`, or `manual`. Omit it and the job is `code`. A findings job is accepted when the tree is clean, HEAD has not moved, and the result has a summary or a `skipped` reason such as `case (b), not (c)`. A code job uses that same result when it has nothing to commit: it is accepted with no review, and it is not merged. A commit still goes to review. A card whose only code jobs closed with no commit ends `done`. A manual job stops at `awaiting_accept` until `keel accept` or the board button; send back queues it again. A card with no code job ends `done` and is not merged.
 
-A claim lasts fifteen minutes and is renewed while the agent runs. If it expires, Keel stops the process group it spawned and returns the row to the queue. A claim Keel did not spawn is not signalled. Release that one yourself.
+A claim lasts fifteen minutes and is renewed while the agent runs. If it expires, Keel stops the process group it spawned and returns the row to the queue. A claim Keel did not spawn is not signalled. Release that one yourself. A Claude session the daemon opened also has no pid. After a restart, a result already written is submitted, a session still running is watched again, and a session that is gone is started again. That start is a restart, not a failed plan, so the card is not left in the inbox. An expired session is handled the same way on the usual timer. `keel claim` is still not expired.
 
 ## Pages
 

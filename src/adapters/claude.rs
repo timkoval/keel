@@ -349,9 +349,34 @@ fn write_config(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The result file for a session this process did not start. One heartbeat
+/// runs now, then the usual wait. The file is not deleted and the session
+/// is not prompted again.
+pub(crate) fn watch(
+    db: &Mutex<rusqlite::Connection>,
+    target: Target,
+    id: &str,
+    token: &str,
+    herdr_bin: &Path,
+    agent: &str,
+    output_path: &Path,
+) -> Result<Option<String>> {
+    let _ = claim::heartbeat(db, target, id, token);
+    let stop = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let flag = Arc::clone(&stop);
+        let id = id.to_string();
+        let token = token.to_string();
+        scope.spawn(move || heartbeat_loop(db, target, id, token, flag));
+        let found = wait_for_result(herdr_bin, agent, output_path);
+        stop.store(true, Ordering::SeqCst);
+        found
+    })
+}
+
 fn wait_for_result(bin: &Path, agent: &str, output_path: &Path) -> Result<Option<String>> {
     loop {
-        if let Some(text) = read_output(output_path)? {
+        if let Some(text) = read_result(output_path)? {
             return Ok(Some(text));
         }
         if !crate::herdr::agent_alive(bin, agent)? {
@@ -722,7 +747,7 @@ fn heartbeat_loop(
     }
 }
 
-fn read_output(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read_result(path: &Path) -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
