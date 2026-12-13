@@ -4,6 +4,10 @@
 //! program is laid out: focus, a status line, and a prompt only while typing.
 //! It is not a copy of the HTML page. `o` stays in the card pane.
 
+mod calendar;
+
+use calendar::CalendarState;
+
 use std::io::{self, IsTerminal};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -40,6 +44,12 @@ pub(crate) enum Kind {
 enum Focus {
     List,
     Card,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Board,
+    Calendar,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +199,7 @@ pub(crate) enum Key {
     HalfUp,
     HalfDown,
     Tab,
+    BackTab,
     Submit,
     Quit,
 }
@@ -217,6 +228,14 @@ pub(crate) enum Effect {
     Compose { id: String, text: String },
     Answer { kind: Kind, id: String, picks: Vec<Vec<String>>, others: Vec<String>, notes: String },
     Permit { kind: Kind, id: String, choice: String },
+    LoadCalendar { from: String, to: String },
+    CalendarAdd { draft: keel_wire::CalendarDraft },
+    CalendarUpdate { id: String, draft: keel_wire::CalendarDraft },
+    CalendarDelete { id: String },
+    CalendarDone { id: String, done: bool },
+    CalendarLink { entry_id: String, item_id: String },
+    CalendarUnlink { entry_id: String, item_id: String },
+    ShowCard { id: String },
 }
 
 struct BoardCache {
@@ -252,6 +271,8 @@ struct App {
     view_lines: usize,
     view_height: u16,
     review_pending: bool,
+    view: View,
+    calendar: CalendarState,
 }
 
 const LIST_WIDTH: u16 = 36;
@@ -318,6 +339,16 @@ fn event_loop(
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
+    if app.view == View::Calendar {
+        let area = frame.area();
+        let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
+        app.calendar.draw(frame, chunks[0]);
+        frame.render_widget(
+            Paragraph::new(app.calendar.status_line(chunks[1].width as usize)),
+            chunks[1],
+        );
+        return;
+    }
     let area = frame.area();
     let editing = matches!(app.mode, Mode::Edit(_));
     let prompt_h = if editing { editor_height(app) } else { 0 };
@@ -1306,6 +1337,9 @@ fn caret(text: &str, area: Rect) -> Option<(u16, u16)> {
 }
 
 fn status_line(app: &App, width: usize) -> Line<'static> {
+    if app.view == View::Calendar {
+        return app.calendar.status_line(width);
+    }
     let mode = match &app.mode {
         Mode::Normal => match app.focus {
             Focus::List => "LIST",
@@ -1622,6 +1656,7 @@ fn apply_frame(app: &mut App, response: keel_wire::Response) {
         keel_wire::Response::Done { detail, .. } => {
             app.message = one_line(&detail);
         }
+        keel_wire::Response::Calendar(entries) => app.calendar.set_entries(entries),
     }
 }
 
@@ -1664,6 +1699,8 @@ impl App {
             view_lines: 0,
             view_height: 0,
             review_pending: false,
+            view: View::Board,
+            calendar: CalendarState::new(),
         }
     }
 
@@ -1674,12 +1711,24 @@ impl App {
     }
 
     fn mode_allows_poll(&self) -> bool {
-        matches!(self.mode, Mode::Normal | Mode::Help)
+        self.view == View::Board && matches!(self.mode, Mode::Normal | Mode::Help)
+    }
+
+    fn open_calendar(&mut self) -> Vec<Effect> {
+        self.view = View::Calendar;
+        self.calendar.open_effect()
     }
 
     fn on_key(&mut self, key: Key) -> Vec<Effect> {
         if key == Key::Quit {
             return vec![Effect::Quit];
+        }
+        if self.view == View::Calendar {
+            if key == Key::Char('v') && self.calendar.accepts_view_switch() {
+                self.view = View::Board;
+                return vec![Effect::Refresh];
+            }
+            return self.calendar.on_key(key, &self.cache.items);
         }
         match &self.mode {
             Mode::Help => {
@@ -1750,6 +1799,7 @@ impl App {
             }
             Key::Char('q') => vec![Effect::Quit],
             Key::Char('r') => vec![Effect::Refresh],
+            Key::Char('v') => self.open_calendar(),
             Key::Char('?') => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;
@@ -1793,6 +1843,7 @@ impl App {
             }
             Key::Char('q') => vec![Effect::Quit],
             Key::Char('r') => vec![Effect::Refresh],
+            Key::Char('v') => self.open_calendar(),
             Key::Char('?') => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;
@@ -2763,6 +2814,7 @@ fn map_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
         KeyCode::PageUp => Some(Key::PageUp),
         KeyCode::PageDown => Some(Key::PageDown),
         KeyCode::Tab => Some(Key::Tab),
+        KeyCode::BackTab => Some(Key::BackTab),
         _ => None,
     }
 }
@@ -2952,6 +3004,39 @@ pub(crate) fn effect_request(effect: &Effect) -> Option<keel_wire::Request> {
                 choice: choice.clone(),
             }
         }
+        Effect::LoadCalendar { from, to } => keel_wire::Request::Calendar {
+            from: from.clone(),
+            to: to.clone(),
+        },
+        Effect::CalendarAdd { draft } => keel_wire::Request::CalendarAdd { draft: draft.clone() },
+        Effect::CalendarUpdate { id, draft } if render::safe_id(id) => {
+            keel_wire::Request::CalendarUpdate { id: id.clone(), draft: draft.clone() }
+        }
+        Effect::CalendarDelete { id } if render::safe_id(id) => {
+            keel_wire::Request::CalendarDelete { id: id.clone() }
+        }
+        Effect::CalendarDone { id, done } if render::safe_id(id) => {
+            keel_wire::Request::CalendarDone { id: id.clone(), done: *done }
+        }
+        Effect::CalendarLink { entry_id, item_id }
+            if render::safe_id(entry_id) && render::safe_id(item_id) =>
+        {
+            keel_wire::Request::CalendarLink {
+                entry_id: entry_id.clone(),
+                item_id: item_id.clone(),
+            }
+        }
+        Effect::CalendarUnlink { entry_id, item_id }
+            if render::safe_id(entry_id) && render::safe_id(item_id) =>
+        {
+            keel_wire::Request::CalendarUnlink {
+                entry_id: entry_id.clone(),
+                item_id: item_id.clone(),
+            }
+        }
+        Effect::ShowCard { id } if render::safe_id(id) => {
+            keel_wire::Request::Card { id: id.clone() }
+        }
         _ => return None,
     };
     Some(request)
@@ -2988,6 +3073,11 @@ fn apply(
             app.message = "bad id".into();
             continue;
         };
+        if matches!(effect, Effect::ShowCard { .. }) {
+            app.view = View::Board;
+            app.focus = Focus::Card;
+            app.pending_job = None;
+        }
         let timeout = effect_timeout(&effect);
         let (result, broken) = {
             let Some(live) = session.as_mut() else {
@@ -3002,7 +3092,12 @@ fn apply(
                 let refresh = matches!(response, keel_wire::Response::Done { .. });
                 apply_frame(app, response);
                 if refresh {
-                    if let Some(live) = session.as_mut() {
+                    if app.view == View::Calendar {
+                        let extra = app.calendar.reload_effect();
+                        if !extra.is_empty() {
+                            return apply(config, app, session, extra);
+                        }
+                    } else if let Some(live) = session.as_mut() {
                         let result = reload(live, app);
                         let broken = live.broken;
                         if let Err(err) = result {

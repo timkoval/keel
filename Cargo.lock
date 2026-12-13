@@ -393,6 +393,7 @@ dependencies = [
  "libc",
  "ratatui",
  "rusqlite",
+ "serde",
  "serde_json",
  "tungstenite",
 ]
