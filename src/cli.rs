@@ -367,6 +367,7 @@ fn claim_cmd(config: &Config, args: &[String]) -> Result<()> {
     )?;
     println!("{}", claimed["id"].as_str().unwrap_or(full_id));
     println!("{}", claimed["claim_token"].as_str().unwrap_or(""));
+    println!("{}", claimed["prompt_path"].as_str().unwrap_or(""));
     Ok(())
 }
 

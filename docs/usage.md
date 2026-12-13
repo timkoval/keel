@@ -71,7 +71,9 @@ keel submit ID --token TOKEN --file plan.json
 
 When Claude calls AskUserQuestion, Keel denies that tool and puts the question on the card. Answer it there, or with `keel answer ID --option LABEL`. Notes and a free-text other are on the card and on `--notes`. The same Claude session receives the answer as its next message. `keel ask-hook` is the hook Claude runs; it is not a human command. The hook belongs to that session, not to the job that started it. Each prompt points the session at the claim that is running, so a later job on the same card is not filed under the earlier one. A session whose hook still names the old job files the question on the card's only live claim, and does not guess when there are none or several.
 
-`keel claim` prints the id and the claim token. The prompt file is `$XDG_DATA_HOME/keel/<profile>/prompts/<id>.txt`, or `~/.local/share/keel/<profile>/prompts/<id>.txt` when `XDG_DATA_HOME` is unset. The profile is `default` unless config says otherwise. The prompt names the JSON shape and the output path. Plan and revise do not edit the repo.
+`keel claim` prints the id, the claim token, and the prompt path. The prompt file is `$XDG_DATA_HOME/keel/<profile>/prompts/<id>.txt`, or `~/.local/share/keel/<profile>/prompts/<id>.txt` when `XDG_DATA_HOME` is unset. The profile is `default` unless config says otherwise. The prompt names the JSON shape and the output path. Plan and revise do not edit the repo.
+
+`sections` in the plan JSON is optional. It is rendered in the plan the implementer and reviewer read, so use it for analysis that does not belong in a job acceptance.
 
 `keel claim` stores no pid. `keel heartbeat ID --token TOKEN` only slides the lease timestamp. Keel does not expire this row, and it stays claimed until `keel release ID`.
 
