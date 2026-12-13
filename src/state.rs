@@ -5611,7 +5611,7 @@ fn item_state_name(conn: &Connection, id: &str) -> Result<String> {
     .ok_or_else(|| Error::NotFound(id.to_string()))
 }
 
-fn new_id(prefix: &str) -> Result<String> {
+pub(crate) fn new_id(prefix: &str) -> Result<String> {
     let mut bytes = [0u8; 16];
     fill_random(&mut bytes)?;
     let mut id = String::with_capacity(prefix.len() + 1 + 32);

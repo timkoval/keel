@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 pub const MAGIC: &[u8; 4] = b"KEEL";
 /// `1` was the list session (`Approve` carried a sha, and `Done` was index 2).
 /// `2` is the board schema. Variant order matches the board, so the byte moved.
-pub const VERSION: u8 = 2;
+/// `3` adds the calendar.
+pub const VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 16;
 /// Same cap as the HTTP body: a 256 KiB plan, the JSON-escape allowance, and the header slack.
 pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
@@ -243,6 +244,47 @@ pub struct ReviewSnap {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarLink {
+    pub item_id: String,
+    pub title: String,
+    pub state: String,
+    pub pr_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEntry {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub date: String,
+    pub start_min: Option<u16>,
+    pub end_min: Option<u16>,
+    pub done: bool,
+    pub meta: String,
+    pub links: Vec<CalendarLink>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarDraft {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub date: String,
+    #[serde(default)]
+    pub start_min: Option<u16>,
+    #[serde(default)]
+    pub end_min: Option<u16>,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub meta: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Ping,
     Board,
@@ -273,6 +315,13 @@ pub enum Request {
         notes: String,
     },
     Permit { kind: TargetKind, id: String, choice: String },
+    Calendar { from: String, to: String },
+    CalendarAdd { draft: CalendarDraft },
+    CalendarUpdate { id: String, draft: CalendarDraft },
+    CalendarDelete { id: String },
+    CalendarDone { id: String, done: bool },
+    CalendarLink { entry_id: String, item_id: String },
+    CalendarUnlink { entry_id: String, item_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +332,7 @@ pub enum Response {
     Plan(PlanSnap),
     Review(ReviewSnap),
     Done { id: String, state: String, detail: String },
+    Calendar(Vec<CalendarEntry>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +388,13 @@ pub fn request_name(request: &Request) -> &'static str {
         Request::Compose { .. } => "Compose",
         Request::Answer { .. } => "Answer",
         Request::Permit { .. } => "Permit",
+        Request::Calendar { .. } => "Calendar",
+        Request::CalendarAdd { .. } => "CalendarAdd",
+        Request::CalendarUpdate { .. } => "CalendarUpdate",
+        Request::CalendarDelete { .. } => "CalendarDelete",
+        Request::CalendarDone { .. } => "CalendarDone",
+        Request::CalendarLink { .. } => "CalendarLink",
+        Request::CalendarUnlink { .. } => "CalendarUnlink",
     }
 }
 
@@ -511,6 +568,38 @@ mod tests {
             feedback: Vec::new(),
         });
         assert_eq!(postcard::to_allocvec(&board).unwrap(), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_calendar_response_round_trips() {
+        let entry = CalendarEntry {
+            id: "c_1".into(),
+            kind: "release".into(),
+            title: "0.2.0".into(),
+            body: String::new(),
+            date: "2026-12-18".into(),
+            start_min: Some(1080),
+            end_min: None,
+            done: false,
+            meta: "{\"version\":\"0.2.0\"}".into(),
+            links: vec![CalendarLink {
+                item_id: "k_1".into(),
+                title: "Ship it".into(),
+                state: "merged".into(),
+                pr_url: Some("https://example.test/pr/1".into()),
+            }],
+        };
+        let response = Response::Calendar(vec![entry.clone()]);
+        let bytes = postcard::to_allocvec(&response).unwrap();
+        let back: Response = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, response);
+        assert_eq!(
+            request_name(&Request::Calendar {
+                from: "2026-12-01".into(),
+                to: "2026-12-31".into(),
+            }),
+            "Calendar"
+        );
     }
 
     #[test]

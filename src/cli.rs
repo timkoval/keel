@@ -95,6 +95,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
             no_args("tui", args)?;
             crate::tui::run(config)
         }
+        Some("cal") => cal_cmd(config, &args[1..]),
         Some("claim") => claim_cmd(config, &args[1..]),
         Some("run") => run_cmd(config, &args[1..]),
         Some("permit") => permit_cmd(config, &args[1..]),
@@ -136,6 +137,13 @@ usage:
   keel doctor
   keel tui
   keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] [--reply-to JSON] [--project NAME] TITLE
+  keel cal add [--date YYYY-MM-DD] [--kind task|release|event|milestone|other] [--time HH:MM] [--end HH:MM] [--body TEXT] [--meta JSON] [--done] TITLE
+  keel cal list [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]
+  keel cal show ID
+  keel cal done ID [--undo]
+  keel cal rm ID
+  keel cal link ENTRY_ID ITEM_ID
+  keel cal unlink ENTRY_ID ITEM_ID
   keel inbox
   keel list [--state STATE]
   keel show ID
@@ -368,6 +376,240 @@ fn claim_cmd(config: &Config, args: &[String]) -> Result<()> {
     println!("{}", claimed["id"].as_str().unwrap_or(full_id));
     println!("{}", claimed["claim_token"].as_str().unwrap_or(""));
     println!("{}", claimed["prompt_path"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+fn cal_cmd(config: &Config, args: &[String]) -> Result<()> {
+    let Some(command) = args.first().map(String::as_str) else {
+        return Err(Error::Invalid(
+            "usage: keel cal add|list|show|done|rm|link|unlink".into(),
+        ));
+    };
+    match command {
+        "add" => cal_add(config, &args[1..]),
+        "list" => cal_list(config, &args[1..]),
+        "show" => cal_show(config, &args[1..]),
+        "done" => cal_done(config, &args[1..]),
+        "rm" => cal_rm(config, &args[1..]),
+        "link" => cal_link(config, &args[1..], true),
+        "unlink" => cal_link(config, &args[1..], false),
+        other => Err(Error::Invalid(format!("unknown cal command {other}"))),
+    }
+}
+
+fn cal_value(args: &[String], index: &mut usize, flag: &str) -> Result<String> {
+    *index += 1;
+    args.get(*index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("missing value for {flag}")))
+}
+
+fn cal_minutes(text: &str) -> Result<u16> {
+    let (hour, minute) = text
+        .split_once(':')
+        .ok_or_else(|| Error::Invalid("time must be HH:MM".into()))?;
+    let hour = hour
+        .parse::<u16>()
+        .map_err(|_| Error::Invalid("time must be HH:MM".into()))?;
+    let minute = minute
+        .parse::<u16>()
+        .map_err(|_| Error::Invalid("time must be HH:MM".into()))?;
+    if hour > 23 || minute > 59 {
+        return Err(Error::Invalid("time must be HH:MM".into()));
+    }
+    Ok(hour * 60 + minute)
+}
+
+fn cal_add(config: &Config, args: &[String]) -> Result<()> {
+    let mut date = crate::calendar::today().to_string();
+    let mut kind = "task".to_string();
+    let mut start_min = None;
+    let mut end_min = None;
+    let mut body = String::new();
+    let mut meta = "{}".to_string();
+    let mut done = false;
+    let mut title = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--date" => date = cal_value(args, &mut index, "--date")?,
+            "--kind" => kind = cal_value(args, &mut index, "--kind")?,
+            "--time" => start_min = Some(cal_minutes(&cal_value(args, &mut index, "--time")?)?),
+            "--end" => end_min = Some(cal_minutes(&cal_value(args, &mut index, "--end")?)?),
+            "--body" => body = cal_value(args, &mut index, "--body")?,
+            "--meta" => meta = cal_value(args, &mut index, "--meta")?,
+            "--done" => done = true,
+            flag if flag.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown flag {flag}")));
+            }
+            value => {
+                if title.is_some() {
+                    return Err(Error::Invalid("title is one argument".into()));
+                }
+                title = Some(value.to_string());
+            }
+        }
+        index += 1;
+    }
+    let title = title.ok_or_else(|| Error::Invalid("title is required".into()))?;
+    let draft = json!({
+        "kind": kind,
+        "title": title,
+        "body": body,
+        "date": date,
+        "start_min": start_min,
+        "end_min": end_min,
+        "done": done,
+        "meta": meta,
+    });
+    let created = daemon_json(
+        config,
+        "POST",
+        "/v1/calendar",
+        Some(draft.to_string().into_bytes()),
+    )?;
+    println!("{}", created["id"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+fn cal_range(args: &[String]) -> Result<(String, String, bool)> {
+    let today = crate::calendar::today();
+    let mut from = format!("{:04}-{:02}-01", today.year, today.month);
+    let mut to = format!(
+        "{:04}-{:02}-{:02}",
+        today.year,
+        today.month,
+        crate::calendar::days_in_month(today.year, today.month)
+    );
+    let mut json = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--from" => from = cal_value(args, &mut index, "--from")?,
+            "--to" => to = cal_value(args, &mut index, "--to")?,
+            "--json" => json = true,
+            flag => return Err(Error::Invalid(format!("unknown flag {flag}"))),
+        }
+        index += 1;
+    }
+    Ok((from, to, json))
+}
+
+fn cal_list(config: &Config, args: &[String]) -> Result<()> {
+    let (from, to, json) = cal_range(args)?;
+    let path = format!(
+        "/v1/calendar?from={}&to={}",
+        url_encode(&from),
+        url_encode(&to)
+    );
+    let entries = daemon_json(config, "GET", &path, None)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries).unwrap_or_default());
+        return Ok(());
+    }
+    let Some(rows) = entries.as_array() else {
+        return Ok(());
+    };
+    if rows.is_empty() {
+        println!("no entries");
+        return Ok(());
+    }
+    for entry in rows {
+        let date = entry["date"].as_str().unwrap_or("");
+        let kind = entry["kind"].as_str().unwrap_or("");
+        let title = entry["title"].as_str().unwrap_or("");
+        let id = entry["id"].as_str().unwrap_or("");
+        let done = entry["done"].as_bool().unwrap_or(false);
+        let time = entry["start_min"]
+            .as_u64()
+            .map(|minutes| format!("{:02}:{:02}", minutes / 60, minutes % 60))
+            .unwrap_or_default();
+        println!(
+            "{date}  {time:>5}  [{}] {kind:<9} {title}  {id}",
+            if done { "x" } else { " " }
+        );
+        if let Some(links) = entry["links"].as_array() {
+            for link in links {
+                println!(
+                    "    -> {} {} ({})",
+                    link["item_id"].as_str().unwrap_or(""),
+                    link["title"].as_str().unwrap_or(""),
+                    link["state"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cal_show(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel cal show ID".into()));
+    }
+    let entry = daemon_json(
+        config,
+        "GET",
+        &format!("/v1/calendar/{}", url_encode(&args[0])),
+        None,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&entry).unwrap_or_default());
+    Ok(())
+}
+
+fn cal_done(config: &Config, args: &[String]) -> Result<()> {
+    let mut id = None;
+    let mut done = true;
+    for arg in args {
+        if arg == "--undo" {
+            done = false;
+        } else if id.is_some() {
+            return Err(Error::Invalid("usage: keel cal done ID [--undo]".into()));
+        } else {
+            id = Some(arg.clone());
+        }
+    }
+    let id = id.ok_or_else(|| Error::Invalid("usage: keel cal done ID [--undo]".into()))?;
+    let path = format!("/v1/calendar/{}/done", url_encode(&id));
+    daemon_json(
+        config,
+        "POST",
+        &path,
+        Some(json!({ "done": done }).to_string().into_bytes()),
+    )?;
+    println!("{id}");
+    Ok(())
+}
+
+fn cal_rm(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel cal rm ID".into()));
+    }
+    let path = format!("/v1/calendar/{}", url_encode(&args[0]));
+    daemon_json(config, "DELETE", &path, None)?;
+    println!("{}", args[0]);
+    Ok(())
+}
+
+fn cal_link(config: &Config, args: &[String], link: bool) -> Result<()> {
+    if args.len() != 2 {
+        return Err(Error::Invalid(if link {
+            "usage: keel cal link ENTRY_ID ITEM_ID".into()
+        } else {
+            "usage: keel cal unlink ENTRY_ID ITEM_ID".into()
+        }));
+    }
+    let path = format!(
+        "/v1/calendar/{}/{}",
+        url_encode(&args[0]),
+        if link { "link" } else { "unlink" }
+    );
+    daemon_json(
+        config,
+        "POST",
+        &path,
+        Some(json!({ "item_id": args[1] }).to_string().into_bytes()),
+    )?;
+    println!("{}", args[0]);
     Ok(())
 }
 
@@ -1903,6 +2145,65 @@ mod tests {
             "{missing}"
         );
         assert!(dispatch(&cfg, &["add".into()]).is_err());
+        drop(running);
+    }
+
+    #[test]
+    fn calendar_commands_talk_to_the_socket() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        dispatch(
+            &cfg,
+            &[
+                "cal".into(),
+                "add".into(),
+                "--date".into(),
+                "2026-12-18".into(),
+                "--time".into(),
+                "09:00".into(),
+                "Dentist".into(),
+            ],
+        )
+        .unwrap();
+        let id: String = open(&cfg.db_path)
+            .unwrap()
+            .query_row("SELECT id FROM calendar_entries", [], |row| row.get(0))
+            .unwrap();
+        dispatch(
+            &cfg,
+            &[
+                "cal".into(),
+                "list".into(),
+                "--from".into(),
+                "2026-12-01".into(),
+                "--to".into(),
+                "2026-12-31".into(),
+            ],
+        )
+        .unwrap();
+        dispatch(&cfg, &["cal".into(), "show".into(), id.clone()]).unwrap();
+        dispatch(&cfg, &["cal".into(), "done".into(), id.clone()]).unwrap();
+
+        dispatch(
+            &cfg,
+            &["add".into(), "--body".into(), "body".into(), "Card".into()],
+        )
+        .unwrap();
+        let item_id: String = open(&cfg.db_path)
+            .unwrap()
+            .query_row("SELECT id FROM items", [], |row| row.get(0))
+            .unwrap();
+        dispatch(
+            &cfg,
+            &["cal".into(), "link".into(), id.clone(), item_id.clone()],
+        )
+        .unwrap();
+        dispatch(
+            &cfg,
+            &["cal".into(), "unlink".into(), id.clone(), item_id],
+        )
+        .unwrap();
+        dispatch(&cfg, &["cal".into(), "rm".into(), id]).unwrap();
         drop(running);
     }
 

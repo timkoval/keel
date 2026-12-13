@@ -49,6 +49,45 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 
 Esc leaves the card for the list, or cancels the prompt. A confirmation asks before it acts; `y` or Enter confirms, and any other key cancels. `?` opens help, where `j` and `k` scroll.
 
+## Calendar
+
+`v` in `keel tui` switches between the board and the calendar. The calendar is local: personal entries live in their own tables and never enter the Keel item state machine. A Keel card appears only through an explicit link.
+
+| Key | Action |
+|---|---|
+| `h` / `j` / `k` / `l` | Previous day, next week, previous week, next day |
+| `[` / `]` | Previous or next month |
+| `t` | Today |
+| `Tab` | Switch between the month grid and the day agenda |
+| `n` | New personal entry on the selected day |
+| `e` | Edit the selected entry |
+| `Space` | Toggle done on a personal task |
+| `d` | Delete the selected entry. It asks first |
+| `L` | Link a Keel card to the selected entry |
+| `u` | Unlink the selected linked card |
+| `Enter` | Open a linked Keel card, or edit a personal entry |
+| `r` | Refresh the month |
+| `v` | Back to the board |
+| `?` | Calendar help |
+
+The day agenda keeps **Personal**, **Releases**, and **Linked Keel cards** in separate groups. A linked card opens in the board/card view.
+
+Entries are created and edited from the TUI, or from the CLI:
+
+```
+keel cal add --date 2026-12-18 --kind task "Dentist"
+keel cal add --date 2026-12-18 --time 18:00 --kind release \
+  --meta '{"version":"0.2.0","repo":"keel","status":"planned"}' "keel 0.2.0"
+keel cal list --from 2026-12-01 --to 2026-12-31
+keel cal show c_...
+keel cal done c_...
+keel cal link c_... k_...
+keel cal unlink c_... k_...
+keel cal rm c_...
+```
+
+`--time` and `--end` are `HH:MM`; an entry with no time is all-day. `--meta` is a JSON object for every kind. Releases use `version`, `repo`, and `status`; the TUI renders those keys and preserves any others. Calendar mutations stay on the Unix socket; they are not on the HTML board, in Teams, or in `keel mcp`.
+
 ## Add an item
 
 ```
