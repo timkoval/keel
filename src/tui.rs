@@ -123,11 +123,7 @@ enum Edit {
     Reject,
     Return { job: String },
     Drop { expected: String },
-    Repo {
-        repo: String,
-        branch: String,
-        branch_field: bool,
-    },
+    Repo { repo: String, branch: String, branch_field: bool },
     Send { message: String },
     Compose,
     Other { part: usize },
@@ -173,7 +169,7 @@ impl Edit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
     Normal,
-    MergeArmed,
+    Confirm { prompt: String, effect: Effect },
     Help,
     Edit(Edit),
 }
@@ -188,6 +184,10 @@ pub(crate) enum Key {
     Down,
     Left,
     Right,
+    PageUp,
+    PageDown,
+    HalfUp,
+    HalfDown,
     Tab,
     Submit,
     Quit,
@@ -215,13 +215,7 @@ pub(crate) enum Effect {
     Send { item_id: String, message_id: String, text: String },
     Discard { item_id: String, message_id: String },
     Compose { id: String, text: String },
-    Answer {
-        kind: Kind,
-        id: String,
-        picks: Vec<Vec<String>>,
-        others: Vec<String>,
-        notes: String,
-    },
+    Answer { kind: Kind, id: String, picks: Vec<Vec<String>>, others: Vec<String>, notes: String },
     Permit { kind: Kind, id: String, choice: String },
 }
 
@@ -253,6 +247,11 @@ struct App {
     notes: String,
     pending_job: Option<String>,
     list_width: u16,
+    help_scroll: u16,
+    follow_cursor: bool,
+    view_lines: usize,
+    view_height: u16,
+    review_pending: bool,
 }
 
 const LIST_WIDTH: u16 = 36;
@@ -312,7 +311,7 @@ fn event_loop(
             continue;
         };
         let effects = app.on_key(mapped);
-        if apply(app, session, effects)? {
+        if apply(config, app, session, effects)? {
             return Ok(());
         }
     }
@@ -322,21 +321,18 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let editing = matches!(app.mode, Mode::Edit(_));
     let prompt_h = if editing { editor_height(app) } else { 0 };
-    let chunks = Layout::vertical([
-        Constraint::Min(3),
-        Constraint::Length(prompt_h),
-        Constraint::Length(1),
-    ])
-    .split(area);
+    let chunks =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(prompt_h), Constraint::Length(1)])
+            .split(area);
     if area.width >= 80 {
         let list_width = list_pane_width(app.list_width, area.width);
-        let split =
-            Layout::horizontal([Constraint::Length(list_width), Constraint::Min(CARD_MIN)])
-                .split(chunks[0]);
+        let split = Layout::horizontal([Constraint::Length(list_width), Constraint::Min(CARD_MIN)])
+            .split(chunks[0]);
         draw_list(frame, app, split[0]);
         draw_card(frame, app, split[1]);
     } else {
-        let split = Layout::vertical([Constraint::Percentage(40), Constraint::Min(5)]).split(chunks[0]);
+        let split =
+            Layout::vertical([Constraint::Percentage(40), Constraint::Min(5)]).split(chunks[0]);
         draw_list(frame, app, split[0]);
         draw_card(frame, app, split[1]);
     }
@@ -344,12 +340,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
         draw_prompt(frame, app, edit, chunks[1]);
     }
     if matches!(app.mode, Mode::Help) {
-        draw_help(frame, chunks[0]);
+        draw_help(frame, chunks[0], app.help_scroll);
     }
-    frame.render_widget(
-        Paragraph::new(status_line(app, chunks[2].width as usize)),
-        chunks[2],
-    );
+    frame.render_widget(Paragraph::new(status_line(app, chunks[2].width as usize)), chunks[2]);
 }
 
 fn list_pane_width(wanted: u16, total: u16) -> u16 {
@@ -361,11 +354,7 @@ fn chrome(title: Line<'static>, focused: bool) -> Block<'static> {
     Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_type(if focused {
-            BorderType::Thick
-        } else {
-            BorderType::Rounded
-        })
+        .border_type(if focused { BorderType::Thick } else { BorderType::Rounded })
         .border_style(if focused {
             Style::default().fg(Color::Cyan)
         } else {
@@ -373,25 +362,30 @@ fn chrome(title: Line<'static>, focused: bool) -> Block<'static> {
         })
 }
 
-fn draw_help(frame: &mut Frame, area: Rect) {
+fn draw_help(frame: &mut Frame, area: Rect, scroll: u16) {
     let width = area.width.min(64);
-    let height = area.height.min(22);
+    let lines = help_lines();
+    let max_height = area.height.saturating_sub(4).max(6);
+    let height = (lines.len() as u16 + 2).min(max_height);
+    let inner = height.saturating_sub(2) as usize;
+    let max_scroll = (lines.len().saturating_sub(inner)) as u16;
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let popup = Rect { x, y, width, height };
     frame.render_widget(Clear, popup);
-    let help = Paragraph::new(help_lines())
+    let help = Paragraph::new(lines)
         .block(
             Block::default()
                 .title(Span::styled(
-                    " keys ",
+                    " keys  j/k scroll ",
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Double)
                 .border_style(Style::default().fg(Color::Cyan)),
         )
-        .wrap(Wrap { trim: false });
+        .wrap(Wrap { trim: false })
+        .scroll((scroll.min(max_scroll), 0));
     frame.render_widget(help, popup);
 }
 
@@ -431,10 +425,7 @@ fn editor_height(app: &App) -> u16 {
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::List && !matches!(app.mode, Mode::Edit(_));
     let title = Line::from(vec![
-        Span::styled(
-            " keel ",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
+        Span::styled(" keel ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         Span::styled(format!("· {} ", app.filter.label()), md::dim()),
     ]);
     let block = chrome(title, focused);
@@ -460,11 +451,7 @@ fn list_lines(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, u1
         };
         let glyph = if row.mark == ' ' { '·' } else { row.mark };
         let mark = Span::styled(
-            if selected {
-                format!("▌{glyph}")
-            } else {
-                format!("{glyph} ")
-            },
+            if selected { format!("▌{glyph}") } else { format!("{glyph} ") },
             if selected {
                 mark_style(glyph).add_modifier(Modifier::REVERSED)
             } else {
@@ -490,9 +477,8 @@ fn list_lines(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, u1
         if selected {
             if let Some(detail) = row.detail.as_deref().map(first_line) {
                 if !detail.is_empty() {
-                    let detail_style = Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::REVERSED);
+                    let detail_style =
+                        Style::default().fg(Color::DarkGray).add_modifier(Modifier::REVERSED);
                     let text = format!("  {}", clip(&detail, width.saturating_sub(2)));
                     let mut spans = vec![Span::styled(text, detail_style)];
                     pad_line(&mut spans, width, detail_style);
@@ -504,18 +490,15 @@ fn list_lines(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, u1
     if lines.is_empty() {
         lines.push(Line::from(Span::styled("· no cards", md::dim())));
     }
-    let end = if app.rows.get(app.selected).is_some_and(|row| {
-        row.detail.as_deref().is_some_and(|text| !first_line(text).is_empty())
-    }) {
-        selected_at.saturating_add(1)
-    } else {
-        selected_at
-    };
-    let scroll = if height == 0 {
-        0
-    } else {
-        end.saturating_sub(height.saturating_sub(1) as u16)
-    };
+    let end =
+        if app.rows.get(app.selected).is_some_and(|row| {
+            row.detail.as_deref().is_some_and(|text| !first_line(text).is_empty())
+        }) {
+            selected_at.saturating_add(1)
+        } else {
+            selected_at
+        };
+    let scroll = if height == 0 { 0 } else { end.saturating_sub(height.saturating_sub(1) as u16) };
     (lines, scroll)
 }
 
@@ -564,10 +547,16 @@ fn state_style(state: &str) -> Style {
         "merge_conflict" | "failed" | "fail_clean" | "cancelled" | "stuck" => {
             Style::default().fg(Color::Red)
         }
-        "done" | "accepted" | "delivered" | "applied" | "merged" => Style::default().fg(Color::Green),
+        "done" | "accepted" | "delivered" | "applied" | "merged" => {
+            Style::default().fg(Color::Green)
+        }
         "dropped" | "discarded" | "skipped" | "waived" => Style::default().fg(Color::DarkGray),
-        "awaiting_plan_review" | "awaiting_approval" | "awaiting_accept" | "feedback_pending"
-        | "revision_requested" | "ready_for_review" => Style::default().fg(Color::Yellow),
+        "awaiting_plan_review"
+        | "awaiting_approval"
+        | "awaiting_accept"
+        | "feedback_pending"
+        | "revision_requested"
+        | "ready_for_review" => Style::default().fg(Color::Yellow),
         "implementing" | "planning" | "revising" | "in_review" | "applying" | "preparing"
         | "queued" => Style::default().fg(Color::Cyan),
         "awaiting_merge" | "awaiting_implementation" => Style::default().fg(Color::Blue),
@@ -592,6 +581,16 @@ fn pad_line(spans: &mut Vec<Span<'static>>, width: usize, style: Style) {
 }
 
 fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
+    if app.focus == Focus::List {
+        if let Some(row) = app
+            .rows
+            .get(app.selected)
+            .filter(|row| row.permit_kind.is_some() || !row.ask_options.is_empty())
+        {
+            draw_permit_detail(frame, area, row);
+            return;
+        }
+    }
     let focused = app.focus == Focus::Card && !matches!(app.mode, Mode::Edit(_));
     let block = chrome(card_title(app), focused);
     let inner = block.inner(area);
@@ -610,9 +609,36 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
         frame.render_widget(Paragraph::new(tabs), parts[0]);
     }
     let pane = card_pane(app, parts[1].width as usize);
-    let scroll = section_scroll(app, pane.cursor, parts[1].height);
+    let line_count = pane.lines.len();
+    app.view_lines = line_count;
+    app.view_height = parts[1].height;
+    let scroll = section_scroll(app, pane.cursor, parts[1].height, line_count);
     let paragraph = Paragraph::new(pane.lines).scroll((scroll, 0));
     frame.render_widget(paragraph, parts[1]);
+}
+
+fn draw_permit_detail(frame: &mut Frame, area: Rect, row: &Row) {
+    let text = if matches!(row.permit_kind.as_deref(), Some("question" | "ask")) {
+        " question "
+    } else {
+        " permit "
+    };
+    let title = Line::from(Span::styled(
+        text,
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    let block = chrome(title, false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut text = row.detail.clone().unwrap_or_default();
+    if !row.ask_options.is_empty() {
+        text.push_str("\n\n");
+        for (index, label) in row.ask_options.iter().enumerate() {
+            text.push_str(&format!("{}. {}\n", index + 1, label));
+        }
+    }
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    frame.render_widget(paragraph, inner);
 }
 
 fn tab_header(selected: usize, width: usize) -> (Line<'static>, Line<'static>) {
@@ -653,17 +679,18 @@ struct Pane {
 
 /// Facts, plan, and rest scroll by line. Jobs and talk follow a cursor, and
 /// the pane moves only far enough to keep that cursor on screen.
-fn section_scroll(app: &mut App, cursor: Option<u16>, height: u16) -> u16 {
+fn section_scroll(app: &mut App, cursor: Option<u16>, height: u16, lines: usize) -> u16 {
     let index = app.section.index();
-    match app.section {
-        Section::Jobs | Section::Talk => {
-            let line = cursor.unwrap_or(0);
-            let top = reveal(app.scroll[index], line, height);
-            app.scroll[index] = top;
-            top
-        }
-        _ => app.scroll[index],
-    }
+    let max = lines.saturating_sub(height as usize) as u16;
+    let top = if matches!(app.section, Section::Jobs | Section::Talk) && app.follow_cursor {
+        reveal(app.scroll[index], cursor.unwrap_or(0), height)
+    } else {
+        app.scroll[index]
+    };
+    let top = top.min(max);
+    app.scroll[index] = top;
+    app.follow_cursor = false;
+    top
 }
 
 fn reveal(top: u16, line: u16, height: u16) -> u16 {
@@ -696,10 +723,7 @@ fn card_title(app: &App) -> Line<'static> {
 fn card_pane(app: &App, width: usize) -> Pane {
     let Some(card) = app.card.as_ref() else {
         return present(
-            vec![Line::from(Span::styled(
-                "enter opens the card here",
-                md::dim(),
-            ))],
+            vec![Line::from(Span::styled("enter opens the card here", md::dim()))],
             None,
             width,
         );
@@ -718,11 +742,7 @@ fn present(lines: Vec<Line<'static>>, cursor: Option<usize>, width: usize) -> Pa
     let mut out = Vec::new();
     let mut mapped = None;
     for (index, line) in lines.into_iter().enumerate() {
-        let wrapped = if width == 0 {
-            vec![line]
-        } else {
-            md::wrap_line(line, width)
-        };
+        let wrapped = if width == 0 { vec![line] } else { md::wrap_line(line, width) };
         if cursor == Some(index) {
             mapped = Some(out.len() as u16);
         }
@@ -735,10 +755,7 @@ fn present(lines: Vec<Line<'static>>, cursor: Option<usize>, width: usize) -> Pa
     if out.is_empty() {
         out.push(Line::from(""));
     }
-    Pane {
-        lines: out,
-        cursor: mapped,
-    }
+    Pane { lines: out, cursor: mapped }
 }
 
 fn kv(label: &str, value: impl Into<String>, value_style: Style) -> Line<'static> {
@@ -794,11 +811,7 @@ fn facts_lines(card: &keel_wire::CardSnap) -> Vec<Line<'static>> {
         lines.push(kv("skipped", reason.to_string(), md::dim()));
     }
     if let Some(word) = card.drop_word.as_deref() {
-        lines.push(kv(
-            "drop",
-            format!("type {word}"),
-            Style::default().fg(Color::Yellow),
-        ));
+        lines.push(kv("drop", format!("type {word}"), Style::default().fg(Color::Yellow)));
     }
     if let Some(note) = card.file_note.as_deref().filter(|text| !text.is_empty()) {
         lines.push(Line::from(""));
@@ -825,18 +838,18 @@ fn facts_lines(card: &keel_wire::CardSnap) -> Vec<Line<'static>> {
 
 fn plan_lines(app: &App, card: &keel_wire::CardSnap) -> Vec<Line<'static>> {
     if let Some(plan) = app.plan.as_ref().filter(|plan| plan.id == card.id) {
-        return render_plan(&plan.summary, &plan.sections, &plan.open_points, plan.rev, card.plan_rev);
+        return render_plan(
+            &plan.summary,
+            &plan.sections,
+            &plan.open_points,
+            plan.rev,
+            card.plan_rev,
+        );
     }
     if !card.has_plan {
         return vec![Line::from(Span::styled("no plan yet", md::dim()))];
     }
-    render_plan(
-        &card.summary,
-        &card.sections,
-        &card.open_points,
-        card.plan_rev,
-        card.plan_rev,
-    )
+    render_plan(&card.summary, &card.sections, &card.open_points, card.plan_rev, card.plan_rev)
 }
 
 fn render_plan(
@@ -846,20 +859,13 @@ fn render_plan(
     rev: i64,
     current: i64,
 ) -> Vec<Line<'static>> {
-    let rev_style = if rev == current {
-        md::dim()
-    } else {
-        Style::default().fg(Color::Yellow)
-    };
+    let rev_style = if rev == current { md::dim() } else { Style::default().fg(Color::Yellow) };
     let mut lines = vec![Line::from(vec![
         Span::styled(format!("rev {rev}"), rev_style),
         Span::styled(format!("  of {current}"), md::dim()),
     ])];
     if rev != current {
-        lines.push(Line::from(Span::styled(
-            "P returns to the current revision",
-            md::dim(),
-        )));
+        lines.push(Line::from(Span::styled("P returns to the current revision", md::dim())));
     } else if rev > 1 {
         lines.push(Line::from(Span::styled("p previous revision", md::dim())));
     }
@@ -919,11 +925,8 @@ fn jobs_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Opt
             cursor = Some(lines.len());
         }
         let bar = if index == app.job_cursor { "▌ " } else { "  " };
-        let bar_style = if index == app.job_cursor {
-            Style::default().fg(Color::Cyan)
-        } else {
-            md::dim()
-        };
+        let bar_style =
+            if index == app.job_cursor { Style::default().fg(Color::Cyan) } else { md::dim() };
         let mut spans = vec![
             Span::styled(bar, bar_style),
             Span::styled(format!("{:<12}", human_state(&job.state)), state_style(&job.state)),
@@ -959,7 +962,10 @@ fn jobs_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Opt
         if index == app.job_cursor {
             if let Some((_, review)) = app.reviews.iter().find(|(id, _)| id == &job.id) {
                 lines.push(indent_line(
-                    Line::from(Span::styled(review.verdict.clone(), verdict_style(&review.verdict))),
+                    Line::from(Span::styled(
+                        review.verdict.clone(),
+                        verdict_style(&review.verdict),
+                    )),
                     4,
                 ));
                 if !review.summary.is_empty() {
@@ -1007,11 +1013,8 @@ fn planned_job_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static
             cursor = Some(lines.len());
         }
         let bar = if index == app.job_cursor { "▌ " } else { "  " };
-        let bar_style = if index == app.job_cursor {
-            Style::default().fg(Color::Cyan)
-        } else {
-            md::dim()
-        };
+        let bar_style =
+            if index == app.job_cursor { Style::default().fg(Color::Cyan) } else { md::dim() };
         let nest = if job.parent_id.is_some() { "  " } else { "" };
         let mut spans = vec![
             Span::styled(bar, bar_style),
@@ -1045,11 +1048,7 @@ fn verdict_style(verdict: &str) -> Style {
 fn talk_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Option<usize>) {
     let blocks = talk_blocks(card);
     if blocks.is_empty() {
-        let text = if card.comment_open {
-            "n comments"
-        } else {
-            "nothing in the thread"
-        };
+        let text = if card.comment_open { "n comments" } else { "nothing in the thread" };
         return (vec![Line::from(Span::styled(text, md::dim()))], None);
     }
     let mut lines = Vec::new();
@@ -1068,48 +1067,74 @@ fn talk_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Opt
                 ))],
                 on,
             )),
+            Thread::Question { part } => {
+                if let Some(question) = card.ask.as_ref().and_then(|ask| ask.parts.get(*part)) {
+                    let title = format!("Question {}: {}", part + 1, question.header);
+                    lines.push(marked(
+                        vec![Span::styled(
+                            title,
+                            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        )],
+                        on,
+                    ));
+                    if !question.body.trim().is_empty() {
+                        lines.extend(indent_lines(md::render(&question.body), 2));
+                    }
+                    if question.multi {
+                        lines.push(Line::from(Span::styled("  select any", md::dim())));
+                    }
+                }
+            }
             Thread::Option { part, label, .. } => {
                 let picked = app
                     .picks
                     .get(*part)
                     .is_some_and(|picks| picks.iter().any(|pick| pick == label));
-                let box_style = if picked {
-                    Style::default().fg(Color::Green)
-                } else {
-                    md::dim()
-                };
+                let box_style = if picked { Style::default().fg(Color::Green) } else { md::dim() };
+                let option =
+                    card.ask.as_ref().and_then(|ask| ask.parts.get(*part)).and_then(|question| {
+                        question.options.iter().position(|option| &option.label == label)
+                    });
+                let number = option.map(|index| index + 1).unwrap_or(0);
                 lines.push(marked(
                     vec![
                         Span::styled(if picked { "[x] " } else { "[ ] " }, box_style),
+                        Span::raw(format!("{number}. ")),
                         Span::raw(label.clone()),
                     ],
                     on,
                 ));
+                if let Some(option) =
+                    card.ask.as_ref().and_then(|ask| ask.parts.get(*part)).and_then(|question| {
+                        question.options.iter().find(|option| &option.label == label)
+                    })
+                {
+                    if !option.description.trim().is_empty() {
+                        lines.extend(indent_lines(md::render(&option.description), 5));
+                    }
+                    if !option.preview.trim().is_empty() {
+                        lines.extend(indent_lines(
+                            vec![Line::from(Span::styled(option.preview.clone(), md::dim()))],
+                            5,
+                        ));
+                    }
+                }
             }
             Thread::Other { part } => {
                 let text = app.others.get(*part).map(String::as_str).unwrap_or("");
                 lines.push(marked(
-                    vec![
-                        Span::styled("other  ", md::dim()),
-                        Span::raw(text.to_string()),
-                    ],
+                    vec![Span::styled("other  ", md::dim()), Span::raw(text.to_string())],
                     on,
                 ));
             }
             Thread::Notes => lines.push(marked(
-                vec![
-                    Span::styled("notes  ", md::dim()),
-                    Span::raw(app.notes.clone()),
-                ],
+                vec![Span::styled("notes  ", md::dim()), Span::raw(app.notes.clone())],
                 on,
             )),
             Thread::Turn(index) => {
                 if let Some(turn) = card.turns.get(*index) {
-                    let who = if turn.dim {
-                        format!("{}  closed", turn.who)
-                    } else {
-                        turn.who.clone()
-                    };
+                    let who =
+                        if turn.dim { format!("{}  closed", turn.who) } else { turn.who.clone() };
                     let who_style = if turn.dim {
                         md::dim()
                     } else {
@@ -1123,11 +1148,8 @@ fn talk_lines(app: &App, card: &keel_wire::CardSnap) -> (Vec<Line<'static>>, Opt
             }
             Thread::Message(index) => {
                 if let Some(message) = card.messages.get(*index) {
-                    let note = message
-                        .note
-                        .as_deref()
-                        .filter(|text| !text.is_empty())
-                        .unwrap_or("");
+                    let note =
+                        message.note.as_deref().filter(|text| !text.is_empty()).unwrap_or("");
                     let mut spans = vec![Span::styled(
                         format!("{:<10}", human_state(&message.state)),
                         state_style(&message.state),
@@ -1174,10 +1196,13 @@ fn rest_lines(card: &keel_wire::CardSnap) -> Vec<Line<'static>> {
 fn diff_lines(text: &str) -> Vec<Line<'static>> {
     text.lines()
         .map(|line| {
-            let style = if line.starts_with("@@") || line.starts_with("diff ") || line.starts_with("index ")
+            let style = if line.starts_with("@@")
+                || line.starts_with("diff ")
+                || line.starts_with("index ")
             {
                 Style::default().fg(Color::Cyan)
-            } else if (line.starts_with('+') && !line.starts_with("+++")) || line.starts_with("+++") {
+            } else if (line.starts_with('+') && !line.starts_with("+++")) || line.starts_with("+++")
+            {
                 if line.starts_with("+++") {
                     Style::default().fg(Color::DarkGray)
                 } else {
@@ -1205,11 +1230,7 @@ fn indent_line(mut line: Line<'static>, n: usize) -> Line<'static> {
 }
 
 fn cursor_block(lines: Vec<Line<'static>>, on: bool) -> Vec<Line<'static>> {
-    let lines = if lines.is_empty() {
-        vec![Line::from("")]
-    } else {
-        lines
-    };
+    let lines = if lines.is_empty() { vec![Line::from("")] } else { lines };
     lines
         .into_iter()
         .enumerate()
@@ -1219,11 +1240,7 @@ fn cursor_block(lines: Vec<Line<'static>>, on: bool) -> Vec<Line<'static>> {
 
 fn marked(spans: Vec<Span<'static>>, on: bool) -> Line<'static> {
     let mark = if on { "▌ " } else { "  " };
-    let style = if on {
-        Style::default().fg(Color::Cyan)
-    } else {
-        md::dim()
-    };
+    let style = if on { Style::default().fg(Color::Cyan) } else { md::dim() };
     let mut all = vec![Span::styled(mark, style)];
     all.extend(spans);
     Line::from(all)
@@ -1254,10 +1271,7 @@ fn draw_prompt(frame: &mut Frame, app: &App, edit: &Edit, area: Rect) {
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    frame.render_widget(
-        Paragraph::new(app.buffer.as_str()).wrap(Wrap { trim: false }),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(app.buffer.as_str()).wrap(Wrap { trim: false }), inner);
     if let Some((x, y)) = caret(&app.buffer, inner) {
         frame.set_cursor_position((x, y));
     }
@@ -1297,28 +1311,39 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             Focus::List => "LIST",
             Focus::Card => "CARD",
         },
-        Mode::MergeArmed => "MERGE",
+        Mode::Confirm { .. } => "CONFIRM",
         Mode::Help => "HELP",
         Mode::Edit(_) => "EDIT",
     };
     let hints = match (&app.mode, app.focus, app.section) {
-        (Mode::Help, _, _) => "esc closes",
+        (Mode::Help, _, _) => "j/k scroll  esc closes",
         (Mode::Edit(_), _, _) => "ctrl-s  esc",
-        (Mode::MergeArmed, _, _) => "M confirms   anything else cancels",
+        (Mode::Confirm { prompt, .. }, _, _) => prompt.as_str(),
+        (Mode::Normal, Focus::List, _)
+            if app.rows.get(app.selected).is_some_and(|row| row.permit_kind.is_some()) =>
+        {
+            "y allow  n deny  A always  enter card  ? help"
+        }
         (Mode::Normal, Focus::List, _) => {
             "j/k  < > width  enter card  i file  f filter  a act  ? help  q quit"
         }
         (Mode::Normal, Focus::Card, Section::Jobs) => {
-            "[ ] section  j/k job  a accept  A all  F fix  b return  esc list"
+            "[ ] section  j/k job  ctrl-d/u scroll  a accept  A all  F fix  b return  esc list"
         }
-        (Mode::Normal, Focus::Card, Section::Talk) => "[ ] section  j/k  space  s send  c compose  n comment",
-        (Mode::Normal, Focus::Card, Section::Plan) => "[ ] section  j/k  p older  P current  n comment",
-        (Mode::Normal, Focus::Card, _) => "[ ] section  j/k  n comment  d drop  e repo  ? help",
+        (Mode::Normal, Focus::Card, Section::Talk) => {
+            "[ ] section  j/k  ctrl-d/u scroll  space  s send  c compose  n comment"
+        }
+        (Mode::Normal, Focus::Card, Section::Plan) => {
+            "[ ] section  j/k  ctrl-d/u scroll  p older  P current  n comment"
+        }
+        (Mode::Normal, Focus::Card, _) => {
+            "[ ] section  j/k  ctrl-d/u scroll  n comment  d drop  e repo  ? help"
+        }
     };
     let bar = Style::default().bg(Color::DarkGray).fg(Color::White);
     let hint_style = Style::default().bg(Color::DarkGray).fg(Color::Gray);
     let mode_style = match &app.mode {
-        Mode::MergeArmed => Style::default().fg(Color::Yellow).add_modifier(Modifier::REVERSED),
+        Mode::Confirm { .. } => Style::default().fg(Color::Yellow).add_modifier(Modifier::REVERSED),
         Mode::Help => Style::default().add_modifier(Modifier::REVERSED),
         Mode::Edit(_) | Mode::Normal => {
             Style::default().fg(Color::Cyan).add_modifier(Modifier::REVERSED)
@@ -1344,25 +1369,30 @@ list
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
-  m M     merge locally, nothing is pushed
+  m       merge locally (asks first, nothing is pushed)
   y n A   permit
   1-9     one question
-  r       refresh
+  r       refresh or reconnect
   < >     list width, also left and right on the list
   tab     card
 
 card
   [ ]     section
   j k     scroll, or move the job / thread cursor
+  ctrl-d  scroll down inside a tall section
+  ctrl-u  scroll up inside a tall section
+  pgdn    page down
+  pgup    page up
   n       comment
   e       repo and branch, when the card has none
   a       accept the selected job, otherwise approve
   A       accept every ready job. A selected permit still takes A as always
   F       send a review back
   b       send a manual job back
-  s D     send or discard the draft under the cursor
+  s       edit and send the draft under the cursor
+  D       discard the draft under the cursor (asks first)
   c       new message, when the card has a recipient
-  C       resolve a pull-request conflict (this can push)
+  C       resolve a pull-request conflict (asks first; this can push)
   p P     older plan / current plan
   space   toggle a question option
   ctrl-s  send the answer, or the text you are typing
@@ -1423,10 +1453,7 @@ fn visible_rows(cache: &BoardCache, filter: Filter) -> Vec<Row> {
                     .cmp(&render::attention_rank(row_facts(right)))
                     .then_with(|| right.updated_at.cmp(&left.updated_at))
             });
-            items
-                .into_iter()
-                .map(|item| item_row(&item, None))
-                .collect()
+            items.into_iter().map(|item| item_row(&item, None)).collect()
         }
         Filter::PlanReview => cache
             .plan_review
@@ -1467,11 +1494,7 @@ fn item_row(item: &keel_wire::BoardRow, focus_job: Option<String>) -> Row {
     } else {
         ' '
     };
-    let detail = item
-        .latest
-        .clone()
-        .or_else(|| item.note.clone())
-        .or_else(|| item.reason.clone());
+    let detail = item.latest.clone().or_else(|| item.note.clone()).or_else(|| item.reason.clone());
     Row {
         kind: Kind::Item,
         id: item.id.clone(),
@@ -1493,10 +1516,12 @@ fn item_row(item: &keel_wire::BoardRow, focus_job: Option<String>) -> Row {
 fn place_permits(mut rows: Vec<Row>, permits: &[keel_wire::PermitMark]) -> Vec<Row> {
     for permit in permits {
         if permit.kind == keel_wire::TargetKind::Item {
-            if let Some(row) = rows.iter_mut().find(|row| row.kind == Kind::Item && row.id == permit.id) {
+            if let Some(row) =
+                rows.iter_mut().find(|row| row.kind == Kind::Item && row.id == permit.id)
+            {
                 row.permit_kind = Some(permit.permit_kind.clone());
                 row.ask_options = permit.options.clone();
-                row.detail = Some(first_line(&permit.text));
+                row.detail = Some(permit.text.clone());
                 if row.mark == ' ' {
                     row.mark = '*';
                 }
@@ -1505,7 +1530,9 @@ fn place_permits(mut rows: Vec<Row>, permits: &[keel_wire::PermitMark]) -> Vec<R
         }
         let row = permit_row(permit);
         if let Some(parent) = permit.item_id.as_deref() {
-            if let Some(pos) = rows.iter().position(|row| row.kind == Kind::Item && row.id == parent) {
+            if let Some(pos) =
+                rows.iter().position(|row| row.kind == Kind::Item && row.id == parent)
+            {
                 let mut at = pos + 1;
                 while at < rows.len()
                     && rows[at].kind == Kind::Job
@@ -1523,11 +1550,7 @@ fn place_permits(mut rows: Vec<Row>, permits: &[keel_wire::PermitMark]) -> Vec<R
 }
 
 fn permit_row(permit: &keel_wire::PermitMark) -> Row {
-    let word = if permit.permit_kind == "ask" {
-        "question"
-    } else {
-        "permit"
-    };
+    let word = if permit.permit_kind == "ask" { "question" } else { "permit" };
     Row {
         kind: Kind::Job,
         id: permit.id.clone(),
@@ -1536,7 +1559,7 @@ fn permit_row(permit: &keel_wire::PermitMark) -> Row {
         title: first_line(&permit.text),
         mark: '*',
         stop: None,
-        detail: Some(first_line(&permit.text)),
+        detail: Some(permit.text.clone()),
         permit_kind: Some(permit.permit_kind.clone()),
         ask_options: permit.options.clone(),
         ops_ready: false,
@@ -1562,6 +1585,7 @@ fn apply_frame(app: &mut App, response: keel_wire::Response) {
         keel_wire::Response::Board(board) => apply_board(app, board),
         keel_wire::Response::Card(card) => {
             let changed = app.card.as_ref().is_none_or(|loaded| loaded.id != card.id);
+            let previous_ask = app.card.as_ref().and_then(|loaded| loaded.ask.clone());
             // p/P holds an older revision. A new plan_rev makes that copy stale.
             let plan_moved = app
                 .card
@@ -1575,14 +1599,19 @@ fn apply_frame(app: &mut App, response: keel_wire::Response) {
                 app.job_cursor = 0;
                 app.talk_cursor = 0;
                 app.scroll = [0; 5];
+                app.follow_cursor = true;
             }
             if let Some(job) = app.pending_job.take() {
                 if let Some(index) = card.jobs.iter().position(|row| row.id == job) {
                     app.job_cursor = index;
                     app.section = Section::Jobs;
+                    app.review_pending = true;
                 }
             }
-            reset_answer(app, card.ask.as_ref().map(|ask| ask.parts.len()).unwrap_or(0));
+            let parts = card.ask.as_ref().map(|ask| ask.parts.len()).unwrap_or(0);
+            if changed || previous_ask != card.ask {
+                reset_answer(app, parts);
+            }
             app.card = Some(card);
         }
         keel_wire::Response::Plan(plan) => app.plan = Some(plan),
@@ -1630,6 +1659,11 @@ impl App {
             notes: String::new(),
             pending_job: None,
             list_width: LIST_WIDTH,
+            help_scroll: 0,
+            follow_cursor: true,
+            view_lines: 0,
+            view_height: 0,
+            review_pending: false,
         }
     }
 
@@ -1649,17 +1683,42 @@ impl App {
         }
         match &self.mode {
             Mode::Help => {
-                if matches!(key, Key::Esc | Key::Char('q' | '?')) {
-                    self.mode = Mode::Normal;
+                match key {
+                    Key::Esc | Key::Char('q' | '?') => self.mode = Mode::Normal,
+                    Key::Down | Key::Char('j') => {
+                        self.help_scroll = self.help_scroll.saturating_add(1)
+                    }
+                    Key::Up | Key::Char('k') => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1)
+                    }
+                    Key::PageDown | Key::HalfDown => {
+                        self.help_scroll = self.help_scroll.saturating_add(10)
+                    }
+                    Key::PageUp | Key::HalfUp => {
+                        self.help_scroll = self.help_scroll.saturating_sub(10)
+                    }
+                    _ => {}
                 }
                 vec![]
             }
-            Mode::MergeArmed => self.on_merge_armed(key),
+            Mode::Confirm { .. } => self.on_confirm(key),
             Mode::Edit(_) => self.on_edit(key),
             Mode::Normal => match self.focus {
                 Focus::List => self.on_list(key),
                 Focus::Card => self.on_card(key),
             },
+        }
+    }
+
+    fn on_confirm(&mut self, key: Key) -> Vec<Effect> {
+        let Mode::Confirm { effect, .. } = std::mem::replace(&mut self.mode, Mode::Normal) else {
+            return vec![];
+        };
+        if matches!(key, Key::Char('y') | Key::Enter) {
+            vec![effect]
+        } else {
+            self.message = "cancelled".into();
+            vec![]
         }
     }
 
@@ -1671,6 +1730,14 @@ impl App {
             }
             Key::Down | Key::Char('j') => {
                 self.move_by(1);
+                vec![]
+            }
+            Key::PageDown | Key::HalfDown => {
+                self.move_by(10);
+                vec![]
+            }
+            Key::PageUp | Key::HalfUp => {
+                self.move_by(-10);
                 vec![]
             }
             Key::Left | Key::Char('<') => {
@@ -1685,6 +1752,7 @@ impl App {
             Key::Char('r') => vec![Effect::Refresh],
             Key::Char('?') => {
                 self.mode = Mode::Help;
+                self.help_scroll = 0;
                 vec![]
             }
             Key::Char('f') => {
@@ -1727,6 +1795,7 @@ impl App {
             Key::Char('r') => vec![Effect::Refresh],
             Key::Char('?') => {
                 self.mode = Mode::Help;
+                self.help_scroll = 0;
                 vec![]
             }
             Key::Char('<') => {
@@ -1737,16 +1806,12 @@ impl App {
                 self.resize_list(4);
                 vec![]
             }
-            Key::Char('[') | Key::Left => {
-                self.section = Section::from_index(self.section.index() + 4);
-                vec![]
-            }
+            Key::Char('[') | Key::Left => self.change_section(-1),
             Key::Char(']') | Key::Right => {
                 if self.section == Section::Talk && self.question_parts() > 1 && key == Key::Right {
                     return self.shift_part(1);
                 }
-                self.section = Section::from_index(self.section.index() + 1);
-                vec![]
+                self.change_section(1)
             }
             Key::Char('h') if self.section == Section::Talk && self.question_parts() > 1 => {
                 self.shift_part(-1)
@@ -1756,6 +1821,24 @@ impl App {
             }
             Key::Up | Key::Char('k') => self.card_move(-1),
             Key::Down | Key::Char('j') => self.card_move(1),
+            Key::PageDown | Key::HalfDown => {
+                let step = if key == Key::HalfDown {
+                    (self.view_height / 2).max(1) as isize
+                } else {
+                    self.view_height.max(1) as isize
+                };
+                self.scroll_by(step);
+                vec![]
+            }
+            Key::PageUp | Key::HalfUp => {
+                let step = if key == Key::HalfUp {
+                    (self.view_height / 2).max(1) as isize
+                } else {
+                    self.view_height.max(1) as isize
+                };
+                self.scroll_by(-step);
+                vec![]
+            }
             Key::Char('n') => self.begin_comment(),
             Key::Char('e') => self.begin_repo(),
             Key::Char('a') => self.card_approve(),
@@ -1786,21 +1869,33 @@ impl App {
         }
     }
 
-    fn on_merge_armed(&mut self, key: Key) -> Vec<Effect> {
-        self.mode = Mode::Normal;
-        if key == Key::Char('M') {
-            if let Some(row) = self.selected_item() {
-                if row.state == "awaiting_merge" {
-                    let id = row.id.clone();
-                    self.message.clear();
-                    return vec![Effect::Merge { id }];
-                }
-            }
-            self.message = "merge confirm is only for awaiting_merge".into();
-            return vec![];
+    fn change_section(&mut self, delta: isize) -> Vec<Effect> {
+        let next =
+            (self.section.index() as isize + delta).rem_euclid(SECTIONS.len() as isize) as usize;
+        self.section = Section::from_index(next);
+        self.follow_cursor = true;
+        if self.section == Section::Jobs {
+            self.review_effect()
+        } else {
+            vec![]
         }
-        self.message = "merge cancelled".into();
-        vec![]
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        let index = self.section.index();
+        let max = self.view_lines.saturating_sub(self.view_height as usize) as u16;
+        let slot = &mut self.scroll[index];
+        if delta < 0 {
+            *slot = slot.saturating_sub((-delta) as u16);
+        } else {
+            *slot = slot.saturating_add(delta as u16).min(max);
+        }
+        self.follow_cursor = false;
+    }
+
+    fn begin_confirm(&mut self, prompt: impl Into<String>, effect: Effect) {
+        self.mode = Mode::Confirm { prompt: prompt.into(), effect };
+        self.message.clear();
     }
 
     fn on_edit(&mut self, key: Key) -> Vec<Effect> {
@@ -1845,12 +1940,7 @@ impl App {
     }
 
     fn tab_repo(&mut self) -> Vec<Effect> {
-        let Mode::Edit(Edit::Repo {
-            repo,
-            branch,
-            branch_field,
-        }) = &mut self.mode
-        else {
+        let Mode::Edit(Edit::Repo { repo, branch, branch_field }) = &mut self.mode else {
             return vec![];
         };
         if *branch_field {
@@ -1891,11 +1981,7 @@ impl App {
                     self.message = "open the card first".into();
                     return vec![];
                 };
-                vec![Effect::Return {
-                    item_id: item,
-                    job_id: job,
-                    text,
-                }]
+                vec![Effect::Return { item_id: item, job_id: job, text }]
             }
             Edit::Drop { expected } => {
                 let Some(id) = self.item_id_for_drop() else {
@@ -1906,21 +1992,10 @@ impl App {
                     self.message = format!("type {expected}");
                     return vec![];
                 }
-                vec![Effect::Drop {
-                    id,
-                    word: text.trim().to_string(),
-                }]
+                vec![Effect::Drop { id, word: text.trim().to_string() }]
             }
-            Edit::Repo {
-                repo,
-                branch,
-                branch_field,
-            } => {
-                let (repo, branch) = if branch_field {
-                    (repo, text)
-                } else {
-                    (text, branch)
-                };
+            Edit::Repo { repo, branch, branch_field } => {
+                let (repo, branch) = if branch_field { (repo, text) } else { (text, branch) };
                 if repo.trim().is_empty() || branch.trim().is_empty() {
                     self.message = "repo and branch are both required".into();
                     return vec![];
@@ -1944,11 +2019,7 @@ impl App {
                     self.message = "open the card first".into();
                     return vec![];
                 };
-                vec![Effect::Send {
-                    item_id: item,
-                    message_id: message,
-                    text,
-                }]
+                vec![Effect::Send { item_id: item, message_id: message, text }]
             }
             Edit::Compose => {
                 if text.trim().is_empty() {
@@ -1982,7 +2053,11 @@ impl App {
             self.message = "text is empty".into();
             return vec![];
         }
-        let Some(id) = self.card_id().or_else(|| self.selected_item().map(|row| row.id.clone())) else {
+        let id = match self.focus {
+            Focus::Card => self.card_id(),
+            Focus::List => self.selected_item().map(|row| row.id.clone()),
+        };
+        let Some(id) = id else {
             self.message = "open the card first".into();
             return vec![];
         };
@@ -1999,6 +2074,7 @@ impl App {
         };
         self.pending_job = row.focus_job.clone();
         self.focus = Focus::Card;
+        self.follow_cursor = true;
         if self.card.as_ref().is_some_and(|card| card.id == id) {
             if let Some(job) = self.pending_job.take() {
                 if let Some(card) = self.card.as_ref() {
@@ -2008,7 +2084,7 @@ impl App {
                     }
                 }
             }
-            return vec![];
+            return self.review_effect();
         }
         vec![Effect::LoadCard { id }]
     }
@@ -2055,12 +2131,8 @@ impl App {
             self.message = "open the card first".into();
             return vec![];
         };
-        let ready: Vec<String> = card
-            .jobs
-            .iter()
-            .filter(|job| job.can_accept)
-            .map(|job| job.id.clone())
-            .collect();
+        let ready: Vec<String> =
+            card.jobs.iter().filter(|job| job.can_accept).map(|job| job.id.clone()).collect();
         if ready.is_empty() {
             self.message = "no job is ready to accept".into();
             return vec![];
@@ -2068,14 +2140,23 @@ impl App {
         let item_id = card.id.clone();
         ready
             .into_iter()
-            .map(|job_id| Effect::Accept {
-                item_id: item_id.clone(),
-                job_id,
-            })
+            .map(|job_id| Effect::Accept { item_id: item_id.clone(), job_id })
             .collect()
     }
 
     fn approve_item(&mut self) -> Vec<Effect> {
+        if self.focus == Focus::Card {
+            if let Some(card) = &self.card {
+                if card.state == "awaiting_plan_review" {
+                    return vec![Effect::Approve { id: card.id.clone() }];
+                }
+                if card.state == "awaiting_approval" && card.ops_ready {
+                    return vec![Effect::Apply { id: card.id.clone() }];
+                }
+            }
+            self.message = "nothing to approve on this card".into();
+            return vec![];
+        }
         let Some(row) = self.selected_item() else {
             self.message = "nothing selected".into();
             return vec![];
@@ -2091,14 +2172,16 @@ impl App {
     }
 
     fn begin_reject(&mut self) -> Vec<Effect> {
-        if self.job_selected() {
+        if self.focus == Focus::List && self.job_selected() {
             self.message = "that key is for a card".into();
             return vec![];
         }
-        let Some(row) = self.selected_item() else {
-            return vec![];
+        let state = if self.focus == Focus::Card {
+            self.card.as_ref().map(|card| card.state.clone())
+        } else {
+            self.selected_item().map(|row| row.state.clone())
         };
-        if row.state != "awaiting_approval" {
+        if state.as_deref() != Some("awaiting_approval") {
             self.message = "reject is for a dry-run".into();
             return vec![];
         }
@@ -2109,12 +2192,12 @@ impl App {
     }
 
     fn begin_drop(&mut self) -> Vec<Effect> {
-        if self.job_selected() {
+        if self.focus == Focus::List && self.job_selected() {
             self.message = "that key is for a card".into();
             return vec![];
         }
         let word = self
-            .selected_item()
+            .focused_item()
             .and_then(|row| row.drop_word.clone())
             .or_else(|| self.card.as_ref().and_then(|card| card.drop_word.clone()));
         let Some(expected) = word else {
@@ -2128,17 +2211,26 @@ impl App {
     }
 
     fn arm_merge(&mut self) -> Vec<Effect> {
-        if self.job_selected() {
+        if self.focus == Focus::List && self.job_selected() {
             self.message = "that key is for a card".into();
             return vec![];
         }
-        match self.selected_item() {
-            Some(row) if row.state == "awaiting_merge" => {
-                self.mode = Mode::MergeArmed;
-                self.message = "press M to merge locally; nothing is pushed".into();
-            }
-            Some(_) => self.message = "merge confirm is only for awaiting_merge".into(),
-            None => self.message = "nothing selected".into(),
+        let target = if self.focus == Focus::Card {
+            self.card.as_ref().map(|card| (card.id.clone(), card.state.clone()))
+        } else {
+            self.focused_item().map(|row| (row.id.clone(), row.state.clone()))
+        };
+        let Some((id, state)) = target else {
+            self.message = "nothing selected".into();
+            return vec![];
+        };
+        if state == "awaiting_merge" {
+            self.begin_confirm(
+                "merge locally; nothing is pushed. y confirms, esc cancels",
+                Effect::Merge { id },
+            );
+        } else {
+            self.message = "merge confirm is only for awaiting_merge".into();
         }
         vec![]
     }
@@ -2193,10 +2285,7 @@ impl App {
             self.message = "this job cannot be sent back".into();
             return vec![];
         }
-        vec![Effect::Fix {
-            item_id: card.id.clone(),
-            job_id: job.id.clone(),
-        }]
+        vec![Effect::Fix { item_id: card.id.clone(), job_id: job.id.clone() }]
     }
 
     fn begin_return(&mut self) -> Vec<Effect> {
@@ -2263,10 +2352,13 @@ impl App {
             self.message = "discard takes a draft".into();
             return vec![];
         }
-        vec![Effect::Discard {
-            item_id: card.id.clone(),
-            message_id: message.id.clone(),
-        }]
+        let item_id = card.id.clone();
+        let message_id = message.id.clone();
+        self.begin_confirm(
+            "discard this draft. y confirms, esc cancels",
+            Effect::Discard { item_id, message_id },
+        );
+        vec![]
     }
 
     fn begin_compose(&mut self) -> Vec<Effect> {
@@ -2295,7 +2387,12 @@ impl App {
             self.message = "resolve is for a merged card with a pull request".into();
             return vec![];
         }
-        vec![Effect::ResolvePr { id: card.id.clone() }]
+        let id = card.id.clone();
+        self.begin_confirm(
+            "resolve PR conflicts; this can push the feature branch. y confirms, esc cancels",
+            Effect::ResolvePr { id },
+        );
+        vec![]
     }
 
     fn older_plan(&mut self) -> Vec<Effect> {
@@ -2315,10 +2412,7 @@ impl App {
             self.message = "this is the first revision".into();
             return vec![];
         }
-        vec![Effect::LoadPlan {
-            id: card.id.clone(),
-            rev: Some((shown - 1) as u32),
-        }]
+        vec![Effect::LoadPlan { id: card.id.clone(), rev: Some((shown - 1) as u32) }]
     }
 
     fn current_plan(&mut self) -> Vec<Effect> {
@@ -2329,10 +2423,7 @@ impl App {
             return vec![];
         };
         self.plan = None;
-        vec![Effect::LoadPlan {
-            id: card.id.clone(),
-            rev: None,
-        }]
+        vec![Effect::LoadPlan { id: card.id.clone(), rev: None }]
     }
 
     fn card_move(&mut self, delta: isize) -> Vec<Effect> {
@@ -2344,28 +2435,21 @@ impl App {
                 }
                 let next = self.job_cursor as isize + delta;
                 self.job_cursor = next.clamp(0, len as isize - 1) as usize;
+                self.follow_cursor = true;
                 self.review_effect()
             }
             Section::Talk => {
-                let len = self
-                    .card
-                    .as_ref()
-                    .map(|card| talk_blocks(card).len())
-                    .unwrap_or(0);
+                let len = self.card.as_ref().map(|card| talk_blocks(card).len()).unwrap_or(0);
                 if len == 0 {
                     return vec![];
                 }
                 let next = self.talk_cursor as isize + delta;
                 self.talk_cursor = next.clamp(0, len as isize - 1) as usize;
+                self.follow_cursor = true;
                 vec![]
             }
-            section => {
-                let slot = &mut self.scroll[section.index()];
-                if delta < 0 {
-                    *slot = slot.saturating_sub(1);
-                } else {
-                    *slot = slot.saturating_add(1);
-                }
+            _ => {
+                self.scroll_by(delta);
                 vec![]
             }
         }
@@ -2381,10 +2465,7 @@ impl App {
         if !job.has_review || self.reviews.iter().any(|(id, _)| id == &job.id) {
             return vec![];
         }
-        vec![Effect::LoadReview {
-            item_id: card.id.clone(),
-            job_id: job.id.clone(),
-        }]
+        vec![Effect::LoadReview { item_id: card.id.clone(), job_id: job.id.clone() }]
     }
 
     fn toggle_option(&mut self) -> Vec<Effect> {
@@ -2398,11 +2479,8 @@ impl App {
         let Some(Thread::Option { part, label, .. }) = blocks.get(self.talk_cursor) else {
             return vec![];
         };
-        let multi = card
-            .ask
-            .as_ref()
-            .and_then(|ask| ask.parts.get(*part))
-            .is_some_and(|part| part.multi);
+        let multi =
+            card.ask.as_ref().and_then(|ask| ask.parts.get(*part)).is_some_and(|part| part.multi);
         if self.picks.len() <= *part {
             self.picks.resize(*part + 1, Vec::new());
         }
@@ -2457,10 +2535,7 @@ impl App {
         }
         for (index, part) in ask.parts.iter().enumerate() {
             let picked = self.picks.get(index).is_some_and(|picks| !picks.is_empty());
-            let other = self
-                .others
-                .get(index)
-                .is_some_and(|text| !text.trim().is_empty());
+            let other = self.others.get(index).is_some_and(|text| !text.trim().is_empty());
             if !picked && !other {
                 self.message = format!("{} needs an answer", part.header);
                 return vec![];
@@ -2512,11 +2587,7 @@ impl App {
         if row.permit_kind.as_deref().is_none_or(|kind| kind == "ask") {
             return vec![];
         }
-        vec![Effect::Permit {
-            kind: row.kind,
-            id: row.id.clone(),
-            choice: choice.to_string(),
-        }]
+        vec![Effect::Permit { kind: row.kind, id: row.id.clone(), choice: choice.to_string() }]
     }
 
     fn digit(&mut self, choice: char) -> Vec<Effect> {
@@ -2579,6 +2650,18 @@ impl App {
         self.rows.get(self.selected).filter(|row| row.kind == Kind::Item)
     }
 
+    fn card_row(&self) -> Option<&Row> {
+        let id = self.card.as_ref()?.id.as_str();
+        self.rows.iter().find(|row| row.kind == Kind::Item && row.id == id)
+    }
+
+    fn focused_item(&self) -> Option<&Row> {
+        match self.focus {
+            Focus::Card => self.card_row(),
+            Focus::List => self.selected_item(),
+        }
+    }
+
     fn job_selected(&self) -> bool {
         self.rows.get(self.selected).is_some_and(|row| row.kind == Kind::Job)
     }
@@ -2588,9 +2671,7 @@ impl App {
     }
 
     fn item_id_for_drop(&self) -> Option<String> {
-        self.selected_item()
-            .map(|row| row.id.clone())
-            .or_else(|| self.card_id())
+        self.focused_item().map(|row| row.id.clone()).or_else(|| self.card_id())
     }
 
     fn current_message(&self) -> Option<&keel_wire::Message> {
@@ -2606,6 +2687,7 @@ impl App {
 enum Thread {
     Body,
     Wait,
+    Question { part: usize },
     Option { part: usize, label: String },
     Other { part: usize },
     Notes,
@@ -2616,7 +2698,9 @@ enum Thread {
 impl Thread {
     fn part(&self) -> Option<usize> {
         match self {
-            Thread::Option { part, .. } | Thread::Other { part } => Some(*part),
+            Thread::Question { part } | Thread::Option { part, .. } | Thread::Other { part } => {
+                Some(*part)
+            }
             _ => None,
         }
     }
@@ -2632,11 +2716,9 @@ fn talk_blocks(card: &keel_wire::CardSnap) -> Vec<Thread> {
     }
     if let Some(ask) = &card.ask {
         for (part, question) in ask.parts.iter().enumerate() {
+            blocks.push(Thread::Question { part });
             for option in &question.options {
-                blocks.push(Thread::Option {
-                    part,
-                    label: option.label.clone(),
-                });
+                blocks.push(Thread::Option { part, label: option.label.clone() });
             }
             blocks.push(Thread::Other { part });
         }
@@ -2660,6 +2742,12 @@ fn map_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
     if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('s' | 'S')) {
         return Some(Key::Submit);
     }
+    if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('d' | 'D')) {
+        return Some(Key::HalfDown);
+    }
+    if mods.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('u' | 'U')) {
+        return Some(Key::HalfUp);
+    }
     if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
         return None;
     }
@@ -2672,6 +2760,8 @@ fn map_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
         KeyCode::Down => Some(Key::Down),
         KeyCode::Left => Some(Key::Left),
         KeyCode::Right => Some(Key::Right),
+        KeyCode::PageUp => Some(Key::PageUp),
+        KeyCode::PageDown => Some(Key::PageDown),
         KeyCode::Tab => Some(Key::Tab),
         _ => None,
     }
@@ -2680,43 +2770,81 @@ fn map_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
 struct Session {
     stream: UnixStream,
     next: u32,
+    broken: bool,
 }
 
 impl Session {
     fn open(config: &Config) -> Result<Self> {
         let _ = daemon_json(config, "GET", "/v1/status", None)?;
         let stream = UnixStream::connect(&config.socket_path)?;
-        Ok(Self { stream, next: 1 })
+        Ok(Self { stream, next: 1, broken: false })
     }
 
-    fn call(&mut self, request: &keel_wire::Request, timeout: Duration) -> Result<keel_wire::Response> {
-        self.stream.set_read_timeout(Some(timeout))?;
-        self.stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    fn call(
+        &mut self,
+        request: &keel_wire::Request,
+        timeout: Duration,
+    ) -> Result<keel_wire::Response> {
+        self.broken = false;
+        if let Err(err) = self.stream.set_read_timeout(Some(timeout)) {
+            self.broken = true;
+            return Err(Error::Io(err));
+        }
+        if let Err(err) = self.stream.set_write_timeout(Some(Duration::from_secs(30))) {
+            self.broken = true;
+            return Err(Error::Io(err));
+        }
         let corr = self.next;
         self.next = self.next.wrapping_add(1).max(1);
-        keel_wire::write_message(&mut self.stream, keel_wire::TAG_REQUEST, corr, request)?;
-        let (header, payload) = keel_wire::read_raw(&mut self.stream, None).map_err(frame_io)?;
+        if let Err(err) =
+            keel_wire::write_message(&mut self.stream, keel_wire::TAG_REQUEST, corr, request)
+        {
+            self.broken = true;
+            return Err(err.into());
+        }
+        let (header, payload) = match keel_wire::read_raw(&mut self.stream, None).map_err(frame_io)
+        {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.broken = true;
+                return Err(err);
+            }
+        };
         if header.corr != corr {
+            self.broken = true;
             return Err(Error::Invalid("frame correlation mismatch".into()));
         }
         match header.tag {
-            keel_wire::TAG_RESPONSE => keel_wire::decode_response(&payload)
-                .map_err(|err| Error::Invalid(format!("frame did not decode: {err}"))),
+            keel_wire::TAG_RESPONSE => match keel_wire::decode_response(&payload) {
+                Ok(response) => Ok(response),
+                Err(err) => {
+                    self.broken = true;
+                    Err(Error::Invalid(format!("frame did not decode: {err}")))
+                }
+            },
             keel_wire::TAG_ERROR => {
-                let err = keel_wire::decode_error(&payload)
-                    .map_err(|err| Error::Invalid(format!("frame did not decode: {err}")))?;
+                let err = match keel_wire::decode_error(&payload) {
+                    Ok(err) => err,
+                    Err(err) => {
+                        self.broken = true;
+                        return Err(Error::Invalid(format!("frame did not decode: {err}")));
+                    }
+                };
                 Err(Error::Invalid(err.message()))
             }
-            tag => Err(Error::Invalid(format!("frame tag {tag}"))),
+            tag => {
+                self.broken = true;
+                Err(Error::Invalid(format!("frame tag {tag}")))
+            }
         }
     }
 }
 
 fn frame_io(err: keel_wire::ReadError) -> Error {
     match err {
-        keel_wire::ReadError::BadMagic => Error::Invalid(
-            "daemon does not speak the board frame. restart keel serve".into(),
-        ),
+        keel_wire::ReadError::BadMagic => {
+            Error::Invalid("daemon does not speak the board frame. restart keel serve".into())
+        }
         keel_wire::ReadError::UnknownVersion(version) => {
             Error::Invalid(format!("frame version {version} is not {}", keel_wire::VERSION))
         }
@@ -2742,39 +2870,34 @@ pub(crate) fn effect_request(effect: &Effect) -> Option<keel_wire::Request> {
         Kind::Job => keel_wire::TargetKind::Job,
     };
     let request = match effect {
-        Effect::LoadCard { id } if render::safe_id(id) => keel_wire::Request::Card { id: id.clone() },
-        Effect::LoadPlan { id, rev } if render::safe_id(id) => keel_wire::Request::Plan {
-            id: id.clone(),
-            rev: *rev,
-        },
+        Effect::LoadCard { id } if render::safe_id(id) => {
+            keel_wire::Request::Card { id: id.clone() }
+        }
+        Effect::LoadPlan { id, rev } if render::safe_id(id) => {
+            keel_wire::Request::Plan { id: id.clone(), rev: *rev }
+        }
         Effect::LoadReview { item_id, job_id }
             if render::safe_id(item_id) && render::safe_id(job_id) =>
         {
-            keel_wire::Request::Review {
-                item_id: item_id.clone(),
-                job_id: job_id.clone(),
-            }
+            keel_wire::Request::Review { item_id: item_id.clone(), job_id: job_id.clone() }
         }
         Effect::Inbox { text } => keel_wire::Request::Inbox { text: text.clone() },
-        Effect::Note { id, text } if render::safe_id(id) => keel_wire::Request::Note {
-            id: id.clone(),
-            text: text.clone(),
-        },
-        Effect::Approve { id } if render::safe_id(id) => keel_wire::Request::Approve { id: id.clone() },
+        Effect::Note { id, text } if render::safe_id(id) => {
+            keel_wire::Request::Note { id: id.clone(), text: text.clone() }
+        }
+        Effect::Approve { id } if render::safe_id(id) => {
+            keel_wire::Request::Approve { id: id.clone() }
+        }
         Effect::Apply { id } if render::safe_id(id) => keel_wire::Request::Apply { id: id.clone() },
-        Effect::Reject { id, text } if render::safe_id(id) => keel_wire::Request::Reject {
-            id: id.clone(),
-            text: text.clone(),
-        },
-        Effect::Drop { id, word } if render::safe_id(id) => keel_wire::Request::Drop {
-            id: id.clone(),
-            word: word.clone(),
-        },
-        Effect::Repo { id, repo, branch } if render::safe_id(id) => keel_wire::Request::Repo {
-            id: id.clone(),
-            repo: repo.clone(),
-            branch: branch.clone(),
-        },
+        Effect::Reject { id, text } if render::safe_id(id) => {
+            keel_wire::Request::Reject { id: id.clone(), text: text.clone() }
+        }
+        Effect::Drop { id, word } if render::safe_id(id) => {
+            keel_wire::Request::Drop { id: id.clone(), word: word.clone() }
+        }
+        Effect::Repo { id, repo, branch } if render::safe_id(id) => {
+            keel_wire::Request::Repo { id: id.clone(), repo: repo.clone(), branch: branch.clone() }
+        }
         Effect::ResolvePr { id } if render::safe_id(id) => {
             keel_wire::Request::ResolvePr { id: id.clone() }
         }
@@ -2782,16 +2905,10 @@ pub(crate) fn effect_request(effect: &Effect) -> Option<keel_wire::Request> {
         Effect::Accept { item_id, job_id }
             if render::safe_id(item_id) && render::safe_id(job_id) =>
         {
-            keel_wire::Request::Accept {
-                item_id: item_id.clone(),
-                job_id: job_id.clone(),
-            }
+            keel_wire::Request::Accept { item_id: item_id.clone(), job_id: job_id.clone() }
         }
         Effect::Fix { item_id, job_id } if render::safe_id(item_id) && render::safe_id(job_id) => {
-            keel_wire::Request::Fix {
-                item_id: item_id.clone(),
-                job_id: job_id.clone(),
-            }
+            keel_wire::Request::Fix { item_id: item_id.clone(), job_id: job_id.clone() }
         }
         Effect::Return { item_id, job_id, text }
             if render::safe_id(item_id) && render::safe_id(job_id) =>
@@ -2814,53 +2931,56 @@ pub(crate) fn effect_request(effect: &Effect) -> Option<keel_wire::Request> {
         Effect::Discard { item_id, message_id }
             if render::safe_id(item_id) && render::safe_id(message_id) =>
         {
-            keel_wire::Request::Discard {
-                item_id: item_id.clone(),
-                message_id: message_id.clone(),
+            keel_wire::Request::Discard { item_id: item_id.clone(), message_id: message_id.clone() }
+        }
+        Effect::Compose { id, text } if render::safe_id(id) => {
+            keel_wire::Request::Compose { id: id.clone(), text: text.clone(), to: None }
+        }
+        Effect::Answer { kind: row_kind, id, picks, others, notes } if render::safe_id(id) => {
+            keel_wire::Request::Answer {
+                kind: kind(row_kind),
+                id: id.clone(),
+                picks: picks.clone(),
+                others: others.clone(),
+                notes: notes.clone(),
             }
         }
-        Effect::Compose { id, text } if render::safe_id(id) => keel_wire::Request::Compose {
-            id: id.clone(),
-            text: text.clone(),
-            to: None,
-        },
-        Effect::Answer {
-            kind: row_kind,
-            id,
-            picks,
-            others,
-            notes,
-        } if render::safe_id(id) => keel_wire::Request::Answer {
-            kind: kind(row_kind),
-            id: id.clone(),
-            picks: picks.clone(),
-            others: others.clone(),
-            notes: notes.clone(),
-        },
-        Effect::Permit {
-            kind: row_kind,
-            id,
-            choice,
-        } if render::safe_id(id) => keel_wire::Request::Permit {
-            kind: kind(row_kind),
-            id: id.clone(),
-            choice: choice.clone(),
-        },
+        Effect::Permit { kind: row_kind, id, choice } if render::safe_id(id) => {
+            keel_wire::Request::Permit {
+                kind: kind(row_kind),
+                id: id.clone(),
+                choice: choice.clone(),
+            }
+        }
         _ => return None,
     };
     Some(request)
 }
 
-fn apply(app: &mut App, session: &mut Option<Session>, effects: Vec<Effect>) -> Result<bool> {
+fn apply(
+    config: &Config,
+    app: &mut App,
+    session: &mut Option<Session>,
+    effects: Vec<Effect>,
+) -> Result<bool> {
     for effect in effects {
         if matches!(effect, Effect::Quit) {
             return Ok(true);
         }
         if matches!(effect, Effect::Refresh) {
-            if let Some(session) = session.as_mut() {
-                if let Err(err) = reload(session, app) {
-                    app.message = one_line(&err.to_string());
+            if session.is_some() {
+                if let Some(live) = session.as_mut() {
+                    let result = reload(live, app);
+                    let broken = live.broken;
+                    if let Err(err) = result {
+                        app.message = one_line(&err.to_string());
+                    }
+                    if broken {
+                        *session = None;
+                    }
                 }
+            } else if let Err(err) = reload_session(config, session, app) {
+                app.message = one_line(&err.to_string());
             }
             continue;
         }
@@ -2869,12 +2989,13 @@ fn apply(app: &mut App, session: &mut Option<Session>, effects: Vec<Effect>) -> 
             continue;
         };
         let timeout = effect_timeout(&effect);
-        let result = {
+        let (result, broken) = {
             let Some(live) = session.as_mut() else {
                 app.message = "not connected".into();
                 continue;
             };
-            live.call(&request, timeout)
+            let result = live.call(&request, timeout);
+            (result, live.broken)
         };
         match result {
             Ok(response) => {
@@ -2882,22 +3003,34 @@ fn apply(app: &mut App, session: &mut Option<Session>, effects: Vec<Effect>) -> 
                 apply_frame(app, response);
                 if refresh {
                     if let Some(live) = session.as_mut() {
-                        if let Err(err) = reload(live, app) {
+                        let result = reload(live, app);
+                        let broken = live.broken;
+                        if let Err(err) = result {
                             app.message = one_line(&err.to_string());
+                        }
+                        if broken {
+                            *session = None;
                         }
                     }
                 }
             }
             Err(err) => {
                 app.message = one_line(&err.to_string());
-                *session = None;
+                if broken {
+                    *session = None;
+                }
             }
+        }
+    }
+    if app.review_pending {
+        app.review_pending = false;
+        let extra = app.review_effect();
+        if !extra.is_empty() {
+            return apply(config, app, session, extra);
         }
     }
     Ok(false)
 }
-
-
 
 fn reload_session(config: &Config, slot: &mut Option<Session>, app: &mut App) -> Result<()> {
     if slot.is_none() {
@@ -3018,17 +3151,11 @@ mod tests {
             job("j_ask", Some("question")),
             job("j_idle", None),
         ]);
-        assert_eq!(
-            app.on_key(Key::Char('a')),
-            vec![Effect::Approve { id: "k_plan".into() }]
-        );
+        assert_eq!(app.on_key(Key::Char('a')), vec![Effect::Approve { id: "k_plan".into() }]);
         assert!(app.on_key(Key::Char('n')).is_empty());
         assert_eq!(app.message, "comment is on the card");
 
-        assert_eq!(
-            app.on_key(Key::Char('o')),
-            vec![Effect::LoadCard { id: "k_plan".into() }]
-        );
+        assert_eq!(app.on_key(Key::Char('o')), vec![Effect::LoadCard { id: "k_plan".into() }]);
         app.focus = Focus::Card;
         app.card = Some(sample_card("k_plan", "awaiting_plan_review"));
         app.on_key(Key::Char('n'));
@@ -3036,10 +3163,7 @@ mod tests {
         app.on_key(Key::Char('i'));
         assert_eq!(
             app.on_key(Key::Submit),
-            vec![Effect::Note {
-                id: "k_plan".into(),
-                text: "hi".into(),
-            }]
+            vec![Effect::Note { id: "k_plan".into(), text: "hi".into() }]
         );
 
         app.focus = Focus::List;
@@ -3047,47 +3171,29 @@ mod tests {
         assert_eq!(app.message, "merge confirm is only for awaiting_merge");
         app.on_key(Key::Down);
         assert!(app.on_key(Key::Char('m')).is_empty());
-        assert_eq!(app.mode, Mode::MergeArmed);
-        assert!(app.on_key(Key::Char('m')).is_empty());
-        assert_eq!(app.message, "merge cancelled");
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        assert!(app.on_key(Key::Esc).is_empty());
+        assert_eq!(app.message, "cancelled");
         app.on_key(Key::Char('m'));
-        assert_eq!(
-            app.on_key(Key::Char('M')),
-            vec![Effect::Merge { id: "k_merge".into() }]
-        );
+        assert_eq!(app.on_key(Key::Char('y')), vec![Effect::Merge { id: "k_merge".into() }]);
 
         app.on_key(Key::Down);
         assert_eq!(
             app.on_key(Key::Char('y')),
-            vec![Effect::Permit {
-                kind: Kind::Job,
-                id: "j_perm".into(),
-                choice: "y".into(),
-            }]
+            vec![Effect::Permit { kind: Kind::Job, id: "j_perm".into(), choice: "y".into() }]
         );
         assert_eq!(
             app.on_key(Key::Char('n')),
-            vec![Effect::Permit {
-                kind: Kind::Job,
-                id: "j_perm".into(),
-                choice: "n".into(),
-            }]
+            vec![Effect::Permit { kind: Kind::Job, id: "j_perm".into(), choice: "n".into() }]
         );
         app.on_key(Key::Down);
         assert_eq!(
             app.on_key(Key::Char('2')),
-            vec![Effect::Permit {
-                kind: Kind::Job,
-                id: "j_ask".into(),
-                choice: "2".into(),
-            }]
+            vec![Effect::Permit { kind: Kind::Job, id: "j_ask".into(), choice: "2".into() }]
         );
         app.on_key(Key::Down);
         let orphan = job("j_none", None);
-        app.rows[4] = Row {
-            card_id: None,
-            ..orphan
-        };
+        app.rows[4] = Row { card_id: None, ..orphan };
         assert!(app.on_key(Key::Char('o')).is_empty());
         assert_eq!(app.message, "that job has no card");
         assert!(app.on_key(Key::Char('a')).is_empty());
@@ -3110,16 +3216,10 @@ mod tests {
         app.on_key(Key::Char('a'));
         app.on_key(Key::Enter);
         assert_eq!(app.buffer, "a\n");
-        assert_eq!(
-            map_key(KeyCode::Char('s'), KeyModifiers::CONTROL),
-            Some(Key::Submit)
-        );
+        assert_eq!(map_key(KeyCode::Char('s'), KeyModifiers::CONTROL), Some(Key::Submit));
         assert_eq!(
             app.on_key(Key::Submit),
-            vec![Effect::Note {
-                id: "k_1".into(),
-                text: "a\n".into(),
-            }]
+            vec![Effect::Note { id: "k_1".into(), text: "a\n".into() }]
         );
     }
 
@@ -3169,10 +3269,7 @@ mod tests {
         assert_eq!(filtered[1].id, "j_1");
         let mut app = app(filtered);
         app.selected = 1;
-        assert_eq!(
-            app.on_key(Key::Enter),
-            vec![Effect::LoadCard { id: "k_1".into() }]
-        );
+        assert_eq!(app.on_key(Key::Enter), vec![Effect::LoadCard { id: "k_1".into() }]);
     }
 
     #[test]
@@ -3183,11 +3280,7 @@ mod tests {
         assert!(!rendered.contains("push"));
         let approve = effect_request(&Effect::Approve { id: "k_1".into() }).unwrap();
         assert_eq!(approve, keel_wire::Request::Approve { id: "k_1".into() });
-        assert!(effect_request(&Effect::Note {
-            id: "a/b".into(),
-            text: "x".into(),
-        })
-        .is_none());
+        assert!(effect_request(&Effect::Note { id: "a/b".into(), text: "x".into() }).is_none());
         let answer = effect_request(&Effect::Answer {
             kind: Kind::Item,
             id: "k_1".into(),
@@ -3198,10 +3291,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             answer,
-            keel_wire::Request::Answer {
-                kind: keel_wire::TargetKind::Item,
-                ..
-            }
+            keel_wire::Request::Answer { kind: keel_wire::TargetKind::Item, .. }
         ));
     }
 
@@ -3227,6 +3317,170 @@ mod tests {
         assert_eq!(rows[1].mark, '*');
         assert_eq!(rows[2].id, "k_done");
         assert_eq!(rows[2].mark, ' ');
+    }
+
+    fn lines_text(lines: &[Line<'_>]) -> String {
+        lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn card_actions_target_the_open_card_not_the_selected_row() {
+        let mut app =
+            app(vec![item("k_a", "awaiting_plan_review"), item("k_b", "awaiting_plan_review")]);
+        app.selected = 1;
+        app.focus = Focus::Card;
+        app.card = Some(sample_card("k_a", "awaiting_plan_review"));
+        assert_eq!(app.on_key(Key::Char('a')), vec![Effect::Approve { id: "k_a".into() }]);
+        app.focus = Focus::List;
+        assert_eq!(app.on_key(Key::Char('a')), vec![Effect::Approve { id: "k_b".into() }]);
+    }
+
+    #[test]
+    fn a_card_reject_stays_on_the_open_card() {
+        let mut app = app(vec![item("k_a", "awaiting_approval"), item("k_b", "awaiting_approval")]);
+        app.selected = 1;
+        app.focus = Focus::Card;
+        app.card = Some(sample_card("k_a", "awaiting_approval"));
+        assert!(app.on_key(Key::Char('x')).is_empty());
+        assert!(matches!(app.mode, Mode::Edit(Edit::Reject)));
+        app.buffer = "no".into();
+        assert_eq!(
+            app.on_key(Key::Submit),
+            vec![Effect::Reject { id: "k_a".into(), text: "no".into() }]
+        );
+    }
+
+    #[test]
+    fn a_question_renders_its_header_body_description_and_preview() {
+        let mut card = sample_card("k_q", "awaiting_plan_review");
+        card.ask = Some(keel_wire::Ask {
+            parts: vec![keel_wire::AskPart {
+                header: "Pick one".into(),
+                body: "The full question body".into(),
+                multi: false,
+                options: vec![keel_wire::AskOption {
+                    label: "Keep".into(),
+                    description: "Keeps the checkpoint".into(),
+                    preview: "preview text".into(),
+                }],
+            }],
+        });
+        let mut view = App::new();
+        view.card = Some(card.clone());
+        let (lines, _) = talk_lines(&view, &card);
+        let text = lines_text(&lines);
+        assert!(text.contains("Question 1: Pick one"), "{text}");
+        assert!(text.contains("The full question body"), "{text}");
+        assert!(text.contains("1. Keep"), "{text}");
+        assert!(text.contains("Keeps the checkpoint"), "{text}");
+        assert!(text.contains("preview text"), "{text}");
+    }
+
+    #[test]
+    fn an_unchanged_question_keeps_the_picks_and_notes() {
+        let mut card = sample_card("k_q", "awaiting_plan_review");
+        card.ask = Some(keel_wire::Ask {
+            parts: vec![keel_wire::AskPart {
+                header: "Pick one".into(),
+                body: "Body".into(),
+                multi: false,
+                options: vec![keel_wire::AskOption {
+                    label: "A".into(),
+                    description: String::new(),
+                    preview: String::new(),
+                }],
+            }],
+        });
+        let mut app = App::new();
+        app.card = Some(card.clone());
+        app.picks = vec![vec!["A".into()]];
+        app.others = vec![String::new()];
+        app.notes = "kept".into();
+        apply_frame(&mut app, keel_wire::Response::Card(card.clone()));
+        assert_eq!(app.picks, vec![vec!["A".to_string()]]);
+        assert_eq!(app.notes, "kept");
+
+        let mut changed = card;
+        changed.ask.as_mut().unwrap().parts[0].header = "Changed".into();
+        apply_frame(&mut app, keel_wire::Response::Card(changed));
+        assert!(app.picks[0].is_empty());
+        assert!(app.notes.is_empty());
+    }
+
+    #[test]
+    fn entering_jobs_loads_the_selected_review() {
+        let mut card = sample_card("k_1", "implementing");
+        card.jobs = vec![keel_wire::JobRow {
+            id: "j_1".into(),
+            title: "job".into(),
+            state: "ready_for_review".into(),
+            kind: "code".into(),
+            parent_id: None,
+            container: false,
+            outcome: None,
+            failure: None,
+            can_accept: false,
+            can_fix: false,
+            can_return: false,
+            has_review: true,
+        }];
+        let mut app = app(vec![item("k_1", "implementing")]);
+        app.focus = Focus::Card;
+        app.card = Some(card);
+        app.section = Section::Facts;
+        assert!(app.on_key(Key::Char(']')).is_empty());
+        assert_eq!(
+            app.on_key(Key::Char(']')),
+            vec![Effect::LoadReview { item_id: "k_1".into(), job_id: "j_1".into() }]
+        );
+    }
+
+    #[test]
+    fn scroll_clamps_and_help_scrolls() {
+        let mut app = App::new();
+        app.view_lines = 10;
+        app.view_height = 4;
+        app.section = Section::Facts;
+        app.scroll_by(100);
+        assert_eq!(app.scroll[0], 6);
+        app.scroll_by(-100);
+        assert_eq!(app.scroll[0], 0);
+
+        app.mode = Mode::Help;
+        app.on_key(Key::Char('j'));
+        assert_eq!(app.help_scroll, 1);
+        app.on_key(Key::PageDown);
+        assert_eq!(app.help_scroll, 11);
+    }
+
+    #[test]
+    fn resolve_pr_asks_before_it_can_push() {
+        let mut card = sample_card("k_1", "merged");
+        card.pr_url = Some("https://example.test/pr/1".into());
+        let mut app = app(vec![item("k_1", "merged")]);
+        app.focus = Focus::Card;
+        app.card = Some(card);
+        assert!(app.on_key(Key::Char('C')).is_empty());
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        assert_eq!(app.on_key(Key::Char('y')), vec![Effect::ResolvePr { id: "k_1".into() }]);
+    }
+
+    #[test]
+    fn a_permit_keeps_its_full_text_for_the_detail_pane() {
+        let permits = vec![keel_wire::PermitMark {
+            kind: keel_wire::TargetKind::Item,
+            id: "k_1".into(),
+            item_id: None,
+            permit_kind: "permission".into(),
+            text: "first line\nsecond line".into(),
+            options: Vec::new(),
+        }];
+        let rows = place_permits(vec![item("k_1", "inbox")], &permits);
+        assert_eq!(rows[0].detail.as_deref(), Some("first line\nsecond line"));
     }
 
     fn sample_card(id: &str, state: &str) -> keel_wire::CardSnap {
@@ -3300,15 +3554,13 @@ mod tests {
         assert_eq!(short_time("2026-12-09T22:02:18.123Z"), "2026-12-09 22:02");
         let lines = render_plan(
             "Ship **the** board",
-            &[keel_wire::Section {
-                heading: "Steps".into(),
-                body: "- one\n- two".into(),
-            }],
+            &[keel_wire::Section { heading: "Steps".into(), body: "- one\n- two".into() }],
             &[],
             2,
             2,
         );
-        let summary = lines.iter().find(|line| line.spans.iter().any(|span| span.content.contains("the")));
+        let summary =
+            lines.iter().find(|line| line.spans.iter().any(|span| span.content.contains("the")));
         let summary = summary.expect("summary");
         assert!(summary
             .spans
@@ -3484,14 +3736,8 @@ mod tests {
         assert_eq!(
             app.on_key(Key::Char('A')),
             vec![
-                Effect::Accept {
-                    item_id: "k_1".into(),
-                    job_id: "j_yes".into(),
-                },
-                Effect::Accept {
-                    item_id: "k_1".into(),
-                    job_id: "j_also".into(),
-                },
+                Effect::Accept { item_id: "k_1".into(), job_id: "j_yes".into() },
+                Effect::Accept { item_id: "k_1".into(), job_id: "j_also".into() },
             ]
         );
 
@@ -3499,11 +3745,7 @@ mod tests {
         app.selected = 0;
         assert_eq!(
             app.on_key(Key::Char('A')),
-            vec![Effect::Permit {
-                kind: Kind::Job,
-                id: "j_perm".into(),
-                choice: "A".into(),
-            }]
+            vec![Effect::Permit { kind: Kind::Job, id: "j_perm".into(), choice: "A".into() }]
         );
 
         app.rows = vec![item("k_1", "implementing")];

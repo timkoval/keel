@@ -31,7 +31,7 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | Enter, `o`, or Tab | Open the card in the right pane |
 | `f` | Cycle the list: all, plan review, feedback |
 | `i` | File a card |
-| `r` | Refresh |
+| `r` | Refresh, or reconnect when the daemon was unreachable |
 | `a` | Approve the plan, or apply a ready dry-run. No SHA is typed |
 | `x` | Reject a dry-run |
 | `d` | Drop. The prompt shows the word |
@@ -39,11 +39,15 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `y` / `n` / `A` | Answer a waiting permit: once, deny, or always for this claim |
 | `1`–`9` | Pick a numbered question |
 | `c` | New Teams message, when the card has a recipient |
-| `s` / `D` | Send or discard the draft under the cursor |
-| `m`, then `M` | Merge locally. This key does not push. The daemon still opens the pull request |
+| `s` | Send the draft under the cursor |
+| `D` | Discard the draft under the cursor. It asks first |
+| `C` | Resolve a pull-request conflict. It asks first because it can push |
+| `Ctrl-D` / `Ctrl-U` | Scroll down or up inside a tall card section |
+| `PgUp` / `PgDn` | Page through a card section |
+| `m`, then `y` or Enter | Merge locally. This key does not push. The daemon still opens the pull request |
 | `q` | Quit |
 
-Esc leaves the card for the list, or cancels the prompt. Any key other than `M` cancels an armed merge.
+Esc leaves the card for the list, or cancels the prompt. A confirmation asks before it acts; `y` or Enter confirms, and any other key cancels. `?` opens help, where `j` and `k` scroll.
 
 ## Add an item
 
