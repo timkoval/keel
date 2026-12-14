@@ -1134,7 +1134,7 @@ mod tests {
                 "--repo".into(),
                 repo.to_str().unwrap().into(),
                 "--branch".into(),
-                "main".into(),
+                "feat".into(),
                 "--body".into(),
                 "untrusted body".into(),
                 "Claude the walk".into(),
@@ -1454,7 +1454,7 @@ mod tests {
                 "--repo".into(),
                 repo.to_str().unwrap().into(),
                 "--branch".into(),
-                "main".into(),
+                "feat".into(),
                 "Override".into(),
             ],
         )

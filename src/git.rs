@@ -126,20 +126,34 @@ pub(crate) fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
 
 /// Create `branch` at the default tip when that local branch is missing.
 /// An existing branch is not moved, and the primary checkout is not changed.
-/// The tip is `main`, else `master`, else `HEAD`.
+/// The tip is `origin/main`, else `origin/master`, after a fetch. If the
+/// fetch fails, the local `main`, then `master`, wins. `HEAD` is the last
+/// resort. A target branch of `main` or `master` is refused.
 pub(crate) fn ensure_local_branch(repo: &Path, branch: &str) -> Result<()> {
+    check_rev(branch)?;
+    if base_branch(branch) {
+        return Err(Error::Invalid(
+            "target branch must not be main or master".into(),
+        ));
+    }
     if branch_exists(repo, branch)? {
         return Ok(());
     }
-    let tip = default_tip(repo)?;
+    let fetched = git_ok(repo, &["fetch", "--no-tags", "origin"]).is_ok();
+    let tip = default_tip(repo, fetched)?;
     git_ok(repo, &["branch", branch, &tip])?;
     Ok(())
 }
 
-fn default_tip(repo: &Path) -> Result<String> {
-    for name in ["main", "master"] {
-        if branch_exists(repo, name)? {
-            return rev_parse(repo, name);
+fn default_tip(repo: &Path, fetched: bool) -> Result<String> {
+    let names: &[&str] = if fetched {
+        &["origin/main", "origin/master", "main", "master"]
+    } else {
+        &["main", "master", "origin/main", "origin/master"]
+    };
+    for name in names {
+        if let Ok(sha) = rev_parse(repo, name) {
+            return Ok(sha);
         }
     }
     rev_parse(repo, "HEAD")
@@ -2271,6 +2285,103 @@ mod pr_merge_tests {
         assert_eq!(snapshot(&slot).unwrap().branch, "feat");
         let text = std::fs::read_to_string(slot.join("a.txt")).unwrap();
         assert!(text.contains("<<<<<<<"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::{commit_file, ensure_local_branch, git_ok, init_repo, rev_parse};
+    use std::path::{Path, PathBuf};
+
+    fn scratch() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keel-branch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn remote_repo(root: &Path) -> (PathBuf, PathBuf) {
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        super::git_ok(&origin, &["init", "--bare"]).unwrap();
+        let repo = root.join("repo");
+        init_repo(&repo);
+        super::git_ok(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        super::git_ok(&repo, &["push", "origin", "main"]).unwrap();
+        (repo, origin)
+    }
+
+    fn newer_origin(root: &Path, origin: &Path) -> String {
+        let writer = root.join("writer");
+        git_ok(
+            root,
+            &["clone", origin.to_str().unwrap(), writer.to_str().unwrap()],
+        )
+        .unwrap();
+        git_ok(&writer, &["config", "user.email", "keel@example.com"]).unwrap();
+        git_ok(&writer, &["config", "user.name", "keel"]).unwrap();
+        let sha = commit_file(&writer, "README", b"two\n");
+        git_ok(&writer, &["push", "origin", "main"]).unwrap();
+        sha
+    }
+
+    #[test]
+    fn a_new_branch_uses_fetched_origin_main() {
+        let root = scratch();
+        let (repo, origin) = remote_repo(&root);
+        let local_main = rev_parse(&repo, "main").unwrap();
+        let origin_main = newer_origin(&root, &origin);
+        assert_ne!(local_main, origin_main);
+
+        ensure_local_branch(&repo, "feat").unwrap();
+        assert_eq!(rev_parse(&repo, "feat").unwrap(), origin_main);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_existing_branch_is_not_moved() {
+        let root = scratch();
+        let (repo, origin) = remote_repo(&root);
+        let local_main = rev_parse(&repo, "main").unwrap();
+        newer_origin(&root, &origin);
+        git_ok(&repo, &["branch", "old", &local_main]).unwrap();
+
+        ensure_local_branch(&repo, "old").unwrap();
+        assert_eq!(rev_parse(&repo, "old").unwrap(), local_main);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fetch_failure_falls_back_to_local_main() {
+        let root = scratch();
+        let (repo, origin) = remote_repo(&root);
+        let local_main = rev_parse(&repo, "main").unwrap();
+        newer_origin(&root, &origin);
+        git_ok(
+            &repo,
+            &["remote", "set-url", "origin", "/nonexistent/keel-origin.git"],
+        )
+        .unwrap();
+
+        ensure_local_branch(&repo, "offline").unwrap();
+        assert_eq!(rev_parse(&repo, "offline").unwrap(), local_main);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn main_and_master_are_refused_as_targets() {
+        let root = scratch();
+        let (repo, _origin) = remote_repo(&root);
+        assert!(ensure_local_branch(&repo, "main").is_err());
+        assert!(ensure_local_branch(&repo, "master").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

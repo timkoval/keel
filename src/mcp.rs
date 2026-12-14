@@ -1064,7 +1064,7 @@ mod tests {
             json!({
                 "title": "Plan the walk",
                 "repo": repo.to_str().unwrap(),
-                "target_branch": "main"
+                "target_branch": "feat"
             }),
         );
         assert_eq!(added["isError"], false, "{}", tool_text(&added));
