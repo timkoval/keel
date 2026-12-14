@@ -75,6 +75,8 @@ struct Shared {
     pr_sweep: AtomicBool,
     /// Intake source names whose triage run has not returned.
     intake_busy: Mutex<std::collections::BTreeSet<String>>,
+    /// `repo` + NUL + branch, while that pull-request skill run has not returned.
+    pr_busy: Mutex<std::collections::BTreeSet<String>>,
 }
 
 pub(crate) struct LockGuard {
@@ -150,6 +152,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
         auto_revise,
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+        pr_busy: Mutex::new(std::collections::BTreeSet::new()),
     });
     // Before accept, so a restart cannot hand the worktree to a new claim
     // while the previous group is still alive. Failures leave the row leased.
@@ -4097,7 +4100,7 @@ fn hand_merge_to_fixer(shared: &Arc<Shared>, id: &str) {
     launch_resolve(shared, id, state::Role::Resolve);
 }
 
-fn sweep_feature_prs(shared: &Shared) {
+fn sweep_feature_prs(shared: &Arc<Shared>) {
     if shared.pr_sweep.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -4124,46 +4127,125 @@ fn sweep_feature_prs(shared: &Shared) {
         if crate::git::base_branch(&row.branch) {
             continue;
         }
-        let needs_push =
-            crate::git::branch_needs_push(Path::new(&row.repo), &row.branch).unwrap_or(true);
-        if row.pr_url.is_some() && !needs_push {
+        let repo = Path::new(&row.repo);
+        let needs_push = crate::git::branch_needs_push(repo, &row.branch).unwrap_or(true);
+        if row.pr_url.is_some() {
+            if needs_push {
+                if let Err(err) = crate::git::push_feature_branch(repo, &row.branch) {
+                    note_pr_result(shared, &row, Err(err));
+                }
+            }
             continue;
         }
-        let title = pr_title(&row.branch, &row.titles);
-        let body = pr_body(&row.titles);
-        match crate::git::publish_feature_pr(Path::new(&row.repo), &row.branch, &title, &body) {
-            Ok(url) => {
-                let Ok(mut conn) = lock_db(&shared.db) else {
-                    return;
-                };
-                if let Err(err) = state::record_pr_url(&mut conn, &row.repo, &row.branch, &url) {
-                    note_log(
-                        &shared.config.data_dir,
-                        &row.id,
-                        &format!("feature pull request: {err}"),
-                    );
+        // A request opened before the url was stored is not opened again.
+        if let Ok(Some(url)) = crate::git::open_feature_pr(repo, &row.branch) {
+            if needs_push {
+                if let Err(err) = crate::git::push_feature_branch(repo, &row.branch) {
+                    note_pr_result(shared, &row, Err(err));
                 }
             }
-            Err(err) => {
-                let Ok(mut conn) = lock_db(&shared.db) else {
-                    return;
-                };
-                match state::note_pr_failure(&mut conn, &row.id, &err.to_string()) {
-                    Ok(true) => note_log(
-                        &shared.config.data_dir,
-                        &row.id,
-                        &format!("feature pull request: {err}"),
-                    ),
-                    Ok(false) => {}
-                    Err(note_err) => note_log(
-                        &shared.config.data_dir,
-                        &row.id,
-                        &format!("feature pull request: {note_err}"),
-                    ),
+            note_pr_result(shared, &row, Ok(url));
+            continue;
+        }
+        let slug = crate::git::origin_slug(repo).ok().flatten();
+        if let Some(skill) = shared.config.pr_skill_for(slug.as_deref()) {
+            let cooling = lock_db(&shared.db)
+                .and_then(|conn| crate::pr::cooling_down(&conn, &row.id))
+                .unwrap_or(true);
+            if !cooling {
+                spawn_pr_skill(shared, &row, skill);
+            }
+            continue;
+        }
+        let copy = {
+            let Ok(conn) = lock_db(&shared.db) else {
+                return;
+            };
+            match crate::pr::copy_for(&conn, &row.repo, &row.branch) {
+                Ok(copy) => copy,
+                Err(err) => {
+                    note_pr_result(shared, &row, Err(err));
+                    continue;
                 }
+            }
+        };
+        let published = crate::git::publish_feature_pr(repo, &row.branch, &copy.title, &copy.body);
+        note_pr_result(shared, &row, published);
+    }
+}
+
+fn note_pr_result(shared: &Shared, row: &FeatureBranch, result: Result<String>) {
+    let Ok(mut conn) = lock_db(&shared.db) else {
+        return;
+    };
+    match result {
+        Ok(url) => {
+            if let Err(err) = state::record_pr_url(&mut conn, &row.repo, &row.branch, &url) {
+                note_log(
+                    &shared.config.data_dir,
+                    &row.id,
+                    &format!("feature pull request: {err}"),
+                );
             }
         }
+        Err(err) => match state::note_pr_failure(&mut conn, &row.id, &err.to_string()) {
+            Ok(true) => note_log(
+                &shared.config.data_dir,
+                &row.id,
+                &format!("feature pull request: {err}"),
+            ),
+            Ok(false) => {}
+            Err(note_err) => note_log(
+                &shared.config.data_dir,
+                &row.id,
+                &format!("feature pull request: {note_err}"),
+            ),
+        },
     }
+}
+
+/// One skill run per feature branch. The sweep does not wait for CI.
+/// A failure is not followed by `gh pr create`.
+fn spawn_pr_skill(shared: &Arc<Shared>, row: &FeatureBranch, skill: &str) {
+    let key = format!("{}\0{}", row.repo, row.branch);
+    {
+        let Ok(mut held) = shared.pr_busy.lock() else {
+            return;
+        };
+        if !held.insert(key.clone()) {
+            return;
+        }
+    }
+    let shared = Arc::clone(shared);
+    let id = row.id.clone();
+    let repo = row.repo.clone();
+    let branch = row.branch.clone();
+    let skill = skill.to_string();
+    thread::spawn(move || {
+        let outcome = crate::pr::run_skill(
+            &shared.db,
+            &shared.config,
+            &id,
+            Path::new(&repo),
+            &branch,
+            &skill,
+        );
+        if let Ok(mut held) = shared.pr_busy.lock() {
+            held.remove(&key);
+        }
+        if let Err(err) = outcome {
+            note_pr_result(
+                &shared,
+                &FeatureBranch {
+                    id,
+                    repo,
+                    branch,
+                    pr_url: None,
+                },
+                Err(err),
+            );
+        }
+    });
 }
 
 struct FeatureBranch {
@@ -4171,14 +4253,12 @@ struct FeatureBranch {
     repo: String,
     branch: String,
     pr_url: Option<String>,
-    titles: String,
 }
 
 fn feature_branches(conn: &Connection) -> Result<Vec<FeatureBranch>> {
     let mut stmt = conn.prepare(
         "SELECT MIN(id), repo, target_branch,
-                CASE WHEN COUNT(*) = COUNT(pr_url) THEN MAX(pr_url) END,
-                GROUP_CONCAT(title, char(10))
+                CASE WHEN COUNT(*) = COUNT(pr_url) THEN MAX(pr_url) END
          FROM items
          WHERE state = 'merged'
            AND repo IS NOT NULL AND repo != ''
@@ -4192,7 +4272,6 @@ fn feature_branches(conn: &Connection) -> Result<Vec<FeatureBranch>> {
             repo: row.get(1)?,
             branch: row.get(2)?,
             pr_url: row.get(3)?,
-            titles: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         })
     })?;
     let mut out = Vec::new();
@@ -4200,32 +4279,6 @@ fn feature_branches(conn: &Connection) -> Result<Vec<FeatureBranch>> {
         out.push(row?);
     }
     Ok(out)
-}
-
-fn pr_title(branch: &str, titles: &str) -> String {
-    let mut lines = titles.lines().filter(|line| !line.trim().is_empty());
-    let Some(first) = lines.next() else {
-        return branch.to_string();
-    };
-    if lines.next().is_some() {
-        return branch.to_string();
-    }
-    let title = first.trim();
-    if title.chars().count() > 120 {
-        title.chars().take(120).collect()
-    } else {
-        title.to_string()
-    }
-}
-
-fn pr_body(titles: &str) -> String {
-    let mut body =
-        String::from("Keel merged this branch locally. This pull request is not merged.\n");
-    for title in titles.lines().filter(|line| !line.trim().is_empty()) {
-        body.push_str("\n- ");
-        body.push_str(title.trim());
-    }
-    body
 }
 
 fn merge_item(shared: &Shared, id: &str, mode: crate::git::MergeMode) {
@@ -10147,6 +10200,7 @@ mod tests {
             auto_revise: true,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         {
             let conn = open(&cfg.db_path).unwrap();
@@ -10457,6 +10511,7 @@ mod tests {
             auto_revise: false,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         };
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -10621,6 +10676,7 @@ mod tests {
             auto_revise: false,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         };
         {
             let conn = open(&cfg.db_path).unwrap();
@@ -10676,6 +10732,7 @@ mod tests {
             auto_revise: true,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         let blocked = _rm.0.join("blocked");
         let other = _rm.0.join("other");
@@ -10751,6 +10808,7 @@ mod tests {
             auto_revise: true,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -10822,6 +10880,7 @@ mod tests {
             auto_revise: true,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -10983,6 +11042,7 @@ mod tests {
             auto_revise: false,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         };
         let repo = _rm.0.join("repo");
         let base = crate::git::init_repo(&repo);
@@ -11063,6 +11123,7 @@ mod tests {
             auto_revise: false,
             pr_sweep: AtomicBool::new(false),
             intake_busy: Mutex::new(std::collections::BTreeSet::new()),
+            pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         });
         settle_review(&shared, "j_fix");
         settle_review(&shared, "j_ok");
