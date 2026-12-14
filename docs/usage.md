@@ -97,6 +97,8 @@ keel add --repo ~/git-local/some-repo --body "What to change" "Short title"
 
 The title is one argument. `--repo` is the checkout the agents will use. `--branch` is the branch `keel merge` updates, and it is fixed at add time. Set both for a code item. Keel does not substitute the repo's current branch, and a plan against a repo with no branch stops with `target_branch is unset`. Without `--body`, a terminal records an empty body. A pipe becomes the body, up to 32 KiB.
 
+A missing target branch is created from `origin/main` (or `origin/master`) after a fetch. If the fetch fails, Keel uses the local `main` or `master`. An existing branch is never moved. `main` and `master` cannot be target branches.
+
 `--project NAME` sets the card's project tag. A leading `#` is removed and the name is stored in lowercase. The board and the card show it as `#name`. Leaving the flag out uses `project` in `~/.config/keel/config.toml` when that key is set. An empty `--project` stores no tag. The same source and external id does not change a tag already on the card.
 
 `--kind` is `code` or `ops`. Leaving it out means `code`. `--source` and `--external-id` record where the item came from. The same source and id return the existing item and do not open a second one. `--link` is an https URL back to that message. `--drop` files the item already `dropped`, with that text as the reason, so a skip is still on the board. `--reply-to` is a JSON object naming the chat or channel to answer later, plus the sender. A repeat of the same source and external id does not change that target.

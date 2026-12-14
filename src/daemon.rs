@@ -2105,7 +2105,9 @@ fn act_approve(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
                 message: "repo and target_branch must be set".into(),
             });
         }
-        crate::git::rev_parse(std::path::Path::new(&repo), &branch)?
+        let repo = std::path::Path::new(&repo);
+        crate::git::ensure_local_branch(repo, &branch)?;
+        crate::git::rev_parse(repo, &branch)?
     };
     {
         let mut conn = lock_db(&shared.db)?;
@@ -9687,7 +9689,7 @@ mod tests {
             conn.execute(
                 "UPDATE items
                  SET state = 'awaiting_plan_review', plan_rev = 1, summary = 'Pinned the wire',
-                     plan_json = ?1, repo = ?2, target_branch = 'main'
+                     plan_json = ?1, repo = ?2, target_branch = 'feat'
                  WHERE id = ?3",
                 params![
                     r#"{"summary":"Pinned the wire","jobs":[]}"#,
@@ -9880,7 +9882,7 @@ mod tests {
             conn.execute(
                 "UPDATE items
                  SET state = 'awaiting_plan_review', plan_rev = 1,
-                     plan_json = ?1, repo = '/tmp/keel-repo', target_branch = 'main'
+                     plan_json = ?1, repo = '/tmp/keel-repo', target_branch = 'feat'
                  WHERE id = ?2",
                 params![
                     r#"{"summary":"s","jobs":[{"title":"Box","acceptance":"","subjobs":[{"title":"Leaf","acceptance":"do it"}]}]}"#,
@@ -11934,7 +11936,7 @@ mod tests {
                     "title": "Pin <walk>",
                     "body": "body",
                     "repo": repo_s,
-                    "target_branch": "main",
+                    "target_branch": "feat",
                 })
                 .to_string()
                 .as_bytes(),
@@ -12369,7 +12371,7 @@ mod tests {
                     "title": "One leaf",
                     "body": "",
                     "repo": repo_s,
-                    "target_branch": "main",
+                    "target_branch": "feat",
                 })
                 .to_string()
                 .as_bytes(),
