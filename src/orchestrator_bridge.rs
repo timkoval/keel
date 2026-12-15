@@ -21,6 +21,8 @@ pub(crate) struct BridgeRequest {
     pub tool: String,
     #[serde(default)]
     pub args: Value,
+    #[serde(default)]
+    pub card: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +134,7 @@ pub(crate) fn call(socket: &Path, tool: &str, args: &Value) -> Result<Value> {
     let request = BridgeRequest {
         tool: tool.to_string(),
         args: args.clone(),
+        card: None,
     };
     let mut line =
         serde_json::to_vec(&request).map_err(|err| Error::Invalid(format!("json: {err}")))?;

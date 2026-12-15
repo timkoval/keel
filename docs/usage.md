@@ -348,6 +348,6 @@ A second profile is a second daemon and a second database, not a filter on this 
 
 `keel mcp --mode orchestrator` is the orchestrator bridge for the TUI chat. It exposes `keel_board`, `keel_card`, `keel_find`, and `keel_review`, plus `propose_*` tools for writes. The TUI chat view (`g` from the board or calendar) launches Claude with those tools and write/shell tools disallowed, runs it in a background thread, and streams its answer into a transcript pane. `i` types a prompt, `Ctrl-S` sends, `j`/`k` scrolls, `V` returns to the board, and `?` shows help.
 
-The orchestrator cannot change a card directly. A `propose_*` call creates a pending action in the TUI and waits for a decision. Standard proposals confirm with `y`; strong proposals (`apply`, `drop`, `resolve PR`, `merge`, `send`, `discard`, calendar delete) require typing `CONFIRM` then `Ctrl-S`. `Esc` or `n` declines. Accepted actions execute through the same wire verbs as the board and appear in the normal event log.
+The orchestrator cannot change a card directly. A `propose_*` call creates a pending action in the TUI and waits for a decision. Queued proposals are shown one at a time. Standard proposals confirm with `y`; strong proposals (`apply`, `drop`, `resolve PR`, `merge`, `send`, `discard`, calendar delete) require typing `CONFIRM` then `Ctrl-S`. `Esc` or `n` declines. Accepted actions execute through the same wire verbs as the board and appear in the normal event log.
 
 `keel run` without `--adapter` uses the card's worker. `--adapter fake` does not call a model.

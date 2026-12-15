@@ -52,6 +52,7 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "propose_calendar_delete",
     "propose_calendar_link",
     "propose_calendar_unlink",
+    "propose_ask",
 ];
 
 const PROPOSAL_TOOLS: &[&str] = &[
@@ -77,6 +78,7 @@ const PROPOSAL_TOOLS: &[&str] = &[
     "propose_calendar_delete",
     "propose_calendar_link",
     "propose_calendar_unlink",
+    "propose_ask",
 ];
 
 pub fn serve(config: &Config, orchestrator: bool) -> Result<()> {
@@ -654,6 +656,19 @@ fn orchestrator_tool_defs() -> Vec<Value> {
                     "item_id": { "type": "string" }
                 },
                 "required": ["entry_id", "item_id"]
+            }),
+        ),
+        tool(
+            "propose_ask",
+            "Propose asking the operator a question on a card. The operator must confirm in the TUI; the question is stored on the card.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["item", "job"] },
+                    "id": { "type": "string" },
+                    "questions": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["kind", "id", "questions"]
             }),
         ),
     ]
