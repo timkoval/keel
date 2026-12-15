@@ -155,7 +155,7 @@ fn worker_loop(
         }
         match commands.recv_timeout(Duration::from_millis(100)) {
             Ok(ChatCmd::Turn(text)) => {
-                let text = text.trim().to_string();
+                let text = expand_card_refs(config, text.trim());
                 if text.is_empty() {
                     let _ = events.send(ChatEvent::TurnDone);
                     continue;
@@ -285,6 +285,52 @@ pub(crate) fn parse_stream_line(value: &Value) -> Vec<ChatEvent> {
     out
 }
 
+fn expand_card_refs(config: &crate::config::Config, text: &str) -> String {
+    expand_card_refs_with(text, |id| {
+        crate::cli::daemon_json(config, "GET", &format!("/v1/cards/{id}"), None)
+            .ok()
+            .and_then(|card| serde_json::to_string(&card).ok())
+    })
+}
+
+pub(crate) fn expand_card_refs_with(
+    text: &str,
+    mut fetch: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut ids: Vec<String> = Vec::new();
+    for token in text.split_whitespace() {
+        let raw = token
+            .trim_start_matches('@')
+            .trim_end_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_');
+        if !raw.starts_with("k_") || !crate::render::safe_id(raw) {
+            continue;
+        }
+        if !ids.iter().any(|seen| seen == raw) {
+            ids.push(raw.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for id in ids {
+        let Some(json) = fetch(&id) else {
+            continue;
+        };
+        let clipped: String = json.chars().take(16 * 1024).collect();
+        out.push_str(&format!("\n\n[card context {id}]\n{clipped}"));
+    }
+    out
+}
+
+fn allowed_mcp_tools() -> String {
+    crate::mcp::orchestrator_tool_names()
+        .iter()
+        .map(|name| format!("mcp__keel__{name}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn spawn_claude(config: &crate::config::Config) -> Result<Child> {
     let scratch = crate::config::scratch_dir(&config.work_root).join("orchestrator");
     std::fs::create_dir_all(&scratch)?;
@@ -312,7 +358,7 @@ fn spawn_claude(config: &crate::config::Config) -> Result<Child> {
         .arg("--system-prompt")
         .arg(SYSTEM_PROMPT)
         .arg("--allowedTools")
-        .arg("mcp__keel__keel_board,mcp__keel__keel_card,mcp__keel__keel_find,mcp__keel__keel_review,mcp__keel__propose_inbox,mcp__keel__propose_note,mcp__keel__propose_approve,mcp__keel__propose_apply,mcp__keel__propose_reject,mcp__keel__propose_accept,mcp__keel__propose_fix,mcp__keel__propose_return,mcp__keel__propose_drop,mcp__keel__propose_repo,mcp__keel__propose_resolve_pr,mcp__keel__propose_merge,mcp__keel__propose_send,mcp__keel__propose_discard,mcp__keel__propose_compose,mcp__keel__propose_answer,mcp__keel__propose_permit,mcp__keel__propose_calendar_add,mcp__keel__propose_calendar_done,mcp__keel__propose_calendar_delete,mcp__keel__propose_calendar_link,mcp__keel__propose_calendar_unlink")
+        .arg(allowed_mcp_tools())
         .arg("--disallowedTools")
         .arg("Edit,Write,MultiEdit,NotebookEdit,Bash,BashOutput,Glob,Grep,Read,Task,WebFetch,WebSearch")
         .arg("--permission-mode")
@@ -363,6 +409,23 @@ mod tests {
             "result": "ok"
         }));
         assert_eq!(result, vec![ChatEvent::TurnDone]);
+    }
+
+    #[test]
+    fn at_card_references_are_expanded_once_and_clipped() {
+        let expanded = expand_card_refs_with(
+            "summarize @k_abc123 and @k_abc123; ignore @other",
+            |id| {
+                assert_eq!(id, "k_abc123");
+                Some(format!("{{\"id\":\"{id}\",\"title\":\"Card\"}}"))
+            },
+        );
+        assert!(expanded.contains("summarize @k_abc123"));
+        assert_eq!(expanded.matches("[card context k_abc123]").count(), 1);
+        assert!(expanded.contains("\"title\":\"Card\""));
+        assert_eq!(expanded.matches("[card context").count(), 1);
+        let unchanged = expand_card_refs_with("no cards here", |_| Some("x".into()));
+        assert_eq!(unchanged, "no cards here");
     }
 
     #[test]

@@ -48,6 +48,7 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "propose_answer",
     "propose_permit",
     "propose_calendar_add",
+    "propose_calendar_update",
     "propose_calendar_done",
     "propose_calendar_delete",
     "propose_calendar_link",
@@ -73,11 +74,16 @@ const PROPOSAL_TOOLS: &[&str] = &[
     "propose_answer",
     "propose_permit",
     "propose_calendar_add",
+    "propose_calendar_update",
     "propose_calendar_done",
     "propose_calendar_delete",
     "propose_calendar_link",
     "propose_calendar_unlink",
 ];
+
+pub(crate) fn orchestrator_tool_names() -> &'static [&'static str] {
+    ORCHESTRATOR_TOOLS
+}
 
 pub fn serve(config: &Config, orchestrator: bool) -> Result<()> {
     // One id for the life of this process. Review compares worker ids, not pids.
@@ -609,6 +615,18 @@ fn orchestrator_tool_defs() -> Vec<Value> {
                 "type": "object",
                 "properties": { "draft": { "type": "object" } },
                 "required": ["draft"]
+            }),
+        ),
+        tool(
+            "propose_calendar_update",
+            "Propose editing a personal calendar entry. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "draft": { "type": "object" }
+                },
+                "required": ["id", "draft"]
             }),
         ),
         tool(

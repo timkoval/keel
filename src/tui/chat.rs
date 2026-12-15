@@ -37,6 +37,7 @@ pub(crate) enum ChatProposalKind {
     Answer { kind: String, id: String, picks: Vec<Vec<String>>, others: Vec<String>, notes: String },
     Permit { kind: String, id: String, choice: String },
     CalendarAdd { draft: keel_wire::CalendarDraft },
+    CalendarUpdate { id: String, draft: keel_wire::CalendarDraft },
     CalendarDone { id: String, done: bool },
     CalendarDelete { id: String },
     CalendarLink { entry_id: String, item_id: String },
@@ -100,6 +101,14 @@ fn proposal_from_bridge(request: &crate::orchestrator_bridge::BridgeRequest) -> 
                 .ok_or_else(|| "propose_calendar_add needs draft".to_string())
                 .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))?;
             ChatProposalKind::CalendarAdd { draft }
+        }
+        "propose_calendar_update" => {
+            let draft: keel_wire::CalendarDraft = args
+                .and_then(|map| map.get("draft"))
+                .cloned()
+                .ok_or_else(|| "propose_calendar_update needs draft".to_string())
+                .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))?;
+            ChatProposalKind::CalendarUpdate { id: arg("id")?, draft }
         }
         "propose_calendar_done" => ChatProposalKind::CalendarDone {
             id: arg("id")?,
@@ -166,6 +175,8 @@ fn proposal_id(kind: &ChatProposalKind) -> Option<String> {
         | ChatProposalKind::Permit { id, .. }
         | ChatProposalKind::CalendarDone { id, .. }
         | ChatProposalKind::CalendarDelete { id } => Some(id.clone()),
+        ChatProposalKind::CalendarUpdate { id, .. } => Some(id.clone()),
+        ChatProposalKind::CalendarAdd { .. } => None,
         ChatProposalKind::Accept { item_id, .. }
         | ChatProposalKind::Fix { item_id, .. }
         | ChatProposalKind::Return { item_id, .. } => Some(item_id.clone()),
@@ -196,6 +207,9 @@ fn proposal_summary(kind: &ChatProposalKind) -> (String, &'static str) {
         ChatProposalKind::Answer { kind, id, .. } => (format!("answer {kind} {id}"), "confirm"),
         ChatProposalKind::Permit { kind, id, choice } => (format!("{choice} permit on {kind} {id}"), "confirm"),
         ChatProposalKind::CalendarAdd { draft } => (format!("add calendar entry {}", draft.title), "confirm"),
+        ChatProposalKind::CalendarUpdate { id, draft } => {
+            (format!("edit calendar entry {id}: {}", draft.title), "confirm")
+        }
         ChatProposalKind::CalendarDone { id, done } => (format!("mark calendar {id} {}", if *done { "done" } else { "open" }), "confirm"),
         ChatProposalKind::CalendarDelete { id } => (format!("delete calendar entry {id}"), "strong"),
         ChatProposalKind::CalendarLink { entry_id, item_id } => (format!("link {item_id} to {entry_id}"), "confirm"),
@@ -233,6 +247,9 @@ fn proposal_effect(kind: &ChatProposalKind) -> Effect {
             choice: choice.clone(),
         },
         ChatProposalKind::CalendarAdd { draft } => Effect::CalendarAdd { draft: draft.clone() },
+        ChatProposalKind::CalendarUpdate { id, draft } => {
+            Effect::CalendarUpdate { id: id.clone(), draft: draft.clone() }
+        }
         ChatProposalKind::CalendarDone { id, done } => Effect::CalendarDone { id: id.clone(), done: *done },
         ChatProposalKind::CalendarDelete { id } => Effect::CalendarDelete { id: id.clone() },
         ChatProposalKind::CalendarLink { entry_id, item_id } => Effect::CalendarLink { entry_id: entry_id.clone(), item_id: item_id.clone() },
@@ -305,6 +322,7 @@ impl ChatState {
         let (detail, accepted) = self.decision.take()?;
         let proposal = self.proposal.clone()?;
         self.proposal = None;
+        let proposal = proposal.clone();
         if let Some(pending) = self.pending.take() {
             let _ = pending.reply.send(BridgeReply { accepted, detail });
         }
