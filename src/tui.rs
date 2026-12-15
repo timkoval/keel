@@ -5,8 +5,10 @@
 //! It is not a copy of the HTML page. `o` stays in the card pane.
 
 mod calendar;
+mod chat;
 
 use calendar::CalendarState;
+use chat::ChatState;
 
 use std::io::{self, IsTerminal};
 use std::os::unix::net::UnixStream;
@@ -51,6 +53,7 @@ enum Focus {
 enum View {
     Board,
     Calendar,
+    Chat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,6 +282,9 @@ struct App {
     review_pending: bool,
     view: View,
     calendar: CalendarState,
+    chat: Option<ChatState>,
+    chat_error: Option<String>,
+    config: Option<Config>,
 }
 
 const LIST_WIDTH: u16 = 36;
@@ -291,6 +297,7 @@ pub fn run(config: &Config) -> Result<()> {
         return Err(Error::Invalid("keel tui needs a tty".into()));
     }
     let mut app = App::new();
+    app.config = Some(config.clone());
     let mut session = match Session::open(config) {
         Ok(session) => Some(session),
         Err(err) => {
@@ -345,6 +352,33 @@ fn event_loop(
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
+    if app.view == View::Chat {
+        if app.chat.is_none() && app.chat_error.is_none() {
+            match app.config.clone().map(|cfg| ChatState::new(&cfg)) {
+                Some(Ok(chat)) => app.chat = Some(chat),
+                Some(Err(err)) => app.chat_error = Some(err.to_string()),
+                None => app.chat_error = Some("chat needs the TUI config".into()),
+            }
+        }
+        if let Some(chat) = app.chat.as_mut() {
+            chat.poll();
+        }
+        let area = frame.area();
+        if let Some(chat) = app.chat.as_mut() {
+            chat.draw(frame, area);
+        } else {
+            let text = app
+                .chat_error
+                .clone()
+                .unwrap_or_else(|| "chat is not available".into());
+            let block = Block::default()
+                .title(" chat ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Red));
+            frame.render_widget(Paragraph::new(text).block(block), area);
+        }
+        return;
+    }
     if app.view == View::Calendar {
         let area = frame.area();
         let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
@@ -1745,6 +1779,9 @@ impl App {
             review_pending: false,
             view: View::Board,
             calendar: CalendarState::new(),
+            chat: None,
+            chat_error: None,
+            config: None,
         }
     }
 
@@ -1763,9 +1800,34 @@ impl App {
         self.calendar.open_effect()
     }
 
+    fn open_chat(&mut self) -> Vec<Effect> {
+        self.view = View::Chat;
+        vec![]
+    }
+
+    fn on_chat_key(&mut self, key: Key) -> Vec<Effect> {
+        if key == Key::Char('V') {
+            self.view = View::Board;
+            return vec![Effect::Refresh];
+        }
+        let Some(chat) = self.chat.as_mut() else {
+            if key == Key::Char('q') || key == Key::Quit {
+                return vec![Effect::Quit];
+            }
+            return vec![];
+        };
+        if chat.on_key(key) {
+            return vec![Effect::Quit];
+        }
+        vec![]
+    }
+
     fn on_key(&mut self, key: Key) -> Vec<Effect> {
         if key == Key::Quit {
             return vec![Effect::Quit];
+        }
+        if self.view == View::Chat {
+            return self.on_chat_key(key);
         }
         if self.view == View::Calendar {
             if key == Key::Char('v') && self.calendar.accepts_view_switch() {
@@ -1844,6 +1906,7 @@ impl App {
             Key::Char('q') => vec![Effect::Quit],
             Key::Char('r') => vec![Effect::Refresh],
             Key::Char('v') => self.open_calendar(),
+            Key::Char('g') => self.open_chat(),
             Key::Char('?') => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;
@@ -1887,6 +1950,7 @@ impl App {
             Key::Char('q') => vec![Effect::Quit],
             Key::Char('r') => vec![Effect::Refresh],
             Key::Char('v') => self.open_calendar(),
+            Key::Char('g') => self.open_chat(),
             Key::Char('?') => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;

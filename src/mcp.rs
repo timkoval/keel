@@ -25,13 +25,20 @@ const TOOLS: &[&str] = &[
     "keel_release",
 ];
 
-pub fn serve(config: &Config) -> Result<()> {
+const ORCHESTRATOR_TOOLS: &[&str] = &[
+    "keel_board",
+    "keel_card",
+    "keel_find",
+    "keel_review",
+];
+
+pub fn serve(config: &Config, orchestrator: bool) -> Result<()> {
     // One id for the life of this process. Review compares worker ids, not pids.
     let worker_id = mint_worker_id()?;
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut stdout = io::stdout().lock();
-    drive(config, &worker_id, &mut reader, &mut stdout)
+    drive_mode(config, &worker_id, &mut reader, &mut stdout, orchestrator)
 }
 
 fn mint_worker_id() -> Result<String> {
@@ -58,6 +65,16 @@ fn drive(
     reader: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<()> {
+    drive_mode(config, worker_id, reader, out, false)
+}
+
+fn drive_mode(
+    config: &Config,
+    worker_id: &str,
+    reader: &mut impl BufRead,
+    out: &mut impl Write,
+    orchestrator: bool,
+) -> Result<()> {
     loop {
         match read_frame(reader)? {
             None => return Ok(()),
@@ -73,7 +90,7 @@ fn drive(
                 if bytes.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                let response = match handle_bytes(config, &bytes, worker_id) {
+                let response = match handle_bytes_mode(config, &bytes, worker_id, orchestrator) {
                     Ok(Some(response)) => response,
                     Ok(None) => continue,
                     Err(err) => rpc_error(Value::Null, -32603, &err.to_string()),
@@ -198,17 +215,35 @@ pub(crate) fn handle_bytes(
     bytes: &[u8],
     worker_id: &str,
 ) -> Result<Option<Value>> {
+    handle_bytes_mode(config, bytes, worker_id, false)
+}
+
+fn handle_bytes_mode(
+    config: &Config,
+    bytes: &[u8],
+    worker_id: &str,
+    orchestrator: bool,
+) -> Result<Option<Value>> {
     let value: Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(_) => return Ok(Some(rpc_error(Value::Null, -32700, "parse error"))),
     };
-    handle_value(config, &value, worker_id)
+    handle_value_mode(config, &value, worker_id, orchestrator)
 }
 
 pub(crate) fn handle_value(
     config: &Config,
     message: &Value,
     worker_id: &str,
+) -> Result<Option<Value>> {
+    handle_value_mode(config, message, worker_id, false)
+}
+
+fn handle_value_mode(
+    config: &Config,
+    message: &Value,
+    worker_id: &str,
+    orchestrator: bool,
 ) -> Result<Option<Value>> {
     let Some(object) = message.as_object() else {
         return Ok(Some(rpc_error(Value::Null, -32600, "invalid request")));
@@ -224,8 +259,8 @@ pub(crate) fn handle_value(
     let result = match method {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_defs() })),
-        "tools/call" => tools_call(config, worker_id, &params),
+        "tools/list" => Ok(json!({ "tools": tool_defs_mode(orchestrator) })),
+        "tools/call" => tools_call_mode(config, worker_id, &params, orchestrator),
         "notifications/initialized" | "notifications/cancelled" => Ok(Value::Null),
         _ => Err(rpc_failure(-32601, "method not found")),
     };
@@ -269,6 +304,53 @@ fn initialize(params: &Value) -> Value {
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "keel", "version": env!("CARGO_PKG_VERSION") },
     })
+}
+
+fn tool_defs_mode(orchestrator: bool) -> Vec<Value> {
+    if orchestrator {
+        return orchestrator_tool_defs();
+    }
+    tool_defs()
+}
+
+fn orchestrator_tool_defs() -> Vec<Value> {
+    vec![
+        tool(
+            "keel_board",
+            "Read the board: items with current state, waiting questions and permits, plan-review and feedback queues.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        tool(
+            "keel_card",
+            "Read one card snapshot: body, plan summary, jobs, open points, questions, drafts, dry-run diff and recent state.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "keel_find",
+            "Find cards by id, title, state, project or other visible text.",
+            json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+        ),
+        tool(
+            "keel_review",
+            "Read a job review: verdict, summary, findings, residual risk and diff stat.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "job_id": { "type": "string" }
+                },
+                "required": ["item_id", "job_id"]
+            }),
+        ),
+    ]
 }
 
 fn tool_defs() -> Vec<Value> {
@@ -387,6 +469,15 @@ fn tools_call(
     worker_id: &str,
     params: &Value,
 ) -> std::result::Result<Value, RpcFailure> {
+    tools_call_mode(config, worker_id, params, false)
+}
+
+fn tools_call_mode(
+    config: &Config,
+    worker_id: &str,
+    params: &Value,
+    orchestrator: bool,
+) -> std::result::Result<Value, RpcFailure> {
     let object = params
         .as_object()
         .ok_or_else(|| rpc_failure(-32602, "tools/call params must be an object"))?;
@@ -394,7 +485,12 @@ fn tools_call(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| rpc_failure(-32602, "tool name is required"))?;
-    if !TOOLS.contains(&name) {
+    let allowed = if orchestrator {
+        ORCHESTRATOR_TOOLS
+    } else {
+        TOOLS
+    };
+    if !allowed.contains(&name) {
         // Not a JSON-RPC failure: the call happened, and it cannot change a row.
         let message = format!("unknown tool {name}");
         return Ok(tool_result(&message, true));
@@ -404,7 +500,7 @@ fn tools_call(
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return Err(rpc_failure(-32602, "arguments must be an object")),
     };
-    match dispatch_tool(config, worker_id, name, &args) {
+    match dispatch_tool_mode(config, worker_id, name, &args, orchestrator) {
         Ok(value) => {
             let text = serde_json::to_string(&value)
                 .map_err(|err| rpc_failure(-32603, format!("json: {err}")))?;
@@ -427,6 +523,25 @@ fn dispatch_tool(
     name: &str,
     args: &Map<String, Value>,
 ) -> Result<Value> {
+    dispatch_tool_mode(config, worker_id, name, args, false)
+}
+
+fn dispatch_tool_mode(
+    config: &Config,
+    worker_id: &str,
+    name: &str,
+    args: &Map<String, Value>,
+    orchestrator: bool,
+) -> Result<Value> {
+    if orchestrator {
+        return match name {
+            "keel_board" => tool_board(config),
+            "keel_card" => tool_card(config, args),
+            "keel_find" => tool_find(config, args),
+            "keel_review" => tool_review(config, args),
+            _ => Err(Error::Invalid(format!("unknown tool {name}"))),
+        };
+    }
     match name {
         "keel_add" => tool_add(config, args),
         "keel_list" => tool_list(config, args),
@@ -438,6 +553,54 @@ fn dispatch_tool(
         "keel_release" => tool_release(config, args),
         _ => Err(Error::Invalid(format!("unknown tool {name}"))),
     }
+}
+
+fn tool_board(config: &Config) -> Result<Value> {
+    socket(config, "GET", "/v1/board", None)
+}
+
+fn tool_card(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let id = require_id(args)?;
+    socket(config, "GET", &format!("/v1/cards/{id}"), None)
+}
+
+fn tool_find(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let query = required_str(args, "query")?.to_lowercase();
+    let board = socket(config, "GET", "/v1/board", None)?;
+    let rows = board
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| {
+            row.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.to_lowercase().contains(&query))
+                || row
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|title| title.to_lowercase().contains(&query))
+                || row
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .is_some_and(|project| project.to_lowercase().contains(&query))
+                || row
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|state| state.to_lowercase().contains(&query))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(json!({ "items": rows }))
+}
+
+fn tool_review(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let item_id = require_id(args)?;
+    let job_id = required_str(args, "job_id")?;
+    if !render::safe_id(&job_id) {
+        return Err(Error::NotFound(job_id));
+    }
+    socket(config, "GET", &format!("/v1/reviews/{item_id}/{job_id}"), None)
 }
 
 fn tool_add(config: &Config, args: &Map<String, Value>) -> Result<Value> {
@@ -701,6 +864,75 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn orchestrator_mode_reads_board_card_and_rejects_writes() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, _running) = boot_at(&_rm.0).unwrap();
+        let listed = handle_value_mode(
+            &cfg,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            WORKER,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ORCHESTRATOR_TOOLS);
+        for name in [
+            "keel_claim",
+            "keel_submit",
+            "keel_add",
+            "keel_approve",
+            "keel_merge",
+        ] {
+            assert!(!names.contains(&name), "{name}");
+        }
+
+        let added = call(
+            &cfg,
+            "tools/call",
+            json!({"name": "keel_add", "arguments": {"title": "Chat card", "body": "body"}}),
+        );
+        let text = added["result"]["content"][0]["text"].as_str().unwrap();
+        let created: Value = serde_json::from_str(text).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let card = handle_value_mode(
+            &cfg,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "keel_card", "arguments": {"id": id}}
+            }),
+            WORKER,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(card["result"]["isError"], false, "{card}");
+        let card_text = card["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(card_text.contains("Chat card"), "{card_text}");
+        let denied = handle_value_mode(
+            &cfg,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "keel_approve", "arguments": {"id": id}}
+            }),
+            WORKER,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
     }
 
     #[test]

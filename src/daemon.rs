@@ -833,6 +833,9 @@ fn route_unix(req: &Request, shared: &Arc<Shared>) -> Response {
         ("POST", "/v1/items") => create_response(shared, &req.body),
         ("GET", "/v1/items") => list_response(shared, http::query(&req.query, "state")),
         ("GET", "/v1/status") => status_response(shared),
+        ("GET", "/v1/board") => board_json_response(shared),
+        ("GET", path) if path.starts_with("/v1/cards/") => card_json_response(shared, path),
+        ("GET", path) if path.starts_with("/v1/reviews/") => review_json_response(shared, path),
         ("GET", "/v1/queues/plan-review") => queue_json_response(shared, QueueKind::Plan),
         ("GET", "/v1/queues/feedback") => queue_json_response(shared, QueueKind::Feedback),
         ("GET", "/v1/doctor") => doctor_response(shared),
@@ -6728,6 +6731,65 @@ fn item_response(shared: &Shared, id: &str) -> Response {
         Ok(item) => Response::json(200, item),
         Err(err) => fail(err),
     }
+}
+
+fn board_json_response(shared: &Shared) -> Response {
+    match board_frame(shared) {
+        Ok(keel_wire::Response::Board(snap)) => match serde_json::to_value(snap) {
+            Ok(value) => Response::json(200, value),
+            Err(err) => fail(Error::Invalid(format!("json: {err}"))),
+        },
+        Ok(_) => fail(Error::Invalid("board frame is not a board".into())),
+        Err(err) => proto_json_fail(err),
+    }
+}
+
+fn card_json_response(shared: &Shared, path: &str) -> Response {
+    let id = &path["/v1/cards/".len()..];
+    if id.is_empty() || id.contains('/') || !render::safe_id(id) {
+        return missing(id);
+    }
+    match card_frame(shared, id) {
+        Ok(keel_wire::Response::Card(snap)) => match serde_json::to_value(snap) {
+            Ok(value) => Response::json(200, value),
+            Err(err) => fail(Error::Invalid(format!("json: {err}"))),
+        },
+        Ok(_) => fail(Error::Invalid("card frame is not a card".into())),
+        Err(err) => proto_json_fail(err),
+    }
+}
+
+fn review_json_response(shared: &Shared, path: &str) -> Response {
+    let rest = &path["/v1/reviews/".len()..];
+    let mut parts = rest.split('/');
+    let Some(item_id) = parts.next() else {
+        return missing(path);
+    };
+    let Some(job_id) = parts.next() else {
+        return missing(path);
+    };
+    if parts.next().is_some()
+        || !render::safe_id(item_id)
+        || !render::safe_id(job_id)
+    {
+        return missing(path);
+    }
+    match review_frame(shared, item_id, job_id) {
+        Ok(keel_wire::Response::Review(snap)) => match serde_json::to_value(snap) {
+            Ok(value) => Response::json(200, value),
+            Err(err) => fail(Error::Invalid(format!("json: {err}"))),
+        },
+        Ok(_) => fail(Error::Invalid("review frame is not a review".into())),
+        Err(err) => proto_json_fail(err),
+    }
+}
+
+fn proto_json_fail(err: keel_wire::ProtoError) -> Response {
+    let status = match &err {
+        keel_wire::ProtoError::Failed { status, .. } => *status,
+        _ => 400,
+    };
+    Response::json(status, json!({ "error": err.message() }))
 }
 
 fn doctor_response(shared: &Shared) -> Response {

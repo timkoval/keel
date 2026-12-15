@@ -117,10 +117,16 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("send") => send_cmd(config, &args[1..]),
         Some("discard") => discard_cmd(config, &args[1..]),
         Some("mcp") => {
-            if args.len() != 1 {
-                return Err(Error::Invalid("mcp takes no arguments".into()));
-            }
-            crate::mcp::serve(config)
+            let orchestrator = match args.len() {
+                1 => false,
+                3 if args[1] == "--mode" && args[2] == "orchestrator" => true,
+                _ => {
+                    return Err(Error::Invalid(
+                        "usage: keel mcp [--mode orchestrator]".into(),
+                    ));
+                }
+            };
+            crate::mcp::serve(config, orchestrator)
         }
         Some(other) => {
             eprintln!("{}", usage());
@@ -171,7 +177,7 @@ usage:
   keel message ID --text TEXT [--to JSON] [--mention ID:NAME]... [--mention-id ID --mention-name NAME]
   keel send MSG
   keel discard MSG
-  keel mcp"
+  keel mcp [--mode orchestrator]"
 }
 
 fn no_args(cmd: &str, args: &[String]) -> Result<()> {
