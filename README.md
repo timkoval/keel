@@ -6,11 +6,11 @@ Keel is the local pipeline from an inbox item to a local merge. This crate is th
 
 Usage: [docs/usage.md](docs/usage.md)
 
-Design: `~/agent-artifacts/shared/plans/keel.md`
+Original design (historical): `~/agent-artifacts/shared/plans/keel.md`
 
 Decisions: [docs/adr/README.md](docs/adr/README.md)
 
-That file is the specification. This repository does not carry a second copy.
+The original design is the v1 intent and is kept as a historical record. It is not a live contract; `docs/adr/` records current behavior and the areas where the implementation has moved past it. This repository does not carry a second copy of the original design.
 
 ## Build
 
