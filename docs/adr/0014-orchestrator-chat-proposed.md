@@ -1,6 +1,6 @@
 # ADR 0014: Embedded orchestrator chat in the TUI (proposed)
 
-- Status: Proposed (not implemented)
+- Status: Accepted (in progress)
 - Date: 2026-12-15
 - Scope: TUI chat view, MCP bridge, confirmed writes, skills, voice
 

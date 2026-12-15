@@ -1,5 +1,7 @@
 //! Read-only orchestrator chat view.
 
+use std::collections::VecDeque;
+
 mod worker;
 
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -8,10 +10,264 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
+use super::Effect;
 use super::Key;
 use worker::{ChatCmd, ChatEvent, ChatWorker};
 
 use crate::db::Result;
+use crate::orchestrator_bridge::{BridgeReply, PendingBridge, BridgeRequest};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ChatProposalKind {
+    Inbox { text: String },
+    Note { id: String, text: String },
+    Approve { id: String },
+    Apply { id: String },
+    Reject { id: String, text: String },
+    Accept { item_id: String, job_id: String },
+    Fix { item_id: String, job_id: String },
+    Return { item_id: String, job_id: String, text: String },
+    Drop { id: String, word: String },
+    Repo { id: String, repo: String, branch: String },
+    ResolvePr { id: String },
+    Merge { id: String },
+    Send { item_id: String, message_id: String, text: String },
+    Discard { item_id: String, message_id: String },
+    Compose { id: String, text: String },
+    Answer { kind: String, id: String, picks: Vec<Vec<String>>, others: Vec<String>, notes: String },
+    Permit { kind: String, id: String, choice: String },
+    CalendarAdd { draft: keel_wire::CalendarDraft },
+    CalendarUpdate { id: String, draft: keel_wire::CalendarDraft },
+    CalendarDone { id: String, done: bool },
+    CalendarDelete { id: String },
+    CalendarLink { entry_id: String, item_id: String },
+    CalendarUnlink { entry_id: String, item_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatProposal {
+    pub(crate) kind: ChatProposalKind,
+    pub(crate) summary: String,
+    pub(crate) risk: &'static str,
+    pub(crate) preview: Option<String>,
+}
+
+impl ChatProposal {
+    pub(crate) fn label(&self) -> String {
+        self.summary.clone()
+    }
+}
+
+fn proposal_from_bridge(request: &crate::orchestrator_bridge::BridgeRequest) -> std::result::Result<ChatProposal, String> {
+    let args = request.args.as_object();
+    let arg = |key: &str| -> std::result::Result<String, String> {
+        args.and_then(|map| map.get(key))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| format!("{} needs {key}", request.tool))
+    };
+    let kind = match request.tool.as_str() {
+        "propose_inbox" => ChatProposalKind::Inbox { text: arg("text")? },
+        "propose_note" => ChatProposalKind::Note { id: arg("id")?, text: arg("text")? },
+        "propose_approve" => ChatProposalKind::Approve { id: arg("id")? },
+        "propose_apply" => ChatProposalKind::Apply { id: arg("id")? },
+        "propose_reject" => ChatProposalKind::Reject { id: arg("id")?, text: arg("text")? },
+        "propose_accept" => ChatProposalKind::Accept { item_id: arg("item_id")?, job_id: arg("job_id")? },
+        "propose_fix" => ChatProposalKind::Fix { item_id: arg("item_id")?, job_id: arg("job_id")? },
+        "propose_return" => ChatProposalKind::Return { item_id: arg("item_id")?, job_id: arg("job_id")?, text: arg("text")? },
+        "propose_drop" => ChatProposalKind::Drop { id: arg("id")?, word: arg("word")? },
+        "propose_repo" => ChatProposalKind::Repo { id: arg("id")?, repo: arg("repo")?, branch: arg("branch")? },
+        "propose_resolve_pr" => ChatProposalKind::ResolvePr { id: arg("id")? },
+        "propose_merge" => ChatProposalKind::Merge { id: arg("id")? },
+        "propose_send" => ChatProposalKind::Send { item_id: arg("item_id")?, message_id: arg("message_id")?, text: arg("text")? },
+        "propose_discard" => ChatProposalKind::Discard { item_id: arg("item_id")?, message_id: arg("message_id")? },
+        "propose_compose" => ChatProposalKind::Compose { id: arg("id")?, text: arg("text")? },
+        "propose_answer" => ChatProposalKind::Answer {
+            kind: arg("kind")?,
+            id: arg("id")?,
+            picks: string_lists(args.and_then(|map| map.get("picks"))),
+            others: string_list(args.and_then(|map| map.get("others"))),
+            notes: args
+                .and_then(|map| map.get("notes"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .to_string(),
+        },
+        "propose_permit" => ChatProposalKind::Permit { kind: arg("kind")?, id: arg("id")?, choice: arg("choice")? },
+        "propose_calendar_add" => {
+            let draft: keel_wire::CalendarDraft = args
+                .and_then(|map| map.get("draft"))
+                .cloned()
+                .ok_or_else(|| "propose_calendar_add needs draft".to_string())
+                .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))?;
+            ChatProposalKind::CalendarAdd { draft }
+        }
+        "propose_calendar_update" => {
+            let draft: keel_wire::CalendarDraft = args
+                .and_then(|map| map.get("draft"))
+                .cloned()
+                .ok_or_else(|| "propose_calendar_update needs draft".to_string())
+                .and_then(|value| serde_json::from_value(value).map_err(|err| err.to_string()))?;
+            ChatProposalKind::CalendarUpdate { id: arg("id")?, draft }
+        }
+        "propose_calendar_done" => ChatProposalKind::CalendarDone {
+            id: arg("id")?,
+            done: args
+                .and_then(|map| map.get("done"))
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
+        },
+        "propose_calendar_delete" => ChatProposalKind::CalendarDelete { id: arg("id")? },
+        "propose_calendar_link" => ChatProposalKind::CalendarLink { entry_id: arg("entry_id")?, item_id: arg("item_id")? },
+        "propose_calendar_unlink" => ChatProposalKind::CalendarUnlink { entry_id: arg("entry_id")?, item_id: arg("item_id")? },
+        other => return Err(format!("unknown proposal tool {other}")),
+    };
+    if let Some(id) = proposal_id(&kind) {
+        if !crate::render::safe_id(&id) {
+            return Err(format!("{id} is not a usable id"));
+        }
+    }
+    let (summary, risk) = proposal_summary(&kind);
+    let preview = request.args.get("card").and_then(|card| {
+        let title = card.get("title").and_then(|value| value.as_str())?;
+        let state = card.get("state").and_then(|value| value.as_str()).unwrap_or("");
+        Some(format!("{state} · {title}"))
+    });
+    Ok(ChatProposal { kind, summary, risk, preview })
+}
+
+fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_string))
+        .collect()
+}
+
+fn string_lists(value: Option<&serde_json::Value>) -> Vec<Vec<String>> {
+    value
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            item.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|inner| inner.as_str().map(str::to_string))
+                .collect()
+        })
+        .collect()
+}
+
+fn proposal_id(kind: &ChatProposalKind) -> Option<String> {
+    match kind {
+        ChatProposalKind::Note { id, .. }
+        | ChatProposalKind::Approve { id }
+        | ChatProposalKind::Apply { id }
+        | ChatProposalKind::Reject { id, .. }
+        | ChatProposalKind::Drop { id, .. }
+        | ChatProposalKind::Repo { id, .. }
+        | ChatProposalKind::ResolvePr { id }
+        | ChatProposalKind::Merge { id }
+        | ChatProposalKind::Compose { id, .. }
+        | ChatProposalKind::Answer { id, .. }
+        | ChatProposalKind::Permit { id, .. }
+        | ChatProposalKind::CalendarDone { id, .. }
+        | ChatProposalKind::CalendarDelete { id } => Some(id.clone()),
+        ChatProposalKind::CalendarUpdate { id, .. } => Some(id.clone()),
+        ChatProposalKind::CalendarAdd { .. } => None,
+        ChatProposalKind::Accept { item_id, .. }
+        | ChatProposalKind::Fix { item_id, .. }
+        | ChatProposalKind::Return { item_id, .. } => Some(item_id.clone()),
+        ChatProposalKind::Send { item_id, .. } | ChatProposalKind::Discard { item_id, .. } => {
+            Some(item_id.clone())
+        }
+        _ => None,
+    }
+}
+
+fn proposal_summary(kind: &ChatProposalKind) -> (String, &'static str) {
+    match kind {
+        ChatProposalKind::Inbox { text } => (format!("file inbox card: {}", clip(text, 80)), "confirm"),
+        ChatProposalKind::Note { id, text } => (format!("note {id}: {}", clip(text, 80)), "confirm"),
+        ChatProposalKind::Approve { id } => (format!("approve {id}"), "confirm"),
+        ChatProposalKind::Apply { id } => (format!("apply {id}"), "strong"),
+        ChatProposalKind::Reject { id, text } => (format!("reject {id}: {}", clip(text, 80)), "confirm"),
+        ChatProposalKind::Accept { item_id, job_id } => (format!("accept {item_id}/{job_id}"), "confirm"),
+        ChatProposalKind::Fix { item_id, job_id } => (format!("fix {item_id}/{job_id}"), "confirm"),
+        ChatProposalKind::Return { item_id, job_id, text } => (format!("return {item_id}/{job_id}: {}", clip(text, 80)), "confirm"),
+        ChatProposalKind::Drop { id, word } => (format!("drop {id} (word {word})"), "strong"),
+        ChatProposalKind::Repo { id, repo, branch } => (format!("set {id} to {repo} @ {branch}"), "confirm"),
+        ChatProposalKind::ResolvePr { id } => (format!("resolve PR {id}"), "strong"),
+        ChatProposalKind::Merge { id } => (format!("merge {id}"), "strong"),
+        ChatProposalKind::Send { item_id, message_id, text } => (format!("send {item_id}/{message_id}: {}", clip(text, 80)), "strong"),
+        ChatProposalKind::Discard { item_id, message_id } => (format!("discard {item_id}/{message_id}"), "strong"),
+        ChatProposalKind::Compose { id, text } => (format!("compose on {id}: {}", clip(text, 80)), "confirm"),
+        ChatProposalKind::Answer { kind, id, .. } => (format!("answer {kind} {id}"), "confirm"),
+        ChatProposalKind::Permit { kind, id, choice } => (format!("{choice} permit on {kind} {id}"), "confirm"),
+        ChatProposalKind::CalendarAdd { draft } => (format!("add calendar entry {}", draft.title), "confirm"),
+        ChatProposalKind::CalendarUpdate { id, draft } => {
+            (format!("edit calendar entry {id}: {}", draft.title), "confirm")
+        }
+        ChatProposalKind::CalendarDone { id, done } => (format!("mark calendar {id} {}", if *done { "done" } else { "open" }), "confirm"),
+        ChatProposalKind::CalendarDelete { id } => (format!("delete calendar entry {id}"), "strong"),
+        ChatProposalKind::CalendarLink { entry_id, item_id } => (format!("link {item_id} to {entry_id}"), "confirm"),
+        ChatProposalKind::CalendarUnlink { entry_id, item_id } => (format!("unlink {item_id} from {entry_id}"), "confirm"),
+    }
+}
+
+fn proposal_effect(kind: &ChatProposalKind) -> Effect {
+    match kind {
+        ChatProposalKind::Inbox { text } => Effect::Inbox { text: text.clone() },
+        ChatProposalKind::Note { id, text } => Effect::Note { id: id.clone(), text: text.clone() },
+        ChatProposalKind::Approve { id } => Effect::Approve { id: id.clone() },
+        ChatProposalKind::Apply { id } => Effect::Apply { id: id.clone() },
+        ChatProposalKind::Reject { id, text } => Effect::Reject { id: id.clone(), text: text.clone() },
+        ChatProposalKind::Accept { item_id, job_id } => Effect::Accept { item_id: item_id.clone(), job_id: job_id.clone() },
+        ChatProposalKind::Fix { item_id, job_id } => Effect::Fix { item_id: item_id.clone(), job_id: job_id.clone() },
+        ChatProposalKind::Return { item_id, job_id, text } => Effect::Return { item_id: item_id.clone(), job_id: job_id.clone(), text: text.clone() },
+        ChatProposalKind::Drop { id, word } => Effect::Drop { id: id.clone(), word: word.clone() },
+        ChatProposalKind::Repo { id, repo, branch } => Effect::Repo { id: id.clone(), repo: repo.clone(), branch: branch.clone() },
+        ChatProposalKind::ResolvePr { id } => Effect::ResolvePr { id: id.clone() },
+        ChatProposalKind::Merge { id } => Effect::Merge { id: id.clone() },
+        ChatProposalKind::Send { item_id, message_id, text } => Effect::Send { item_id: item_id.clone(), message_id: message_id.clone(), text: text.clone() },
+        ChatProposalKind::Discard { item_id, message_id } => Effect::Discard { item_id: item_id.clone(), message_id: message_id.clone() },
+        ChatProposalKind::Compose { id, text } => Effect::Compose { id: id.clone(), text: text.clone() },
+        ChatProposalKind::Answer { kind, id, picks, others, notes } => Effect::Answer {
+            kind: if kind == "job" { super::Kind::Job } else { super::Kind::Item },
+            id: id.clone(),
+            picks: picks.clone(),
+            others: others.clone(),
+            notes: notes.clone(),
+        },
+        ChatProposalKind::Permit { kind, id, choice } => Effect::Permit {
+            kind: if kind == "job" { super::Kind::Job } else { super::Kind::Item },
+            id: id.clone(),
+            choice: choice.clone(),
+        },
+        ChatProposalKind::CalendarAdd { draft } => Effect::CalendarAdd { draft: draft.clone() },
+        ChatProposalKind::CalendarUpdate { id, draft } => {
+            Effect::CalendarUpdate { id: id.clone(), draft: draft.clone() }
+        }
+        ChatProposalKind::CalendarDone { id, done } => Effect::CalendarDone { id: id.clone(), done: *done },
+        ChatProposalKind::CalendarDelete { id } => Effect::CalendarDelete { id: id.clone() },
+        ChatProposalKind::CalendarLink { entry_id, item_id } => Effect::CalendarLink { entry_id: entry_id.clone(), item_id: item_id.clone() },
+        ChatProposalKind::CalendarUnlink { entry_id, item_id } => Effect::CalendarUnlink { entry_id: entry_id.clone(), item_id: item_id.clone() },
+    }
+}
+
+fn clip(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in text.chars().enumerate() {
+        if count >= cap {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChatMode {
@@ -29,6 +285,12 @@ pub(crate) struct ChatState {
     status: String,
     help_scroll: u16,
     scroll: u16,
+    pending: Option<PendingBridge>,
+    queued: VecDeque<PendingBridge>,
+    proposal: Option<ChatProposal>,
+    decision: Option<(String, bool)>,
+    strong_typing: bool,
+    confirm_text: String,
 }
 
 impl ChatState {
@@ -47,12 +309,56 @@ impl ChatState {
             status: "ready".into(),
             help_scroll: 0,
             scroll: 0,
+            pending: None,
+            queued: VecDeque::new(),
+            proposal: None,
+            decision: None,
+            strong_typing: false,
+            confirm_text: String::new(),
         })
+    }
+
+    pub(crate) fn take_decision(&mut self) -> Option<(String, Effect)> {
+        let (detail, accepted) = self.decision.take()?;
+        let proposal = self.proposal.clone()?;
+        self.proposal = None;
+        let proposal = proposal.clone();
+        if let Some(pending) = self.pending.take() {
+            let _ = pending.reply.send(BridgeReply { accepted, detail });
+        }
+        self.next_proposal();
+        accepted.then(|| (String::new(), proposal_effect(&proposal.kind)))
     }
 
     pub(crate) fn poll(&mut self) {
         for event in self.worker.poll() {
             self.apply_event(event);
+        }
+        if self.proposal.is_none() {
+            for pending in self.worker.poll_proposals() {
+                self.queued.push_back(pending);
+            }
+        }
+        self.next_proposal();
+    }
+
+    fn next_proposal(&mut self) {
+        while self.proposal.is_none() {
+            let Some(pending) = self.queued.pop_front() else {
+                return;
+            };
+            match proposal_from_bridge(&pending.request) {
+                Ok(proposal) => {
+                    self.pending = Some(pending);
+                    self.proposal = Some(proposal);
+                }
+                Err(err) => {
+                    let _ = pending.reply.send(BridgeReply {
+                        accepted: false,
+                        detail: err,
+                    });
+                }
+            }
         }
     }
 
@@ -95,6 +401,57 @@ impl ChatState {
     }
 
     pub(crate) fn on_key(&mut self, key: Key) -> bool {
+        if self.strong_typing {
+            match key {
+                Key::Esc => {
+                    self.strong_typing = false;
+                    self.confirm_text.clear();
+                    self.status = "declined".into();
+                }
+                Key::Submit => {
+                    if self.confirm_text.trim() == "CONFIRM" {
+                        if let Some(proposal) = self.proposal.as_ref() {
+                            self.decision = Some((format!("accepted {}", proposal.label()), true));
+                        }
+                        self.strong_typing = false;
+                        self.confirm_text.clear();
+                    } else {
+                        self.status = "type CONFIRM exactly, then ctrl-s".into();
+                        self.confirm_text.clear();
+                    }
+                }
+                Key::Backspace => {
+                    self.confirm_text.pop();
+                }
+                Key::Char(ch) => {
+                    if !ch.is_control() {
+                        self.confirm_text.push(ch);
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
+        if let Some(proposal) = self.proposal.as_ref() {
+            match key {
+                Key::Char('y') if proposal.risk != "strong" => {
+                    self.decision = Some((format!("accepted {}", proposal.label()), true));
+                }
+                Key::Char('y') => {
+                    self.strong_typing = true;
+                    self.confirm_text.clear();
+                    self.status = format!(
+                        "type CONFIRM, then ctrl-s to accept {}",
+                        clip(proposal.summary.as_str(), 60)
+                    );
+                }
+                Key::Char('n') | Key::Esc => {
+                    self.decision = Some(("declined".into(), false));
+                }
+                _ => {}
+            }
+            return false;
+        }
         if self.mode == ChatMode::Help {
             match key {
                 Key::Esc | Key::Char('q' | '?') => self.mode = ChatMode::Normal,
@@ -172,7 +529,7 @@ impl ChatState {
         .split(area);
         let block = Block::default()
             .title(Span::styled(
-                " chat · read-only orchestrator ",
+                " chat · orchestrator ",
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -185,6 +542,33 @@ impl ChatState {
             for line in self.streaming.lines() {
                 lines.push(Line::from(Span::raw(line.to_string())));
             }
+        }
+        if let Some(proposal) = self.proposal.clone() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!("PROPOSE [{}] {}", proposal.risk, proposal.summary),
+                Style::default()
+                    .fg(if proposal.risk == "strong" {
+                        Color::Red
+                    } else {
+                        Color::Yellow
+                    })
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if let Some(preview) = proposal.preview.as_deref() {
+                lines.push(Line::from(Span::styled(
+                    format!("card: {preview}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                if proposal.risk == "strong" {
+                    "typed confirmation is required; Esc declines"
+                } else {
+                    "y accepts  Esc declines"
+                },
+                Style::default().fg(Color::DarkGray),
+            )));
         }
         let max = lines.len().saturating_sub(inner.height as usize) as u16;
         if self.scroll >= max {
@@ -202,7 +586,9 @@ impl ChatState {
             }));
         let inner_input = input_block.inner(split[1]);
         frame.render_widget(input_block, split[1]);
-        let prompt = if self.typing {
+        let prompt = if self.strong_typing {
+            format!("CONFIRM> {}", self.confirm_text)
+        } else if self.typing {
             format!("> {}", self.input)
         } else {
             "i to type a prompt".to_string()
@@ -283,12 +669,9 @@ fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
 
     fn offscreen_worker() -> ChatWorker {
-        let (commands, _cmd_rx) = mpsc::channel();
-        let (_event_tx, events) = mpsc::channel();
-        ChatWorker { commands, events }
+        ChatWorker::spawn_offscreen()
     }
 
     fn state() -> ChatState {
@@ -302,6 +685,12 @@ mod tests {
             status: "ready".into(),
             help_scroll: 0,
             scroll: 0,
+            pending: None,
+            queued: VecDeque::new(),
+            proposal: None,
+            decision: None,
+            strong_typing: false,
+            confirm_text: String::new(),
         }
     }
 
@@ -346,6 +735,85 @@ mod tests {
                 .iter()
                 .any(|span| span.content.contains("error: Not logged in"))
         }));
+    }
+
+    #[test]
+    fn proposal_confirm_and_decline_paths_are_explicit() {
+        let mut app = state();
+        let proposal = proposal_from_bridge(&BridgeRequest {
+            tool: "propose_inbox".into(),
+            args: serde_json::json!({ "text": "ship it" }),
+            card: None,
+        })
+        .unwrap();
+        app.proposal = Some(proposal);
+        assert!(!app.on_key(Key::Char('y')));
+        let (_, effect) = app.take_decision().unwrap();
+        assert!(matches!(effect, Effect::Inbox { text } if text == "ship it"));
+
+        let mut app = state();
+        app.proposal = Some(
+            proposal_from_bridge(&BridgeRequest {
+                tool: "propose_note".into(),
+                args: serde_json::json!({ "id": "k_1", "text": "note" }),
+                card: None,
+            })
+            .unwrap(),
+        );
+        assert!(!app.on_key(Key::Esc));
+        assert!(app.take_decision().is_none());
+        assert!(app.proposal.is_none());
+    }
+
+    #[test]
+    fn strong_proposals_require_a_typed_confirmation() {
+        let mut app = state();
+        let proposal = proposal_from_bridge(&BridgeRequest {
+            tool: "propose_merge".into(),
+            args: serde_json::json!({ "id": "k_1" }),
+            card: None,
+        })
+        .unwrap();
+        assert_eq!(proposal.risk, "strong");
+        app.proposal = Some(proposal);
+        assert!(!app.on_key(Key::Char('y')));
+        assert!(app.strong_typing);
+        for ch in "CONFIRM".chars() {
+            app.on_key(Key::Char(ch));
+        }
+        app.on_key(Key::Submit);
+        let (_, effect) = app.take_decision().unwrap();
+        assert!(matches!(effect, Effect::Merge { id } if id == "k_1"));
+    }
+
+    #[test]
+    fn queued_proposals_are_shown_one_at_a_time() {
+        let mut app = state();
+        let first = proposal_from_bridge(&BridgeRequest {
+            tool: "propose_inbox".into(),
+            args: serde_json::json!({ "text": "first" }),
+            card: None,
+        })
+        .unwrap();
+        let second = proposal_from_bridge(&BridgeRequest {
+            tool: "propose_note".into(),
+            args: serde_json::json!({ "id": "k_1", "text": "second" }),
+            card: None,
+        })
+        .unwrap();
+        app.proposal = Some(first);
+        app.queued.push_back(PendingBridge {
+            request: BridgeRequest {
+                tool: "propose_note".into(),
+                args: serde_json::json!({ "id": "k_1", "text": "second" }),
+                card: None,
+            },
+            reply: std::sync::mpsc::channel().0,
+        });
+        app.on_key(Key::Char('y'));
+        let (_, effect) = app.take_decision().unwrap();
+        assert!(matches!(effect, Effect::Inbox { text } if text == "first"));
+        assert_eq!(app.proposal, Some(second));
     }
 
     #[test]
