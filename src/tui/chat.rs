@@ -41,7 +41,6 @@ pub(crate) enum ChatProposalKind {
     CalendarDelete { id: String },
     CalendarLink { entry_id: String, item_id: String },
     CalendarUnlink { entry_id: String, item_id: String },
-    Ask { kind: String, id: String, questions: Vec<keel_wire::AskPart> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +48,7 @@ pub(crate) struct ChatProposal {
     pub(crate) kind: ChatProposalKind,
     pub(crate) summary: String,
     pub(crate) risk: &'static str,
+    pub(crate) preview: Option<String>,
 }
 
 impl ChatProposal {
@@ -111,16 +111,6 @@ fn proposal_from_bridge(request: &crate::orchestrator_bridge::BridgeRequest) -> 
         "propose_calendar_delete" => ChatProposalKind::CalendarDelete { id: arg("id")? },
         "propose_calendar_link" => ChatProposalKind::CalendarLink { entry_id: arg("entry_id")?, item_id: arg("item_id")? },
         "propose_calendar_unlink" => ChatProposalKind::CalendarUnlink { entry_id: arg("entry_id")?, item_id: arg("item_id")? },
-        "propose_ask" => {
-            let questions = args
-                .and_then(|map| map.get("questions"))
-                .cloned()
-                .map(serde_json::from_value::<Vec<keel_wire::AskPart>>)
-                .transpose()
-                .map_err(|err| err.to_string())?
-                .unwrap_or_default();
-            ChatProposalKind::Ask { kind: arg("kind")?, id: arg("id")?, questions }
-        }
         other => return Err(format!("unknown proposal tool {other}")),
     };
     if let Some(id) = proposal_id(&kind) {
@@ -129,7 +119,12 @@ fn proposal_from_bridge(request: &crate::orchestrator_bridge::BridgeRequest) -> 
         }
     }
     let (summary, risk) = proposal_summary(&kind);
-    Ok(ChatProposal { kind, summary, risk })
+    let preview = request.args.get("card").and_then(|card| {
+        let title = card.get("title").and_then(|value| value.as_str())?;
+        let state = card.get("state").and_then(|value| value.as_str()).unwrap_or("");
+        Some(format!("{state} · {title}"))
+    });
+    Ok(ChatProposal { kind, summary, risk, preview })
 }
 
 fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
@@ -170,8 +165,7 @@ fn proposal_id(kind: &ChatProposalKind) -> Option<String> {
         | ChatProposalKind::Answer { id, .. }
         | ChatProposalKind::Permit { id, .. }
         | ChatProposalKind::CalendarDone { id, .. }
-        | ChatProposalKind::CalendarDelete { id }
-        | ChatProposalKind::Ask { id, .. } => Some(id.clone()),
+        | ChatProposalKind::CalendarDelete { id } => Some(id.clone()),
         ChatProposalKind::Accept { item_id, .. }
         | ChatProposalKind::Fix { item_id, .. }
         | ChatProposalKind::Return { item_id, .. } => Some(item_id.clone()),
@@ -206,9 +200,6 @@ fn proposal_summary(kind: &ChatProposalKind) -> (String, &'static str) {
         ChatProposalKind::CalendarDelete { id } => (format!("delete calendar entry {id}"), "strong"),
         ChatProposalKind::CalendarLink { entry_id, item_id } => (format!("link {item_id} to {entry_id}"), "confirm"),
         ChatProposalKind::CalendarUnlink { entry_id, item_id } => (format!("unlink {item_id} from {entry_id}"), "confirm"),
-        ChatProposalKind::Ask { kind, id, questions } => {
-            (format!("ask {} question(s) on {kind} {id}", questions.len()), "confirm")
-        }
     }
 }
 
@@ -246,7 +237,6 @@ fn proposal_effect(kind: &ChatProposalKind) -> Effect {
         ChatProposalKind::CalendarDelete { id } => Effect::CalendarDelete { id: id.clone() },
         ChatProposalKind::CalendarLink { entry_id, item_id } => Effect::CalendarLink { entry_id: entry_id.clone(), item_id: item_id.clone() },
         ChatProposalKind::CalendarUnlink { entry_id, item_id } => Effect::CalendarUnlink { entry_id: entry_id.clone(), item_id: item_id.clone() },
-        ChatProposalKind::Ask { .. } => Effect::Quit,
     }
 }
 
@@ -547,6 +537,12 @@ impl ChatState {
                     })
                     .add_modifier(Modifier::BOLD),
             )));
+            if let Some(preview) = proposal.preview.as_deref() {
+                lines.push(Line::from(Span::styled(
+                    format!("card: {preview}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
             lines.push(Line::from(Span::styled(
                 if proposal.risk == "strong" {
                     "typed confirmation is required; Esc declines"
@@ -800,27 +796,6 @@ mod tests {
         let (_, effect) = app.take_decision().unwrap();
         assert!(matches!(effect, Effect::Inbox { text } if text == "first"));
         assert_eq!(app.proposal, Some(second));
-    }
-
-    #[test]
-    fn ask_proposals_preview_their_questions_and_need_confirmation() {
-        let proposal = proposal_from_bridge(&BridgeRequest {
-            tool: "propose_ask".into(),
-            args: serde_json::json!({
-                "kind": "item",
-                "id": "k_1",
-                "questions": [{
-                    "header": "Pick one",
-                    "body": "Which branch?",
-                    "multi": false,
-                    "options": [{"label": "main", "description": "", "preview": ""}]
-                }]
-            }),
-            card: None,
-        })
-        .unwrap();
-        assert_eq!(proposal.risk, "confirm");
-        assert!(proposal.summary.contains("1 question"), "{}", proposal.summary);
     }
 
     #[test]
