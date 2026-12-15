@@ -1907,7 +1907,8 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        let response = crate::http::exchange(&mut stream, "GET", "/v1/doctor", None).unwrap();
+        let response =
+            crate::cli::admin_exchange(&mut stream, "internal", "GET", "/v1/doctor", None).unwrap();
         // The socket accepts only after the startup copy. Connect alone can
         // succeed while that copy is still ahead of the accept loop.
         let bak = cfg.db_path.with_file_name("keel.db.bak");

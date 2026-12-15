@@ -285,34 +285,24 @@ impl Drop for Running {
 fn handle_unix(mut stream: UnixStream, shared: Arc<Shared>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut magic = [0u8; 4];
     let read = match stream.read(&mut magic) {
         Ok(0) => return,
         Ok(n) => n,
         Err(err) if quiet_io(&err) => return,
-        Err(err) => {
-            let _ = http::write_response(&mut stream, &http::error_response(400, &err.into()));
-            return;
-        }
+        Err(_) => return,
     };
     if read < 4 && stream.read_exact(&mut magic[read..]).is_err() {
         return;
     }
-    if &magic == keel_wire::MAGIC {
-        frame_session(stream, shared, magic);
+    if &magic != keel_wire::MAGIC {
+        // The Unix socket speaks only postcard frames now. A raw HTTP client
+        // belongs on the document port or on a test helper.
+        reject_frame(&shared, "bad magic");
         return;
     }
-    let req = match http::read_request_prefixed(&mut stream, &magic) {
-        Ok(req) => req,
-        Err(err) if quiet(&err) => return,
-        Err(err) => {
-            let _ = http::write_response(&mut stream, &http::error_response(400, &err));
-            return;
-        }
-    };
-    let response = route_unix(&req, &shared);
-    let _ = http::write_response(&mut stream, &response);
+    frame_session(stream, shared, magic);
 }
 
 fn quiet_io(err: &std::io::Error) -> bool {
@@ -332,34 +322,78 @@ fn frame_session(mut stream: UnixStream, shared: Arc<Shared>, magic: [u8; 4]) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut prefix = Some(magic.to_vec());
     loop {
-        let (header, request): (keel_wire::Header, keel_wire::Request) =
-            match keel_wire::read_message(&mut stream, prefix.take()) {
-                Ok(frame) => frame,
-                Err(keel_wire::ReadError::Io(err)) if quiet_io(&err) => return,
-                Err(keel_wire::ReadError::UnknownVersion(version)) => {
-                    reject_frame(&shared, &format!("version {version}"));
+        let (header, payload) = match keel_wire::read_raw(&mut stream, prefix.take()) {
+            Ok(frame) => frame,
+            Err(keel_wire::ReadError::Io(err)) if quiet_io(&err) => return,
+            Err(keel_wire::ReadError::UnknownVersion(version)) => {
+                reject_frame(&shared, &format!("version {version}"));
+                return;
+            }
+            Err(keel_wire::ReadError::TooLarge(len)) => {
+                reject_frame(&shared, &format!("length {len}"));
+                return;
+            }
+            Err(keel_wire::ReadError::BadMagic) => {
+                reject_frame(&shared, "bad magic");
+                return;
+            }
+            Err(keel_wire::ReadError::Decode(message)) => {
+                let err = keel_wire::ProtoError::Decode(message);
+                if write_error(&mut stream, 0, &err).is_err() {
                     return;
                 }
-                Err(keel_wire::ReadError::TooLarge(len)) => {
-                    reject_frame(&shared, &format!("length {len}"));
-                    return;
-                }
-                Err(keel_wire::ReadError::BadMagic) => {
-                    reject_frame(&shared, "bad magic");
-                    return;
-                }
-                Err(keel_wire::ReadError::Decode(message)) => {
-                    let err = keel_wire::ProtoError::Decode(message);
-                    if write_error(&mut stream, 0, &err).is_err() {
+                continue;
+            }
+            Err(keel_wire::ReadError::Io(err)) => {
+                reject_frame(&shared, &err.to_string());
+                return;
+            }
+        };
+        if header.tag == keel_wire::TAG_ADMIN {
+            let request: keel_wire::AdminRequest = match keel_wire::decode_admin_request(&payload) {
+                Ok(request) => request,
+                Err(err) => {
+                    let err = keel_wire::ProtoError::Decode(err.to_string());
+                    if write_error(&mut stream, header.corr, &err).is_err() {
                         return;
                     }
                     continue;
                 }
-                Err(keel_wire::ReadError::Io(err)) => {
-                    reject_frame(&shared, &err.to_string());
+            };
+            let response = admin_response(&shared, &request);
+            let reply = keel_wire::AdminResponse {
+                status: response.status,
+                body: String::from_utf8_lossy(&response.body).into_owned(),
+            };
+            if keel_wire::write_message(
+                &mut stream,
+                keel_wire::TAG_ADMIN_RESPONSE,
+                header.corr,
+                &reply,
+            )
+            .is_err()
+            {
+                return;
+            }
+            continue;
+        }
+        if header.tag != keel_wire::TAG_REQUEST {
+            let err = keel_wire::ProtoError::UnknownTag(header.tag);
+            if write_error(&mut stream, header.corr, &err).is_err() {
+                return;
+            }
+            continue;
+        }
+        let request: keel_wire::Request = match keel_wire::decode_request(&payload) {
+            Ok(request) => request,
+            Err(err) => {
+                let err = keel_wire::ProtoError::Decode(err.to_string());
+                if write_error(&mut stream, header.corr, &err).is_err() {
                     return;
                 }
-            };
+                continue;
+            }
+        };
         if std::env::var_os("KEEL_FRAME_TRACE").is_some() {
             reject_frame(
                 &shared,
@@ -370,13 +404,6 @@ fn frame_session(mut stream: UnixStream, shared: Arc<Shared>, magic: [u8; 4]) {
                     header.corr
                 ),
             );
-        }
-        if header.tag != keel_wire::TAG_REQUEST {
-            let err = keel_wire::ProtoError::UnknownTag(header.tag);
-            if write_error(&mut stream, header.corr, &err).is_err() {
-                return;
-            }
-            continue;
         }
         match handle_frame(&shared, &request) {
             Ok(response) => {
@@ -826,6 +853,22 @@ fn quiet(err: &Error) -> bool {
         ),
         _ => false,
     }
+}
+
+fn admin_response(shared: &Arc<Shared>, request: &keel_wire::AdminRequest) -> Response {
+    let (path, query) = http::split_target(&request.path);
+    let mut headers = Vec::new();
+    if !request.surface.is_empty() {
+        headers.push(("x-keel-surface".to_string(), request.surface.clone()));
+    }
+    let req = Request {
+        method: request.method.clone(),
+        path,
+        query,
+        headers,
+        body: request.body.as_bytes().to_vec(),
+    };
+    route_unix(&req, shared)
 }
 
 fn route_unix(req: &Request, shared: &Arc<Shared>) -> Response {
@@ -9208,7 +9251,26 @@ mod tests {
         stream
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        http::exchange(&mut stream, method, path, body).unwrap()
+        crate::cli::admin_exchange(&mut stream, "internal", method, path, body).unwrap()
+    }
+
+    #[test]
+    fn the_unix_socket_rejects_raw_http() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let mut stream = UnixStream::connect(&cfg.socket_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .write_all(b"GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let read = stream.read(&mut buf).unwrap_or(0);
+        assert_eq!(read, 0, "unix socket answered HTTP: {:?}", &buf[..read]);
+        let log = fs::read_to_string(cfg.data_dir.join("logs/daemon.log")).unwrap_or_default();
+        assert!(log.contains("frame rejected bad magic"), "{log}");
+        drop(running);
     }
 
     fn tcp(cfg: &Config, method: &str, path: &str, body: Option<&[u8]>) -> Response {
@@ -11590,12 +11652,12 @@ mod tests {
         stream
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        http::exchange_with(
+        crate::cli::admin_exchange(
             &mut stream,
+            "cli",
             "POST",
             path,
             Some(body.to_string().as_bytes()),
-            &[("x-keel-surface", "cli")],
         )
         .unwrap()
     }

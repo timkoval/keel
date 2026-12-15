@@ -157,8 +157,7 @@ pub fn fake_heartbeat(socket_path: &Path, role: Role, id: &str, token: &str) -> 
     let mut stream = std::os::unix::net::UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(3)))?;
-    let response =
-        crate::http::exchange_with(&mut stream, "POST", &path, Some(body.as_bytes()), &[])?;
+    let response = crate::cli::admin_exchange(&mut stream, "internal", "POST", &path, Some(body.as_bytes()))?;
     if !(200..300).contains(&response.status) {
         let message = String::from_utf8_lossy(&response.body);
         return Err(Error::Invalid(format!(

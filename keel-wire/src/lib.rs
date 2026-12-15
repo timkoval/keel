@@ -13,7 +13,8 @@ pub const MAGIC: &[u8; 4] = b"KEEL";
 /// `1` was the list session (`Approve` carried a sha, and `Done` was index 2).
 /// `2` is the board schema. Variant order matches the board, so the byte moved.
 /// `3` adds the calendar.
-pub const VERSION: u8 = 3;
+/// `4` moves the Unix admin/CLI/MCP surface off HTTP onto postcard.
+pub const VERSION: u8 = 4;
 pub const HEADER_LEN: usize = 16;
 /// Same cap as the HTTP body: a 256 KiB plan, the JSON-escape allowance, and the header slack.
 pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
@@ -21,6 +22,26 @@ pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
 pub const TAG_REQUEST: u8 = 1;
 pub const TAG_RESPONSE: u8 = 2;
 pub const TAG_ERROR: u8 = 3;
+pub const TAG_ADMIN: u8 = 4;
+pub const TAG_ADMIN_RESPONSE: u8 = 5;
+
+/// Unix-socket admin calls. The request carries the JSON body the daemon's
+/// existing route functions already parse. `surface` is `cli`, `mcp`, or
+/// `internal`; there is no HTTP header on this path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRequest {
+    pub surface: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminResponse {
+    pub status: u16,
+    pub body: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetKind {
@@ -354,6 +375,14 @@ impl ProtoError {
             ProtoError::Failed { message, .. } => message.clone(),
         }
     }
+}
+
+pub fn decode_request(bytes: &[u8]) -> Result<Request, String> {
+    postcard::from_bytes(bytes).map_err(|err| err.to_string())
+}
+
+pub fn decode_admin_request(bytes: &[u8]) -> Result<AdminRequest, String> {
+    postcard::from_bytes(bytes).map_err(|err| err.to_string())
 }
 
 pub fn decode_response(bytes: &[u8]) -> Result<Response, String> {
