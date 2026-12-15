@@ -1859,10 +1859,41 @@ fn exchange_timeout(
     timeout: Duration,
     headers: &[(&str, &str)],
 ) -> Result<http::Response> {
+    let surface = headers
+        .iter()
+        .find_map(|(key, value)| (*key == "x-keel-surface").then_some(*value))
+        .unwrap_or("internal");
     let mut stream = connect(config)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
-    http::exchange_with(&mut stream, method, path, body.as_deref(), headers)
+    admin_exchange(&mut stream, surface, method, path, body.as_deref())
+}
+
+pub(crate) fn admin_exchange(
+    stream: &mut UnixStream,
+    surface: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<http::Response> {
+    let request = keel_wire::AdminRequest {
+        surface: surface.to_string(),
+        method: method.to_string(),
+        path: path.to_string(),
+        body: body
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default(),
+    };
+    keel_wire::write_message(stream, keel_wire::TAG_ADMIN, 1, &request)?;
+    let (header, reply): (keel_wire::Header, keel_wire::AdminResponse) =
+        keel_wire::read_message::<_, _>(stream, None)
+            .map_err(|err| Error::Invalid(format!("admin frame: {err:?}")))?;
+    if header.tag == keel_wire::TAG_ERROR {
+        return Err(Error::Invalid("admin frame error".into()));
+    }
+    Ok(http::Response::json(reply.status, {
+        serde_json::from_str(&reply.body).unwrap_or_else(|_| json!({ "message": reply.body }))
+    }))
 }
 
 fn connect(config: &Config) -> Result<UnixStream> {
@@ -2737,7 +2768,7 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            crate::http::exchange(&mut stream, "POST", "/v1/jobs/j_keep/accept", Some(b"{}"))
+            admin_exchange(&mut stream, "internal", "POST", "/v1/jobs/j_keep/accept", Some(b"{}"))
                 .unwrap()
         };
         assert_eq!(bare.status, 400, "{}", String::from_utf8_lossy(&bare.body));

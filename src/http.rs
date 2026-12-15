@@ -299,7 +299,7 @@ fn find_sep(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn split_target(target: &str) -> (String, Vec<(String, String)>) {
+pub(crate) fn split_target(target: &str) -> (String, Vec<(String, String)>) {
     let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
     let query = if raw_query.is_empty() {
         Vec::new()
