@@ -2034,6 +2034,7 @@ fn build_prompt(
             out.push_str(
                 "You cannot post to Teams. messages is optional. When it is set, it replaces this card's unsent agent drafts. Omit it and those drafts stay. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
             );
+            push_manual_step_guidance(&mut out, "ready", "dry-run");
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
         Role::Apply => {
@@ -2063,10 +2064,17 @@ fn build_prompt(
             out.push_str(
                 "applied is true only when the change is in place. false does not finish the card. summary is the reason shown on the board, and the card returns to awaiting approval.\n",
             );
+            push_manual_step_guidance(&mut out, "applied", "apply");
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
     }
     out
+}
+
+fn push_manual_step_guidance(out: &mut String, result_field: &str, failure: &str) {
+    out.push_str(&format!(
+        "If a step only the human can do blocks you (a login, VPN, a missing secret, an answer from someone), ask through your question tool instead of returning {result_field}: false. Put the exact command they must run in the question and offer two options: \"Done, retry\" and \"Stop, write it as blocked\". Do not write the result JSON until the answer arrives. Wait for the answer in this session, then retry and finish. Use {result_field}: false only for a real {failure} failure that needs a new decision; do not use it for a manual step a person can clear. Do not ask about choices you can make yourself. If the question tool is unavailable, return {result_field}: false with the command in summary.\n"
+    ));
 }
 
 fn push_missing_repo(out: &mut String, facts: &Facts) {
@@ -2439,6 +2447,16 @@ mod tests {
         assert!(prompt.contains("\"ready\""), "{prompt}");
         assert!(prompt.contains("ready is true only when"), "{prompt}");
         assert!(
+            prompt.contains("ask through your question tool instead of returning ready: false"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Done, retry"), "{prompt}");
+        assert!(prompt.contains("Stop, write it as blocked"), "{prompt}");
+        assert!(
+            prompt.contains("ready: false only for a real dry-run failure"),
+            "{prompt}"
+        );
+        assert!(
             prompt.contains("replaces this card's unsent agent drafts"),
             "{prompt}"
         );
@@ -2462,6 +2480,14 @@ mod tests {
         assert!(prompt.contains("\"applied\""), "{prompt}");
         assert!(
             prompt.contains("applied is true only when the change is in place"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("ask through your question tool instead of returning applied: false"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("applied: false only for a real apply failure"),
             "{prompt}"
         );
         let _ = fs::remove_dir_all(&root);
