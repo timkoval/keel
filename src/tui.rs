@@ -285,6 +285,7 @@ struct App {
     chat: Option<ChatState>,
     chat_error: Option<String>,
     config: Option<Config>,
+    pending_effect: Option<Effect>,
 }
 
 const LIST_WIDTH: u16 = 36;
@@ -327,6 +328,11 @@ fn event_loop(
         terminal.draw(|frame| draw(frame, app))?;
         let wait = next_poll.saturating_duration_since(Instant::now());
         if !event::poll(wait.min(Duration::from_millis(200)))? {
+            if let Some(effect) = app.pending_effect.take() {
+                if apply(config, app, session, vec![effect])? {
+                    return Ok(());
+                }
+            }
             if Instant::now() >= next_poll && app.mode_allows_poll() {
                 if let Err(err) = reload_session(config, session, app) {
                     app.message = one_line(&err.to_string());
@@ -362,6 +368,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
         }
         if let Some(chat) = app.chat.as_mut() {
             chat.poll();
+            if let Some((_, effect)) = chat.take_decision() {
+                app.pending_effect = Some(effect);
+            }
         }
         let area = frame.area();
         if let Some(chat) = app.chat.as_mut() {
@@ -1782,6 +1791,7 @@ impl App {
             chat: None,
             chat_error: None,
             config: None,
+            pending_effect: None,
         }
     }
 
@@ -3393,6 +3403,7 @@ mod tests {
             teams: None,
             pr_skill: None,
             pr_skills: std::collections::BTreeMap::new(),
+            chat_bridge: None,
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");

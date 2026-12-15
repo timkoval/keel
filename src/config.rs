@@ -70,6 +70,13 @@ pub struct Config {
     /// `org` or `org/repo` to a skill. A repo key wins over the org, and both
     /// win over `pr_skill`.
     pub pr_skills: BTreeMap<String, String>,
+    /// Unix socket the orchestrator MCP process uses to ask the TUI to confirm
+    /// a write proposal. `None` derives the default under the runtime dir.
+    pub chat_bridge: Option<PathBuf>,
+}
+
+pub(crate) fn default_chat_bridge(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("keel-chat.sock")
 }
 
 /// One directory of JSON files. A flow outside Keel posts each new file.
@@ -263,6 +270,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         Some(dir) => dir.join("keel").join(&profile),
         None => data_dir.clone(),
     };
+    let chat_bridge = Some(default_chat_bridge(&runtime_dir));
     Ok(Config {
         profile,
         port,
@@ -284,6 +292,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         teams,
         pr_skill,
         pr_skills,
+        chat_bridge,
     })
 }
 
@@ -768,6 +777,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         teams: None,
         pr_skill: None,
         pr_skills: BTreeMap::new(),
+        chat_bridge: None,
     }
 }
 

@@ -30,6 +30,53 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "keel_card",
     "keel_find",
     "keel_review",
+    "propose_inbox",
+    "propose_note",
+    "propose_approve",
+    "propose_apply",
+    "propose_reject",
+    "propose_accept",
+    "propose_fix",
+    "propose_return",
+    "propose_drop",
+    "propose_repo",
+    "propose_resolve_pr",
+    "propose_merge",
+    "propose_send",
+    "propose_discard",
+    "propose_compose",
+    "propose_answer",
+    "propose_permit",
+    "propose_calendar_add",
+    "propose_calendar_done",
+    "propose_calendar_delete",
+    "propose_calendar_link",
+    "propose_calendar_unlink",
+];
+
+const PROPOSAL_TOOLS: &[&str] = &[
+    "propose_inbox",
+    "propose_note",
+    "propose_approve",
+    "propose_apply",
+    "propose_reject",
+    "propose_accept",
+    "propose_fix",
+    "propose_return",
+    "propose_drop",
+    "propose_repo",
+    "propose_resolve_pr",
+    "propose_merge",
+    "propose_send",
+    "propose_discard",
+    "propose_compose",
+    "propose_answer",
+    "propose_permit",
+    "propose_calendar_add",
+    "propose_calendar_done",
+    "propose_calendar_delete",
+    "propose_calendar_link",
+    "propose_calendar_unlink",
 ];
 
 pub fn serve(config: &Config, orchestrator: bool) -> Result<()> {
@@ -39,6 +86,12 @@ pub fn serve(config: &Config, orchestrator: bool) -> Result<()> {
     let mut reader = io::BufReader::new(stdin.lock());
     let mut stdout = io::stdout().lock();
     drive_mode(config, &worker_id, &mut reader, &mut stdout, orchestrator)
+}
+
+fn bridge_socket(config: &Config) -> std::path::PathBuf {
+    config.chat_bridge.clone().unwrap_or_else(|| {
+        crate::config::default_chat_bridge(&config.runtime_dir)
+    })
 }
 
 fn mint_worker_id() -> Result<String> {
@@ -350,6 +403,259 @@ fn orchestrator_tool_defs() -> Vec<Value> {
                 "required": ["item_id", "job_id"]
             }),
         ),
+        tool(
+            "propose_inbox",
+            "Propose filing an inbox card. The operator must confirm in the TUI before anything is created.",
+            json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }),
+        ),
+        tool(
+            "propose_note",
+            "Propose adding a note or open point to a card. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["id", "text"]
+            }),
+        ),
+        tool(
+            "propose_approve",
+            "Propose approving a plan or applying a ready ops dry run. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "propose_apply",
+            "Propose applying an approved ops change. The operator must confirm in the TUI; ops/PROD applies may need a typed confirmation.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "propose_reject",
+            "Propose rejecting a dry run or job review with a note. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["id", "text"]
+            }),
+        ),
+        tool(
+            "propose_accept",
+            "Propose accepting a job. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "job_id": { "type": "string" }
+                },
+                "required": ["item_id", "job_id"]
+            }),
+        ),
+        tool(
+            "propose_fix",
+            "Propose fixing a job from its review. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "job_id": { "type": "string" }
+                },
+                "required": ["item_id", "job_id"]
+            }),
+        ),
+        tool(
+            "propose_return",
+            "Propose returning a job with a note. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "job_id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["item_id", "job_id", "text"]
+            }),
+        ),
+        tool(
+            "propose_drop",
+            "Propose dropping a card. The operator must confirm in the TUI and may need to type the drop word.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "word": { "type": "string" }
+                },
+                "required": ["id", "word"]
+            }),
+        ),
+        tool(
+            "propose_repo",
+            "Propose setting a card's repo and target branch. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "repo": { "type": "string" },
+                    "branch": { "type": "string" }
+                },
+                "required": ["id", "repo", "branch"]
+            }),
+        ),
+        tool(
+            "propose_resolve_pr",
+            "Propose resolving a pull-request conflict. The operator must confirm in the TUI; this can push.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "propose_merge",
+            "Propose merging a card locally. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "propose_send",
+            "Propose sending a Teams draft. The operator must confirm in the TUI and see the full recipient and text.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "message_id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["item_id", "message_id", "text"]
+            }),
+        ),
+        tool(
+            "propose_discard",
+            "Propose discarding a Teams draft. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string" },
+                    "message_id": { "type": "string" }
+                },
+                "required": ["item_id", "message_id"]
+            }),
+        ),
+        tool(
+            "propose_compose",
+            "Propose composing a Teams message draft. The operator must confirm and send it separately.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["id", "text"]
+            }),
+        ),
+        tool(
+            "propose_answer",
+            "Propose answering a card question. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["item", "job"] },
+                    "id": { "type": "string" },
+                    "picks": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "others": { "type": "array", "items": { "type": "string" } },
+                    "notes": { "type": "string" }
+                },
+                "required": ["kind", "id"]
+            }),
+        ),
+        tool(
+            "propose_permit",
+            "Propose answering a permit. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["item", "job"] },
+                    "id": { "type": "string" },
+                    "choice": { "type": "string" }
+                },
+                "required": ["kind", "id", "choice"]
+            }),
+        ),
+        tool(
+            "propose_calendar_add",
+            "Propose adding a personal calendar entry. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": { "draft": { "type": "object" } },
+                "required": ["draft"]
+            }),
+        ),
+        tool(
+            "propose_calendar_done",
+            "Propose changing a calendar entry's done state. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "done": { "type": "boolean" }
+                },
+                "required": ["id", "done"]
+            }),
+        ),
+        tool(
+            "propose_calendar_delete",
+            "Propose deleting a personal calendar entry. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        ),
+        tool(
+            "propose_calendar_link",
+            "Propose linking a Keel card to a calendar entry. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "item_id": { "type": "string" }
+                },
+                "required": ["entry_id", "item_id"]
+            }),
+        ),
+        tool(
+            "propose_calendar_unlink",
+            "Propose unlinking a Keel card from a calendar entry. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "item_id": { "type": "string" }
+                },
+                "required": ["entry_id", "item_id"]
+            }),
+        ),
     ]
 }
 
@@ -534,6 +840,10 @@ fn dispatch_tool_mode(
     orchestrator: bool,
 ) -> Result<Value> {
     if orchestrator {
+        if PROPOSAL_TOOLS.contains(&name) {
+            let args_value = Value::Object(args.clone());
+            return crate::orchestrator_bridge::call(&bridge_socket(config), name, &args_value);
+        }
         return match name {
             "keel_board" => tool_board(config),
             "keel_card" => tool_card(config, args),
@@ -1422,6 +1732,7 @@ mod tests {
             teams: None,
             pr_skill: None,
             pr_skills: std::collections::BTreeMap::new(),
+            chat_bridge: None,
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");
