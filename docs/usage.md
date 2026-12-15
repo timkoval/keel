@@ -1,6 +1,6 @@
 # Using Keel
 
-Keel is the local queue from an inbox item to a merge on this machine. You add an item, an agent writes a plan, you review it, agents implement and review the jobs, and Keel merges those jobs into the feature branch from `keel add`. The board state `merged` means that feature branch, not `main`. The daemon then pushes the feature branch and opens a pull request into `main`. You merge that pull request. Keel does not.
+Keel is the local queue from an inbox item to a merge on this machine. You add an item, an agent writes a plan, you review it, agents implement and review the jobs, and Keel merges those jobs into the feature branch from `keel add`. The board state `merged` means that feature branch, not `main`. The daemon then pushes the feature branch and opens a draft pull request into `main`. You merge that pull request. Keel does not.
 
 The daemon starts with `keel serve`, and a command such as `keel status` starts it when the socket is missing. On this machine it is already running as the user service `keel.service`.
 
@@ -29,7 +29,8 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `j` / `k` or arrows | Move in the list, or scroll the card |
 | `<` / `>` | Narrow or widen the list. On the list, left and right do the same |
 | Enter, `o`, or Tab | Open the card in the right pane |
-| `f` | Cycle the list: all, plan review, feedback |
+| `f` | Cycle the list: all, plan review, feedback. Feedback also lists a card waiting for approval |
+| `/` | Search titles. The list narrows as you type. Enter keeps the search, Esc clears it |
 | `i` | File a card |
 | `r` | Refresh, or reconnect when the daemon was unreachable |
 | `a` | Approve the plan, or apply a ready dry-run. No SHA is typed |
@@ -203,7 +204,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
    git checkout -
    ```
 
-   After a clean merge, Keel deletes the merged job branches. The item is `merged`. That word is the local feature branch, as [Where the commits land](#where-the-commits-land) describes. The daemon then pushes the feature branch, opens a pull request into `main` if one is not already open, and puts that link on the card. One request per feature branch. A branch named `main` or `master` is not pushed, and the pull request itself is not merged. In the TUI the local merge is still `m`, then `M`.
+   After a clean merge, Keel deletes the merged job branches. The item is `merged`. That word is the local feature branch, as [Where the commits land](#where-the-commits-land) describes. Job commits are cherry-picked onto the integrate branch, so that join has no merge commit. The daemon then pushes the feature branch, opens a draft pull request into `main` if one is not already open, and puts that link on the card. One request per feature branch. A branch named `main` or `master` is not pushed, and the pull request itself is not merged. In the TUI the local merge is still `m`, then `M`.
 
    Jobs, the latest remark, and a conflict path sit under a disclosure on the board card. The title, pull request, approve button, and fixer count stay visible. The plan is on the card.
 
@@ -225,9 +226,9 @@ One card has one feature branch: the `--branch` passed to `keel add`. If that br
 
 Each implementing job has its own local branch, `keel/<item>/<job>`, in its own worktree. Your checkout does not move. A container is a label and has no branch.
 
-When every leaf is accepted, Keel merges those job branches, in order, into the one feature branch, then deletes the job branches. The board state `merged` means that finished. `main` on this machine and `main` on GitHub are unchanged.
+When every leaf is accepted, Keel cherry-picks that job's commits, in order, onto `keel/<item>/integrate`, then merges that branch into the feature branch and deletes the job branches. The cherry-pick does not create a merge commit. The board state `merged` means that finished. `main` on this machine and `main` on GitHub are unchanged.
 
-The daemon then pushes that feature branch and opens one pull request into `main`. Cards that share a feature branch share that one request. The link is on the board card, next to plan, and on the item card. `main` and `master` are not pushed. Keel does not merge the pull request. You do that on GitHub.
+The daemon then pushes that feature branch and opens one draft pull request into `main`. Cards that share a feature branch share that one request. The link is on the board card, next to plan, and on the item card. `main` and `master` are not pushed. Keel does not merge the pull request. You do that on GitHub. See [Pull requests](#pull-requests).
 
 A merged card with that link has a resolve conflicts button. It merges `origin/main` into the feature branch. A clean merge is pushed and no agent starts. A conflict uses the same fixer and resolution review, then the daemon pushes the branch. The GitHub pull request stays open.
 
@@ -246,7 +247,7 @@ Item states, in the order the board shows them:
 | `implementing` | Wait for the leaves to be accepted |
 | `awaiting_merge` | Wait. The daemon merges when the checkout is clean and on the branch |
 | `merge_conflict` | Wait for the resolution review, or fix the integrate worktree yourself. A pull request conflict uses the feature-branch worktree instead |
-| `merged` | The job branches are on the feature branch. The pull request into `main` stays open until you merge it. resolve conflicts updates that branch when the pull request conflicts |
+| `merged` | The job commits are on the feature branch. The draft pull request into `main` stays open until you merge it. resolve conflicts updates that branch when the pull request conflicts |
 | `preparing` | An ops item. The prepare run is showing the change and has not applied it |
 | `awaiting_approval` | Read the dry-run on the board. Approve applies it only when `ready` is true. `ready: false` shows the reason and only reject. An apply with `applied: false` returns here with the reason |
 | `applying` | The apply run is making that change. It does not commit or push |
@@ -291,6 +292,24 @@ auto_plan = true
 `every` is at least 60 seconds and ends in `s`, `m`, or `h`. On each interval the daemon starts one Claude session in the Herdr workspace labeled `keel`, without focusing it. The skill files items with `keel add` and does not pass `--adapter`. `adapter` on the block is the worker for every item that source files. `default_adapter` is the worker for every other `keel add` that omits `--adapter`. Both are `grok` or `claude`. `auto_plan = true` claims `plan` for an inbox item from that source, including a block with `enabled = false`. The item is `planning` until the plan is submitted, then `awaiting_plan_review`. You still approve every plan. Omitting `auto_plan` leaves it false. The value is `true` or `false`. A plan that already has a claim is not started again. `keel run ID --role plan` starts that one. The skill writes `{"cursor":"..."}` when it is done. A missing cursor keeps the previous one. Keel then closes that pane, so the next run starts with no leftover session. A session left `done` or `idle` from an earlier run is closed the same way. The next interval does not start while that session is still working. The prompt also names a checkpoint file, `results/intake-<name>.checkpoint.json`. The skill overwrites it with `{"cursor":"..."}` each time every message up to that point is recorded. When the session finishes its turn without a result, or passes `timeout` (at least 60 seconds, `45m` when omitted, and the session is then closed), Keel keeps the checkpoint's cursor, so one failed run does not make the next one read the same backlog again. A result or checkpoint left behind by a daemon restart is read the same way before the next run clears it. The prompt tells the session to run every command in the foreground: a finished turn is the end of the run, even if a background command is still filing items.
 
 `skill` is `keel:<name>` or `<name>`. Keel reads `~/.config/keel/skills/<name>/SKILL.md` when that file exists. Otherwise it uses the copy that shipped in `plugin/skills/<name>/SKILL.md`. The config file wins, so a repo map can change without a rebuild. Paths and service names that exist only on this machine belong in that config copy, not in the skill file in the repository. A name that did not ship still runs when its file is there. `teams-intake` searches messages since the cursor, keeps those that mention your user id, and files `code`, `ops`, or a dropped skip. A name with no @-mention is not recorded. The skill does not post. It passes `--reply-to` with the chat or channel ids and the sender, and the card still links to the message. A person sends the reply from the card. Another source is another file plus another `[intake.<name>]` block.
+
+## Pull requests
+
+Accepted job commits are cherry-picked onto `keel/<item>/integrate`, oldest first. That join does not write a merge commit. The integrate branch is still merged into the feature branch.
+
+The GitHub request is a draft. Keel does not merge it.
+
+With no `pr_skill`, the draft title is the plan's first code job, kept to about 72 characters, and the body is the plan summary. The card title is not used. A branch with no plan uses the branch name.
+
+`pr_skill` names a skill. `[pr_skills]` maps an `org` or `org/repo` to a skill. A repo entry wins, then the org, then `pr_skill`. After the local merge the daemon pushes the branch and asks Claude to follow that skill: write the title and body from the plan and the diff, open the draft, and watch CI. A failed run does not open a second request. No skill keeps the draft described above.
+
+```
+pr_skill = "name:pr"
+
+[pr_skills]
+acme = "name:pr"
+acme/widget = "name:pr"
+```
 
 ## Teams replies
 

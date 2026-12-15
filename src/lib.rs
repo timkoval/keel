@@ -18,6 +18,7 @@ pub(crate) mod intake;
 pub(crate) mod mcp;
 pub(crate) mod md;
 pub(crate) mod proc;
+pub(crate) mod pr;
 pub(crate) mod psinfo;
 pub(crate) mod render;
 pub mod state;

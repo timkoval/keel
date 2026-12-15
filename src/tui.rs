@@ -31,6 +31,7 @@ const TEXT_CAP: usize = 4000;
 const REPO_CAP: usize = 512;
 const BRANCH_CAP: usize = 100;
 const DROP_CAP: usize = 32;
+const SEARCH_CAP: usize = 80;
 
 const SECTIONS: [&str; 5] = ["facts", "plan", "jobs", "talk", "rest"];
 
@@ -138,17 +139,19 @@ enum Edit {
     Compose,
     Other { part: usize },
     Notes,
+    Search,
 }
 
 impl Edit {
     fn multiline(&self) -> bool {
-        !matches!(self, Edit::Drop { .. } | Edit::Repo { .. })
+        !matches!(self, Edit::Drop { .. } | Edit::Repo { .. } | Edit::Search)
     }
 
     fn cap(&self) -> usize {
         match self {
             Edit::Inbox => INBOX_CAP,
             Edit::Drop { .. } => DROP_CAP,
+            Edit::Search => SEARCH_CAP,
             Edit::Repo { branch_field, .. } => {
                 if *branch_field {
                     BRANCH_CAP
@@ -172,6 +175,7 @@ impl Edit {
             Edit::Compose => "new message",
             Edit::Other { .. } => "other",
             Edit::Notes => "notes",
+            Edit::Search => "search",
         }
     }
 }
@@ -250,6 +254,8 @@ struct App {
     rows: Vec<Row>,
     selected: usize,
     filter: Filter,
+    /// Title text kept after `/`. Empty shows every row the filter allows.
+    query: String,
     focus: Focus,
     section: Section,
     mode: Mode,
@@ -446,7 +452,10 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn editor_height(app: &App) -> u16 {
     let lines = app.buffer.lines().count().max(1) as u16;
-    if matches!(app.mode, Mode::Edit(Edit::Drop { .. } | Edit::Repo { .. })) {
+    if matches!(
+        app.mode,
+        Mode::Edit(Edit::Drop { .. } | Edit::Repo { .. } | Edit::Search)
+    ) {
         3
     } else {
         lines.saturating_add(2).clamp(4, 12)
@@ -456,8 +465,11 @@ fn editor_height(app: &App) -> u16 {
 fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::List && !matches!(app.mode, Mode::Edit(_));
     let title = Line::from(vec![
-        Span::styled(" keel ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("· {} ", app.filter.label()), md::dim()),
+        Span::styled(
+            " keel ",
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(list_heading(app), md::dim()),
     ]);
     let block = chrome(title, focused);
     let inner = block.inner(area);
@@ -531,6 +543,14 @@ fn list_lines(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, u1
         };
     let scroll = if height == 0 { 0 } else { end.saturating_sub(height.saturating_sub(1) as u16) };
     (lines, scroll)
+}
+
+fn list_heading(app: &App) -> String {
+    if app.query.is_empty() {
+        format!("· {} ", app.filter.label())
+    } else {
+        format!("· {} · /{} ", app.filter.label(), app.query)
+    }
 }
 
 fn list_status(row: &Row) -> String {
@@ -1279,6 +1299,7 @@ fn marked(spans: Vec<Span<'static>>, on: bool) -> Line<'static> {
 
 fn draw_prompt(frame: &mut Frame, app: &App, edit: &Edit, area: Rect) {
     let hint = match edit {
+        Edit::Search => "enter keeps   esc clears".into(),
         Edit::Drop { expected } => format!("type {expected}   enter sends   esc cancels"),
         Edit::Repo { branch_field, .. } => {
             if *branch_field {
@@ -1359,7 +1380,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             "y allow  n deny  A always  enter card  ? help"
         }
         (Mode::Normal, Focus::List, _) => {
-            "j/k  < > width  enter card  i file  f filter  a act  ? help  q quit"
+            "j/k  < > width  enter card  / search  i file  f filter  a act  ? help  q quit"
         }
         (Mode::Normal, Focus::Card, Section::Jobs) => {
             "[ ] section  j/k job  ctrl-d/u scroll  a accept  A all  F fix  b return  esc list"
@@ -1399,7 +1420,8 @@ list
   j k     move
   enter   open the card in the pane
   i       file a card
-  f       all / plan review / feedback
+  /       search titles. enter keeps it, esc clears it
+  f       all / plan review / feedback. feedback includes approval
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
@@ -1474,11 +1496,11 @@ fn apply_board(app: &mut App, board: keel_wire::BoardSnap) {
         plan_review: board.plan_review,
         feedback: board.feedback,
     };
-    app.rows = visible_rows(&app.cache, app.filter);
+    app.rows = visible_rows(&app.cache, app.filter, &app.query);
     app.selected = restored_index(&app.rows, previous);
 }
 
-fn visible_rows(cache: &BoardCache, filter: Filter) -> Vec<Row> {
+fn visible_rows(cache: &BoardCache, filter: Filter, query: &str) -> Vec<Row> {
     let items = match filter {
         Filter::All => {
             let mut items = cache.items.clone();
@@ -1495,19 +1517,40 @@ fn visible_rows(cache: &BoardCache, filter: Filter) -> Vec<Row> {
             .filter_map(|id| cache.items.iter().find(|item| &item.id == id))
             .map(|item| item_row(item, None))
             .collect(),
-        Filter::Feedback => cache
-            .feedback
-            .iter()
-            .filter_map(|row| {
-                cache
-                    .items
-                    .iter()
-                    .find(|item| item.id == row.item_id)
-                    .map(|item| item_row(item, Some(row.job_id.clone())))
-            })
-            .collect(),
+        Filter::Feedback => {
+            let mut rows: Vec<Row> = cache
+                .feedback
+                .iter()
+                .filter_map(|row| {
+                    cache
+                        .items
+                        .iter()
+                        .find(|item| item.id == row.item_id)
+                        .map(|item| item_row(item, Some(row.job_id.clone())))
+                })
+                .collect();
+            for item in &cache.items {
+                if item.state != "awaiting_approval" {
+                    continue;
+                }
+                if rows.iter().any(|row| row.id == item.id) {
+                    continue;
+                }
+                rows.push(item_row(item, None));
+            }
+            rows
+        }
     };
-    place_permits(items, &cache.permits)
+    let mut items = place_permits(items, &cache.permits);
+    let needle = query.trim();
+    if !needle.is_empty() {
+        items.retain(|row| title_matches(&row.title, needle));
+    }
+    items
+}
+
+fn title_matches(title: &str, needle: &str) -> bool {
+    title.to_lowercase().contains(&needle.to_lowercase())
 }
 
 fn row_facts(item: &keel_wire::BoardRow) -> RankFacts<'_> {
@@ -1678,6 +1721,7 @@ impl App {
             rows: Vec::new(),
             selected: 0,
             filter: Filter::All,
+            query: String::new(),
             focus: Focus::List,
             section: Section::Facts,
             mode: Mode::Normal,
@@ -1807,12 +1851,11 @@ impl App {
             }
             Key::Char('f') => {
                 self.filter = self.filter.next();
-                let previous = self.rows.get(self.selected).map(|row| (row.kind, row.id.clone()));
-                self.rows = visible_rows(&self.cache, self.filter);
-                self.selected = restored_index(&self.rows, previous);
+                self.refilter();
                 self.message = format!("filter {}", self.filter.label());
                 vec![]
             }
+            Key::Char('/') => self.begin_search(),
             Key::Enter | Key::Char('o') | Key::Tab => self.open_card(),
             Key::Char('i') => self.begin_inbox(),
             Key::Char('a') => self.list_approve(),
@@ -1949,7 +1992,58 @@ impl App {
         self.message.clear();
     }
 
+    fn begin_search(&mut self) -> Vec<Effect> {
+        self.buffer = self.query.clone();
+        self.mode = Mode::Edit(Edit::Search);
+        self.message.clear();
+        vec![]
+    }
+
+    fn refilter(&mut self) {
+        let previous = self.rows.get(self.selected).map(|row| (row.kind, row.id.clone()));
+        self.rows = visible_rows(&self.cache, self.filter, &self.query);
+        self.selected = restored_index(&self.rows, previous);
+    }
+
+    fn on_search(&mut self, key: Key) -> Vec<Effect> {
+        match key {
+            Key::Esc => {
+                self.mode = Mode::Normal;
+                self.buffer.clear();
+                self.query.clear();
+                self.refilter();
+                self.message = "search cleared".into();
+            }
+            Key::Enter | Key::Submit => {
+                self.query = self.buffer.trim().to_string();
+                self.mode = Mode::Normal;
+                self.buffer.clear();
+                self.refilter();
+                self.message = if self.query.is_empty() {
+                    "search cleared".into()
+                } else {
+                    format!("search {}", self.query)
+                };
+            }
+            Key::Backspace => {
+                self.buffer.pop();
+                self.query = self.buffer.clone();
+                self.refilter();
+            }
+            Key::Char(ch) if !ch.is_control() && self.buffer.chars().count() < SEARCH_CAP => {
+                self.buffer.push(ch);
+                self.query = self.buffer.clone();
+                self.refilter();
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
     fn on_edit(&mut self, key: Key) -> Vec<Effect> {
+        if matches!(self.mode, Mode::Edit(Edit::Search)) {
+            return self.on_search(key);
+        }
         let Some(edit) = self.edit_kind() else {
             return vec![];
         };
@@ -2091,6 +2185,7 @@ impl App {
                 self.mode = Mode::Normal;
                 vec![]
             }
+            Edit::Search => vec![],
             Edit::Notes => {
                 self.notes = text.trim().to_string();
                 self.mode = Mode::Normal;
@@ -3232,6 +3327,8 @@ mod tests {
             project: None,
             adapters: std::collections::BTreeMap::new(),
             teams: None,
+            pr_skill: None,
+            pr_skills: std::collections::BTreeMap::new(),
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
@@ -3354,17 +3451,69 @@ mod tests {
             plan_review: Vec::new(),
             feedback: Vec::new(),
         };
-        let rows = visible_rows(&cache, Filter::All);
+        let rows = visible_rows(&cache, Filter::All, "");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1].kind, Kind::Job);
         assert_eq!(rows[1].card_id.as_deref(), Some("k_1"));
         cache.plan_review = vec!["k_1".into()];
-        let filtered = visible_rows(&cache, Filter::PlanReview);
+        let filtered = visible_rows(&cache, Filter::PlanReview, "");
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[1].id, "j_1");
         let mut app = app(filtered);
         app.selected = 1;
         assert_eq!(app.on_key(Key::Enter), vec![Effect::LoadCard { id: "k_1".into() }]);
+    }
+
+    #[test]
+    fn slash_narrows_by_title_and_escape_clears_it() {
+        let mut keep = sample_board_row("k_keep", "inbox");
+        keep.title = "Keep the row".into();
+        let mut other = sample_board_row("k_other", "inbox");
+        other.title = "Drop the latch".into();
+        let mut app = app(Vec::new());
+        app.cache.items = vec![keep, other];
+        app.rows = visible_rows(&app.cache, Filter::All, "");
+        assert_eq!(app.rows.len(), 2);
+        app.focus = Focus::List;
+        app.on_key(Key::Char('/'));
+        for ch in ['k', 'e', 'e', 'p'] {
+            app.on_key(Key::Char(ch));
+        }
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.rows[0].id, "k_keep");
+        app.on_key(Key::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.query, "keep");
+        assert_eq!(app.rows.len(), 1);
+        app.on_key(Key::Char('/'));
+        app.on_key(Key::Esc);
+        assert!(app.query.is_empty());
+        assert_eq!(app.rows.len(), 2);
+    }
+
+    #[test]
+    fn feedback_lists_an_approval_card_beside_a_review() {
+        let mut review = sample_board_row("k_job", "implementing");
+        review.title = "Review the leaf".into();
+        let mut approval = sample_board_row("k_ok", "awaiting_approval");
+        approval.title = "Approve the dry run".into();
+        let mut plan = sample_board_row("k_plan", "awaiting_plan_review");
+        plan.title = "Plan stays on its own filter".into();
+        let cache = BoardCache {
+            items: vec![review, approval, plan],
+            permits: Vec::new(),
+            plan_review: vec!["k_plan".into()],
+            feedback: vec![keel_wire::FeedbackRow {
+                job_id: "j_1".into(),
+                item_id: "k_job".into(),
+            }],
+        };
+        let rows = visible_rows(&cache, Filter::Feedback, "");
+        let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["k_job", "k_ok"]);
+        let found = visible_rows(&cache, Filter::Feedback, "dry");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "k_ok");
     }
 
     #[test]
@@ -3405,7 +3554,7 @@ mod tests {
         cache.items[0].updated_at = "9".into();
         cache.items[1].updated_at = "1".into();
         cache.items[2].updated_at = "5".into();
-        let rows = visible_rows(&cache, Filter::All);
+        let rows = visible_rows(&cache, Filter::All, "");
         assert_eq!(rows[0].id, "k_bad");
         assert_eq!(rows[0].mark, '!');
         assert_eq!(rows[1].id, "k_plan");

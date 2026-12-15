@@ -2687,6 +2687,18 @@ mod tests {
             .success()
     }
 
+    fn cherry_pick_head(repo: &std::path::Path) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap()
+            .success()
+    }
+
     #[test]
     fn accept_and_reject_do_not_run_git() {
         let _rm = Rm(scratch_dir());
@@ -3044,7 +3056,7 @@ mod tests {
             .join("worktrees")
             .join("k_abort")
             .join("integrate");
-        assert!(merge_head(&integ));
+        assert!(cherry_pick_head(&integ));
         let kind: String = open(&cfg.db_path)
             .unwrap()
             .query_row(
@@ -3067,7 +3079,7 @@ mod tests {
         let status = Command::new("git")
             .arg("-C")
             .arg(&integ)
-            .args(["merge", "--abort"])
+            .args(["cherry-pick", "--abort"])
             .status()
             .unwrap();
         assert!(status.success());
@@ -3127,7 +3139,7 @@ mod tests {
         crate::git::add_branch(&repo, &wts[1], branches[1], &base).unwrap();
         crate::git::commit_file(&wts[1], "shared.txt", b"one\n");
         crate::git::add_branch(&repo, &wts[2], branches[2], &base).unwrap();
-        let third = crate::git::commit_file(&wts[2], "third.txt", b"three\n");
+        let _third = crate::git::commit_file(&wts[2], "third.txt", b"three\n");
         insert_item(
             &cfg,
             "k_three",
@@ -3153,7 +3165,7 @@ mod tests {
             .join("worktrees")
             .join("k_three")
             .join("integrate");
-        assert!(merge_head(&integ));
+        assert!(cherry_pick_head(&integ));
         assert!(!integ.join("third.txt").exists());
         assert!(crate::git::branch_exists(&repo, branches[2]).unwrap());
         assert_eq!(state_of(&cfg, "k_three"), "merge_conflict");
@@ -3175,13 +3187,14 @@ mod tests {
             fs::read_to_string(repo.join("third.txt")).unwrap(),
             "three\n"
         );
-        assert!(Command::new("git")
+        let subjects = Command::new("git")
             .arg("-C")
             .arg(&repo)
-            .args(["merge-base", "--is-ancestor", &third, "HEAD"])
-            .status()
-            .unwrap()
-            .success());
+            .args(["log", "--format=%s"])
+            .output()
+            .unwrap();
+        let subjects = String::from_utf8(subjects.stdout).unwrap();
+        assert!(subjects.contains("third.txt"), "{subjects}");
         assert!(!crate::git::branch_exists(&repo, branches[2]).unwrap());
         assert!(crate::git::snapshot(&repo).unwrap().porcelain.is_empty());
         drop(running);
@@ -3235,7 +3248,7 @@ mod tests {
             .join("worktrees")
             .join("k_retry")
             .join("integrate");
-        assert!(merge_head(&integ));
+        assert!(cherry_pick_head(&integ));
         fs::write(repo.join("README"), "dirty\n").unwrap();
         fs::write(integ.join("shared.txt"), "resolved\n").unwrap();
         assert!(Command::new("git")

@@ -388,7 +388,7 @@ pub(crate) fn merge_local(
     match mode {
         MergeMode::Abort => throw_integrate(db, item_id, &facts, &branch, &worktree)?,
         MergeMode::Continue => {
-            continue_integrate(db, item_id, &mut facts, &branch, &worktree)?;
+            continue_integrate(db, item_id, &mut facts, &leaves, &branch, &worktree)?;
             // The commit just stored finished one leaf. Later accepted leaves
             // still have to land before the primary merge.
             if !resume_leaves(db, item_id, &mut facts, &leaves, &branch, &worktree)? {
@@ -406,7 +406,7 @@ pub(crate) fn merge_local(
             )?;
         }
         MergeMode::AutoContinue => {
-            continue_integrate(db, item_id, &mut facts, &branch, &worktree)?;
+            continue_integrate(db, item_id, &mut facts, &leaves, &branch, &worktree)?;
             finish_auto(
                 db, data_dir, work_root, item_id, &mut facts, &leaves, &branch, &worktree,
             )?;
@@ -489,6 +489,7 @@ fn continue_integrate(
     db: &Mutex<Connection>,
     item_id: &str,
     facts: &mut state::MergeFacts,
+    leaves: &[state::MergeLeaf],
     branch: &str,
     worktree: &Path,
 ) -> Result<()> {
@@ -510,11 +511,20 @@ fn continue_integrate(
             worktree.display()
         )));
     }
-    if merge_head(worktree)? {
+    if merge_head(worktree)? || cherry_pick_head(worktree)? {
         // The index is resolved. Finish that merge; do not require the human to commit.
         git_ok(worktree, &["commit", "--no-edit"])?;
         let head = rev_parse(worktree, "HEAD")?;
-        store_integrate(db, item_id, facts, &head, None)?;
+        // The resolved leaf is not an ancestor of this commit: cherry-pick
+        // writes a new one. Record its ord or the next pass applies it again.
+        let ord = leaves.iter().find_map(|leaf| {
+            let pending = facts
+                .integrate_ord
+                .map(|done| leaf.ord > done)
+                .unwrap_or(true);
+            (pending && leaf.has_commit()).then_some(leaf.ord)
+        });
+        store_integrate(db, item_id, facts, &head, ord)?;
         return Ok(());
     }
     let _ = restore_local_noise(worktree);
@@ -583,7 +593,7 @@ fn resume_leaves(
         .clone()
         .unwrap_or_else(|| facts.base_sha.clone());
     ensure_integrate(&facts.repo, worktree, branch, &expected)?;
-    if merge_head(worktree)? || unmerged(worktree)? {
+    if merge_head(worktree)? || cherry_pick_head(worktree)? || unmerged(worktree)? {
         // A crash between the conflict and the row write. Do not start another merge.
         mark_conflict(db, item_id, ConflictKind::Integrate)?;
         return Ok(true);
@@ -600,7 +610,9 @@ fn resume_leaves(
             continue;
         }
         let leaf_branch = leaf.branch.as_deref().unwrap_or("");
-        match merge_ref(worktree, leaf_branch, true)? {
+        // Cherry-pick the job's own commits. A merge commit would be
+        // `Merge branch 'keel/…'`, which a commit check rejects.
+        match replay_branch(worktree, leaf_branch)? {
             MergeResult::Clean => {
                 let head = rev_parse(worktree, "HEAD")?;
                 // Record before the next leaf so a crash cannot merge this ord twice.
@@ -926,6 +938,29 @@ fn integrate_ready(worktree: &Path) -> Result<bool> {
     }
     let porcelain = git_text(worktree, &["status", "--porcelain"])?;
     Ok(porcelain.trim().is_empty())
+}
+
+/// Replay commits that are on `branch` and not on HEAD, oldest first.
+/// A commit whose parent is already HEAD is kept as that commit.
+fn replay_branch(worktree: &Path, branch: &str) -> Result<MergeResult> {
+    check_rev(branch)?;
+    let range = format!("HEAD..{branch}");
+    let listed = git_text(worktree, &["rev-list", "--reverse", &range])?;
+    for sha in listed.lines() {
+        let sha = sha.trim();
+        if sha.is_empty() {
+            continue;
+        }
+        let output = git_cmd(worktree, &["cherry-pick", "--ff", sha])?;
+        if output.status.success() {
+            continue;
+        }
+        if cherry_pick_head(worktree)? || unmerged(worktree)? {
+            return Ok(MergeResult::Conflict);
+        }
+        return Err(git_failure(&["cherry-pick", "--ff", sha], &output));
+    }
+    Ok(MergeResult::Clean)
 }
 
 fn merge_ref(repo: &Path, rev: &str, no_ff: bool) -> Result<MergeResult> {
@@ -1465,9 +1500,17 @@ pub(crate) fn publish_feature_pr(
         return Err(Error::Invalid(format!("{branch} is the pull request base")));
     }
     if branch_needs_push(repo, branch)? {
-        push_branch(repo, branch)?;
+        push_feature_branch(repo, branch)?;
     }
     ensure_pr(repo, Path::new("gh"), branch, title, body)
+}
+
+/// An open pull request for `branch` into `main` on this repo, if `gh` lists one.
+pub(crate) fn open_feature_pr(repo: &Path, branch: &str) -> Result<Option<String>> {
+    if base_branch(branch) {
+        return Ok(None);
+    }
+    listed_open_pr(repo, Path::new("gh"), branch)
 }
 
 fn push_branch(repo: &Path, branch: &str) -> Result<()> {
@@ -1492,7 +1535,8 @@ fn ensure_pr(repo: &Path, gh: &Path, branch: &str, title: &str, body: &str) -> R
     let args = pr_args(
         repo,
         &[
-            "pr", "create", "--base", "main", "--head", branch, "--title", title, "--body", body,
+            "pr", "create", "--draft", "--base", "main", "--head", branch, "--title", title,
+            "--body", body,
         ],
     )?;
     match gh_text(repo, gh, &args) {
@@ -1560,7 +1604,7 @@ fn pr_args(repo: &Path, tail: &[&str]) -> Result<Vec<String>> {
     Ok(args)
 }
 
-fn origin_slug(repo: &Path) -> Result<Option<String>> {
+pub(crate) fn origin_slug(repo: &Path) -> Result<Option<String>> {
     match git_text(repo, &["remote", "get-url", "origin"]) {
         Ok(url) => Ok(github_slug(url.trim())),
         Err(_) => Ok(None),
@@ -1655,8 +1699,16 @@ fn gh_label(args: &[String]) -> String {
     }
 }
 
+fn cherry_pick_head(repo: &Path) -> Result<bool> {
+    git_path_exists(repo, "CHERRY_PICK_HEAD")
+}
+
 fn merge_head(repo: &Path) -> Result<bool> {
-    let path = git_text(repo, &["rev-parse", "--git-path", "MERGE_HEAD"])?;
+    git_path_exists(repo, "MERGE_HEAD")
+}
+
+fn git_path_exists(repo: &Path, name: &str) -> Result<bool> {
+    let path = git_text(repo, &["rev-parse", "--git-path", name])?;
     let path = path.trim();
     if path.is_empty() {
         return Ok(false);
@@ -1964,6 +2016,7 @@ mod pr_tests {
         let url = ensure_pr(&repo, &script, "feat/two", "Title <x>", "Body").unwrap();
         assert_eq!(url, "https://github.com/example/repo/pull/9");
         let text = std::fs::read_to_string(&created).unwrap();
+        assert!(text.contains("--draft"), "{text}");
         assert!(text.contains("--base main --head feat/two"), "{text}");
         assert!(text.contains("Title <x>"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2081,6 +2134,43 @@ pub(crate) fn commit_file(repo: &Path, name: &str, bytes: &[u8]) -> String {
     git_ok(repo, &["add", "--", name]).unwrap();
     git_ok(repo, &["commit", "-m", name]).unwrap();
     rev_parse(repo, "HEAD").unwrap()
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::{git_ok, git_text, init_repo, replay_branch, rev_parse};
+
+    #[test]
+    fn job_commits_land_without_a_merge_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        init_repo(&repo);
+        git_ok(&repo, &["checkout", "-b", "keel/job"]).unwrap();
+        std::fs::write(repo.join("row.txt"), b"row\n").unwrap();
+        git_ok(&repo, &["add", "row.txt"]).unwrap();
+        git_ok(&repo, &["commit", "-m", "fix(store): keep the row"]).unwrap();
+        let job = rev_parse(&repo, "HEAD").unwrap();
+        git_ok(&repo, &["checkout", "main"]).unwrap();
+        assert!(matches!(
+            replay_branch(&repo, "keel/job").unwrap(),
+            super::MergeResult::Clean
+        ));
+        assert_eq!(rev_parse(&repo, "HEAD").unwrap(), job);
+        let log = git_text(&repo, &["log", "--format=%s"]).unwrap();
+        assert!(log.contains("fix(store): keep the row"), "{log}");
+        assert!(!log.contains("Merge branch"), "{log}");
+        let parents = git_text(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2, "{parents}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

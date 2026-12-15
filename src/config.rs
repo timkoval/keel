@@ -64,6 +64,12 @@ pub struct Config {
     pub adapters: BTreeMap<String, String>,
     /// Set only when `[notify.teams]` is enabled and names an outbox.
     pub teams: Option<TeamsNotify>,
+    /// Skill that opens a draft pull request after the local merge.
+    /// `None` keeps the Rust `gh pr create` path.
+    pub pr_skill: Option<String>,
+    /// `org` or `org/repo` to a skill. A repo key wins over the org, and both
+    /// win over `pr_skill`.
+    pub pr_skills: BTreeMap<String, String>,
 }
 
 /// One directory of JSON files. A flow outside Keel posts each new file.
@@ -121,6 +127,22 @@ impl Config {
             .map(String::as_str)
             .unwrap_or(card)
     }
+
+    /// The pull-request skill for this origin, if one is configured.
+    /// `slug` is `org/repo`. A repo entry wins, then the org, then `pr_skill`.
+    pub fn pr_skill_for(&self, slug: Option<&str>) -> Option<&str> {
+        if let Some(slug) = slug {
+            if let Some(skill) = self.pr_skills.get(slug) {
+                return Some(skill.as_str());
+            }
+            if let Some(org) = slug.split('/').next() {
+                if let Some(skill) = self.pr_skills.get(org) {
+                    return Some(skill.as_str());
+                }
+            }
+        }
+        self.pr_skill.as_deref()
+    }
 }
 
 /// Values that override `config.toml`. Empty optional fields mean "not set".
@@ -165,6 +187,8 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut default_adapter = None;
     let mut project = None;
     let mut adapters = BTreeMap::new();
+    let mut pr_skill = None;
+    let mut pr_skills = BTreeMap::new();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -195,6 +219,8 @@ fn resolve(spec: Spec) -> Result<Config> {
                 source_adapters = parsed.source_adapters;
                 auto_plan = parsed.auto_plan;
                 adapters = parsed.adapters;
+                pr_skill = parsed.pr_skill;
+                pr_skills = parsed.pr_skills;
                 teams_raw = parsed.teams;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
@@ -256,6 +282,8 @@ fn resolve(spec: Spec) -> Result<Config> {
         project,
         adapters,
         teams,
+        pr_skill,
+        pr_skills,
     })
 }
 
@@ -361,6 +389,8 @@ struct ParsedConfig {
     /// `enabled`, the outbox string, then how long a file may sit. Absent when the table is absent.
     teams: Option<(bool, String, Duration)>,
     adapters: BTreeMap<String, String>,
+    pr_skill: Option<String>,
+    pr_skills: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -369,6 +399,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut intakes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut teams: BTreeMap<String, String> = BTreeMap::new();
     let mut adapters: BTreeMap<String, String> = BTreeMap::new();
+    let mut pr_skills: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -408,6 +439,14 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
             Section::Adapters => {
                 adapters.insert(key.to_string(), value);
+            }
+            Section::PrSkills => {
+                if !pr_skill_key_ok(key) {
+                    return Err(Error::Invalid(format!(
+                        "pr_skills key {key} must be org or org/repo"
+                    )));
+                }
+                pr_skills.insert(key.to_string(), parse_pr_skill(&value)?);
             }
         }
     }
@@ -499,6 +538,10 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         Some((enabled, outbox, stuck_after))
     };
     let adapters = parse_action_adapters(adapters)?;
+    let pr_skill = match keys.get("pr_skill").map(String::as_str) {
+        None | Some("") => None,
+        Some(value) => Some(parse_pr_skill(value)?),
+    };
     Ok(ParsedConfig {
         keys,
         intakes: parsed,
@@ -506,7 +549,42 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         auto_plan,
         teams,
         adapters,
+        pr_skill,
+        pr_skills,
     })
+}
+
+fn parse_pr_skill(value: &str) -> Result<String> {
+    let ok = (1..=80).contains(&value.len())
+        && value.contains(':')
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.'));
+    if !ok {
+        return Err(Error::Invalid(format!(
+            "pr skill {value:?} is not a name"
+        )));
+    }
+    Ok(value.to_string())
+}
+
+fn pr_skill_key_ok(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let Some(org) = parts.next() else {
+        return false;
+    };
+    let repo = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let part = |text: &str| {
+        !text.is_empty()
+            && text.len() <= 64
+            && text
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    };
+    part(org) && repo.is_none_or(part)
 }
 
 const ACTION_ADAPTERS: &[&str] = &[
@@ -549,6 +627,7 @@ enum Section {
     Intake(String),
     NotifyTeams,
     Adapters,
+    PrSkills,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -564,6 +643,9 @@ fn parse_section(line: &str) -> Result<Section> {
     }
     if name == "adapters" {
         return Ok(Section::Adapters);
+    }
+    if name == "pr_skills" {
+        return Ok(Section::PrSkills);
     }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
@@ -684,6 +766,8 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         project: None,
         adapters: BTreeMap::new(),
         teams: None,
+        pr_skill: None,
+        pr_skills: BTreeMap::new(),
     }
 }
 
@@ -782,6 +866,48 @@ mod tests {
         assert_eq!(cfg.profile, "other");
         assert_eq!(cfg.port, 7441);
         assert_eq!(cfg.publish_root, PathBuf::from("/env/pub"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_skill_matches_repo_then_org_then_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-cfg-pr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "pr_skill = \"name:pr\"\n[pr_skills]\nacme = \"acme:pr\"\nacme/widget = \"widget:pr\"\n",
+        )
+        .unwrap();
+        let mut from_file = spec("/home/op");
+        from_file.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(from_file).unwrap();
+        assert_eq!(cfg.pr_skill_for(None), Some("name:pr"));
+        assert_eq!(cfg.pr_skill_for(Some("acme/other")), Some("acme:pr"));
+        assert_eq!(cfg.pr_skill_for(Some("acme/widget")), Some("widget:pr"));
+        assert_eq!(cfg.pr_skill_for(Some("other/widget")), Some("name:pr"));
+
+        fs::write(dir.join("cfg/keel/config.toml"), "pr_skill = \"noscope\"\n").unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        let err = resolve(bad).unwrap_err();
+        assert!(err.to_string().contains("pr skill"), "{err}");
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[pr_skills]\nacme/widget/extra = \"name:pr\"\n",
+        )
+        .unwrap();
+        let mut bad_key = spec("/home/op");
+        bad_key.xdg_config_home = Some(dir.join("cfg"));
+        let err = resolve(bad_key).unwrap_err();
+        assert!(err.to_string().contains("org or org/repo"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
