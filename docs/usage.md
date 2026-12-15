@@ -346,4 +346,6 @@ A second profile is a second daemon and a second database, not a filter on this 
 
 `keel mcp` is a stdio proxy to the same socket. It can add, list, claim, and submit. It cannot approve, accept, merge, drop, or permit. A session Keel did not spawn uses the claim and submit steps above.
 
+`keel mcp --mode orchestrator` is the read-only TUI chat bridge. It exposes only `keel_board`, `keel_card`, `keel_find`, and `keel_review`; it has no claim, submit, or write tools. The TUI chat view (`g` from the board or calendar) launches Claude with those tools and write/shell tools disallowed, runs it in a background thread, and streams its answer into a transcript pane. `i` types a prompt, `Ctrl-S` sends, `j`/`k` scrolls, and `V` returns to the board.
+
 `keel run` without `--adapter` uses the card's worker. `--adapter fake` does not call a model.
