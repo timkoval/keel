@@ -8,6 +8,8 @@ Usage: [docs/usage.md](docs/usage.md)
 
 Design: `~/agent-artifacts/shared/plans/keel.md`
 
+Decisions: [docs/adr/README.md](docs/adr/README.md)
+
 That file is the specification. This repository does not carry a second copy.
 
 ## Build
