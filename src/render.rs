@@ -49,6 +49,8 @@ pub struct CardView {
     pub ops_ready: bool,
     /// Why the dry run is not ready, or why apply did not land.
     pub ops_note: Option<String>,
+    /// Durable manual steps reported by the latest prepare/apply result.
+    pub needs: Vec<crate::state::NeedsStep>,
     pub link: Option<String>,
     pub drop_reason: Option<String>,
     /// Teams drafts and posts for this card, oldest first. Discarded rows are omitted.
@@ -191,6 +193,8 @@ pub struct BoardItemView {
     pub ops_ready: bool,
     /// Shown with the dry run: not ready, or apply did not land.
     pub ops_note: Option<String>,
+    /// Durable manual steps reported by the latest prepare/apply result.
+    pub needs: Vec<crate::state::NeedsStep>,
     pub link: Option<String>,
     pub reason: Option<String>,
     /// Inbox fill status, or why an `awaiting_merge` card has not landed.
@@ -539,6 +543,26 @@ fn ops_forms(card: &CardView) -> String {
         out.push_str("<p class=\"mono dim\">");
         out.push_str(&escape(note));
         out.push_str("</p>\n");
+    }
+    if !card.needs.is_empty() {
+        out.push_str("<div class=\"needs\">\n<p class=\"mono\">NEEDS YOU</p>\n");
+        for step in &card.needs {
+            out.push_str("<p class=\"needs-step\">");
+            out.push_str(&escape(&step.label));
+            out.push_str("</p>\n<p class=\"mono\">run: <code>");
+            out.push_str(&escape(&step.command));
+            out.push_str("</code></p>\n");
+            if !step.check.is_empty() {
+                out.push_str("<p class=\"mono dim\">check: <code>");
+                out.push_str(&escape(&step.check));
+                out.push_str("</code></p>\n");
+            }
+        }
+        out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+        out.push_str(&escape(&card.id));
+        out.push_str(
+            "/retry-needs\">\n<button class=\"approve\" type=\"submit\">done, retry</button>\n</form>\n</div>\n",
+        );
     }
     if card.ops_ready {
         out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
@@ -1251,6 +1275,16 @@ fn board_item_html(item: &BoardItemView) -> String {
             out.push_str(&escape(note));
             out.push_str("</p>\n");
         }
+        if !item.needs.is_empty() {
+            out.push_str("<p class=\"mono\">NEEDS YOU: ");
+            out.push_str(&escape(&item.needs[0].label));
+            out.push_str("</p>\n");
+            out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
+            out.push_str(&escape(&item.id));
+            out.push_str(
+                "/retry-needs\">\n<button class=\"approve\" type=\"submit\">done, retry</button>\n</form>\n",
+            );
+        }
         if item.ops_ready {
             out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
             out.push_str(&escape(&item.id));
@@ -1796,6 +1830,7 @@ mod tests {
             diff: None,
             ops_ready: true,
             ops_note: None,
+            needs: Vec::new(),
             link: None,
             drop_reason: None,
             messages: Vec::new(),
@@ -2132,6 +2167,7 @@ mod tests {
                 diff: None,
                 ops_ready: true,
                 ops_note: None,
+                needs: Vec::new(),
                 link: None,
                 reason: None,
                 note: Some("target branch feat is checked out at /tmp/held <x>".into()),
@@ -2229,6 +2265,7 @@ mod tests {
                     diff: None,
                     ops_ready: true,
                     ops_note: None,
+                    needs: Vec::new(),
                     link: None,
                     reason: None,
                     note: None,
@@ -2251,6 +2288,7 @@ mod tests {
                     diff: None,
                     ops_ready: true,
                     ops_note: None,
+                    needs: Vec::new(),
                     link: None,
                     reason: None,
                     note: None,
@@ -2273,6 +2311,7 @@ mod tests {
                     diff: None,
                     ops_ready: true,
                     ops_note: None,
+                    needs: Vec::new(),
                     link: None,
                     reason: None,
                     note: None,
@@ -2295,6 +2334,7 @@ mod tests {
                     diff: None,
                     ops_ready: true,
                     ops_note: None,
+                    needs: Vec::new(),
                     link: None,
                     reason: None,
                     note: None,
@@ -2317,6 +2357,7 @@ mod tests {
                     diff: Some("cms <diff>".into()),
                     ops_ready: true,
                     ops_note: None,
+                    needs: Vec::new(),
                     link: Some("https://teams.example/m/1".into()),
                     reason: None,
                     note: None,
@@ -2339,6 +2380,7 @@ mod tests {
                     diff: None,
                     ops_ready: true,
                     ops_note: None,
+                    needs: Vec::new(),
                     link: None,
                     reason: Some("chatter".into()),
                     note: None,
@@ -2361,6 +2403,7 @@ mod tests {
                     diff: Some("NOT READY".into()),
                     ops_ready: false,
                     ops_note: Some("not ready: prod <would> change".into()),
+                    needs: Vec::new(),
                     link: None,
                     reason: None,
                     note: None,
@@ -2383,6 +2426,7 @@ mod tests {
                     diff: Some("old=0 new=1".into()),
                     ops_ready: true,
                     ops_note: Some("not applied: the flag stayed 0".into()),
+                    needs: Vec::new(),
                     link: None,
                     reason: None,
                     note: None,

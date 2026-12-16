@@ -1762,12 +1762,24 @@ pub fn submit_prepare(
     document: &str,
 ) -> Result<()> {
     let object = result_object(document)?;
-    let diff = result_text(&object, "diff")?;
-    let ready = result_bool(&object, "ready")?;
-    let summary = if ready {
-        None
+    let needs = result_needs(&object)?;
+    let diff = if needs.is_empty() {
+        result_text(&object, "diff")?
     } else {
+        optional_result_str(&object, "diff")?
+    };
+    let ready = result_bool(&object, "ready")?;
+    let summary = if ready && needs.is_empty() {
+        None
+    } else if needs.is_empty() {
         Some(result_text(&object, "summary")?)
+    } else {
+        let text = optional_result_str(&object, "summary")?;
+        Some(if text.is_empty() {
+            "waiting on a manual step".into()
+        } else {
+            text
+        })
     };
     // Absent leaves the card's drafts alone. Present, including an empty
     // array, replaces unsent agent drafts with this list.
@@ -1824,6 +1836,16 @@ pub fn approve_change(conn: &mut Connection, item_id: &str) -> Result<()> {
             params![item_id],
             |row| row.get(0),
         )?;
+        let apply_json: Option<String> = tx.query_row(
+            "SELECT apply_json FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        if !needs_steps(prepare_json.as_deref()).is_empty()
+            || !needs_steps(apply_json.as_deref()).is_empty()
+        {
+            return Err(conflict(item.state, "resolve the needs step first"));
+        }
         if !dry_run_view(prepare_json.as_deref()).ready {
             return Err(conflict(item.state, "dry run is not ready"));
         }
@@ -1839,6 +1861,66 @@ pub fn approve_change(conn: &mut Connection, item_id: &str) -> Result<()> {
             Some(item.state.as_str()),
             Some(ItemState::Applying.as_str()),
             None,
+        )?;
+        Ok(())
+    })
+}
+
+/// Retry a blocked ops card after the person ran the requested command.
+/// No typed note is required. The card returns to `preparing` or `applying`
+/// based on which result carried the needs step.
+pub fn retry_needs(conn: &mut Connection, item_id: &str) -> Result<()> {
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.kind != "ops" || item.state != ItemState::AwaitingApproval {
+            return Err(conflict(item.state, "retry needs requires awaiting_approval"));
+        }
+        if item.claim_token.is_some() {
+            return Err(conflict(item.state, "item is claimed"));
+        }
+        let prepare_json: Option<String> = tx.query_row(
+            "SELECT prepare_json FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        let apply_json: Option<String> = tx.query_row(
+            "SELECT apply_json FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        let apply_needs = !needs_steps(apply_json.as_deref()).is_empty();
+        let prepare_needs = !needs_steps(prepare_json.as_deref()).is_empty();
+        if !apply_needs && !prepare_needs {
+            return Err(conflict(item.state, "no needs step is waiting"));
+        }
+        let next = if apply_needs {
+            ItemState::Applying
+        } else {
+            ItemState::Preparing
+        };
+        if apply_needs {
+            tx.execute(
+                "UPDATE items SET apply_json = NULL, updated_at = ?1 WHERE id = ?2",
+                params![sql_now(tx)?, item_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE items SET prepare_json = NULL, updated_at = ?1 WHERE id = ?2",
+                params![sql_now(tx)?, item_id],
+            )?;
+        }
+        let now = sql_now(tx)?;
+        set_item_state(tx, item_id, next, &now)?;
+        event(
+            tx,
+            &now,
+            HUMAN,
+            Some(item_id),
+            None,
+            "retry_needs",
+            Some(item.state.as_str()),
+            Some(next.as_str()),
+            Some(if apply_needs { "apply" } else { "prepare" }),
         )?;
         Ok(())
     })
@@ -1882,9 +1964,19 @@ pub fn submit_apply(
     document: &str,
 ) -> Result<()> {
     let object = result_object(document)?;
-    let summary = result_text(&object, "summary")?;
+    let needs = result_needs(&object)?;
+    let summary = if needs.is_empty() {
+        result_text(&object, "summary")?
+    } else {
+        let text = optional_result_str(&object, "summary")?;
+        if text.is_empty() {
+            "waiting on a manual step".into()
+        } else {
+            text
+        }
+    };
     let applied = result_bool(&object, "applied")?;
-    let next = if applied {
+    let next = if applied && needs.is_empty() {
         ItemState::Done
     } else {
         ItemState::AwaitingApproval
@@ -1895,7 +1987,7 @@ pub fn submit_apply(
             return Err(conflict(item.state, "apply submit requires applying"));
         }
         match_token(item.claim_token.as_deref(), claim_token, item.state)?;
-        let drafts = apply_drafts(tx, item_id, applied, &object)?;
+        let drafts = apply_drafts(tx, item_id, applied && needs.is_empty(), &object)?;
         let now = sql_now(tx)?;
         tx.execute(
             "UPDATE items SET apply_json = ?1, updated_at = ?2 WHERE id = ?3",
@@ -2801,6 +2893,101 @@ pub fn dry_run_view(document: Option<&str>) -> DryRunView {
         ready: value.get("ready").and_then(serde_json::Value::as_bool) == Some(true),
         summary: text("summary"),
     }
+}
+
+/// One manual step a prepare/apply result says is blocking it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsStep {
+    pub label: String,
+    pub command: String,
+    pub check: String,
+}
+
+/// Parse the optional `needs` array from a result document.
+pub fn needs_steps(document: Option<&str>) -> Vec<NeedsStep> {
+    let Some(document) = document else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(document) else {
+        return Vec::new();
+    };
+    let Some(entries) = value.get("needs").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let label = entry.get("label").and_then(serde_json::Value::as_str)?.trim();
+            let command = entry
+                .get("command")
+                .and_then(serde_json::Value::as_str)?
+                .trim();
+            if label.is_empty() || command.is_empty() {
+                return None;
+            }
+            let check = entry
+                .get("check")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(NeedsStep {
+                label: label.to_string(),
+                command: command.to_string(),
+                check,
+            })
+        })
+        .collect()
+}
+
+fn result_needs(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<NeedsStep>> {
+    let Some(value) = object.get("needs") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let entries = value
+        .as_array()
+        .ok_or_else(|| Error::Invalid("result needs must be an array".into()))?;
+    if entries.len() > 10 {
+        return Err(Error::Invalid("result needs has more than 10 steps".into()));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let label = entry
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| Error::Invalid("needs label is empty".into()))?;
+        let command = entry
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| Error::Invalid("needs command is empty".into()))?;
+        if label.chars().count() > 200 || command.chars().count() > 2000 {
+            return Err(Error::Invalid("needs step is too long".into()));
+        }
+        let check = entry
+            .get("check")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if check.chars().count() > 2000 {
+            return Err(Error::Invalid("needs check is too long".into()));
+        }
+        out.push(NeedsStep {
+            label: label.to_string(),
+            command: command.to_string(),
+            check,
+        });
+    }
+    Ok(out)
 }
 
 /// Summary and optional skip reason from a findings or manual result.
@@ -6535,6 +6722,80 @@ mod tests {
         assert_eq!(state, "planning");
         assert!(message.contains("already set"), "{message}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn needs_steps_block_approval_and_retry_without_a_note() {
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.kind = "ops".into();
+        raw.title = "Touch prod".into();
+        let id = create_item(&mut conn, raw).unwrap();
+        let plan_claim =
+            claim_item(&mut conn, &id, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+        submit_plan(
+            &mut conn,
+            &id,
+            &plan_claim.token,
+            r#"{"summary":"Touch prod.","jobs":[],"tools":["cms"]}"#,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap();
+        approve(&mut conn, &id, "unused").unwrap();
+        let prepare = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:prepare", Role::Prepare),
+        )
+        .unwrap();
+        submit_prepare(
+            &mut conn,
+            &id,
+            &prepare.token,
+            r#"{"diff":"pending","ready":true,"needs":[{"label":"log in","command":"cms auth login","check":"cms auth status"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        let needs = needs_steps(conn.query_row(
+            "SELECT prepare_json FROM items WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, Option<String>>(0),
+        ).unwrap().as_deref());
+        assert_eq!(needs.len(), 1);
+        assert_eq!(needs[0].command, "cms auth login");
+        assert!(approve_change(&mut conn, &id)
+            .unwrap_err()
+            .to_string()
+            .contains("needs"));
+
+        retry_needs(&mut conn, &id).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "preparing");
+        let prepare = claim_item(
+            &mut conn,
+            &id,
+            ClaimSpec::daemon("grok:prepare", Role::Prepare),
+        )
+        .unwrap();
+        submit_prepare(
+            &mut conn,
+            &id,
+            &prepare.token,
+            r#"{"diff":"ready","ready":true}"#,
+        )
+        .unwrap();
+        approve_change(&mut conn, &id).unwrap();
+        let apply = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
+        submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"applied":false,"summary":"still blocked","needs":[{"label":"approve change","command":"change approve","check":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        assert!(approve_change(&mut conn, &id).is_err());
+        retry_needs(&mut conn, &id).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "applying");
     }
 
     #[test]

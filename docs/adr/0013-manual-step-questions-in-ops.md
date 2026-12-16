@@ -32,6 +32,15 @@ Add prompt guidance to both `Role::Prepare` and `Role::Apply`:
 
 No daemon, state, wire, or TUI change is part of this decision.
 
+## Follow-up: durable needs steps
+
+A prepare/apply result may also carry `needs: [{label, command, check}]`. The card
+renders a `NEEDS YOU` block with the command and check, `approve` stays hidden
+while needs remain, and `R` or `keel retry-needs ID` returns the card to
+`preparing`/`applying` with no note. This is for longer waits that should not
+hold a worker session. `needs` is cleared on retry; the next result decides
+whether the step is done. Wire version 5 adds `RetryNeeds`.
+
 ## Consequences
 
 - The operator answers the question in the card Talk section (Claude) or the

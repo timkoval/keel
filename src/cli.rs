@@ -127,6 +127,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("accept") => accept_cmd(config, &args[1..]),
         Some("reject") => reject_cmd(config, &args[1..]),
         Some("retry") => retry_cmd(config, &args[1..]),
+        Some("retry-needs") => retry_needs_cmd(config, &args[1..]),
         Some("merge") => merge_cmd(config, &args[1..]),
         Some("message") => message_cmd(config, &args[1..]),
         Some("send") => send_cmd(config, &args[1..]),
@@ -189,6 +190,7 @@ usage:
   keel accept ID
   keel reject ID TEXT
   keel retry ID
+  keel retry-needs ID
   keel merge ID [--continue|--abort]
   keel message ID --text TEXT [--to JSON] [--mention ID:NAME]... [--mention-id ID --mention-name NAME]
   keel send MSG
@@ -1618,6 +1620,20 @@ fn reject_cmd(config: &Config, args: &[String]) -> Result<()> {
         rejected["id"].as_str().unwrap_or(""),
         rejected["state"].as_str().unwrap_or(""),
         rejected["item_state"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+fn retry_needs_cmd(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel retry-needs ID".into()));
+    }
+    let path = format!("/v1/items/{}/retry-needs", url_encode(&args[0]));
+    let retried = daemon_json(config, "POST", &path, Some(b"{}".to_vec()))?;
+    println!(
+        "{} {}",
+        retried["id"].as_str().unwrap_or(""),
+        retried["state"].as_str().unwrap_or("")
     );
     Ok(())
 }
