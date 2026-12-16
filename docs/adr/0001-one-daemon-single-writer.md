@@ -20,7 +20,8 @@ spec fixed the v1 shape around one daemon and one SQLite file.
   board; mutations use the socket except for the same-origin board forms
   recorded in ADR 0007.
 - Board/TUI reads use the versioned postcard wire protocol in `keel-wire`.
-  Variants are append-only; a schema change bumps `VERSION` (currently 3).
+  Variants are append-only; a schema change bumps `VERSION` (currently 4).
+  The Unix admin surface also uses postcard frames (ADR 0015).
 - MCP exposes only the worker/intake tools and deliberately does not send
   `x-keel-surface: cli`, so it cannot reach human-only verbs. The surface
   header is a schema split, not an authentication boundary.
@@ -31,7 +32,7 @@ spec fixed the v1 shape around one daemon and one SQLite file.
 - Clients fail closed when the daemon is down; they never invent a projection.
 - Daemon and TUI must rebuild and restart together when the wire version moves.
 - The `keel-wire` version and SQLite `user_version` are independent and both
-  currently moving (wire 3, schema 15).
+  currently moving (wire 4, schema 15).
 
 ## References
 
