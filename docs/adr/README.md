@@ -49,12 +49,12 @@ v1 intent, but these areas no longer match the tree:
 | Ops items | Not described | `kind=ops`, prepare/apply, ready/applied gates, `preparing`/`awaiting_approval`/`applying`/`done`, timed intake skills | 0005 |
 | Document port | TCP `:7431` is GET-only, no mutating routes (`Process model`) | Same-origin board POST forms for inbox, note, approve, apply, reject, message, answer, drop, repo, resolve-pr, job accept/fix/return, send/discard | 0007 |
 | Teams | Not described | Message drafts, outbox files, stuck detection, reply targets | 0007 |
-| Calendar | Not described | Schema 15, wire v4, personal entries, links to Keel cards, TUI view, CLI | 0009 |
+| Calendar | Not described | Schema 15, wire v6, personal entries, links to Keel cards, TUI view, CLI | 0009 |
 | TUI | Basic list over the socket (PR 13) | Board/calendar action client: confirmations, questions, permits, search, replay, session recovery | 0008 |
 | MCP | Eight worker/intake tools, no human verbs | Still eight tools; matches the boundary, but new surfaces are not exposed | 0007 |
 | Socket surface | CLI-only routes check `x-keel-surface: cli` | Most do; `note`, `message`, `answer`, `ask`, and `submit` do not | 0007 |
 | Config | `bind`, lease, adapter paths, Claude allow list | Adds `work_root`, `adapters`, `[intake.*]`, `project`, `[notify.teams]`, `pr_skill`/`[pr_skills]` | 0005, 0012 |
-| Schema/wire | Slice-1 schema | 15 migrations; wire `VERSION = 4`; `keel --version` reports version/SHA/wire/schema | 0001, 0015 |
+| Schema/wire | Slice-1 schema | 15 migrations; wire `VERSION = 6`; `keel --version` reports version/SHA/wire/schema | 0001, 0015 |
 | Grok session | Per-run adapter session | One Grok session id per card, resumed across roles until merge | 0003 |
 | Worktrees | Under `$XDG_DATA_HOME/keel/worktrees` | Configurable `work_root`; integrate and pull-request worktree slots | 0004, 0008 |
 | Question hook | Grok user questions and permits | Also Claude `AskUserQuestion` via `src/ask.rs`; item/job question storage and TUI answers | 0003, 0008 |

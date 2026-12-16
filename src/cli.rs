@@ -1941,14 +1941,7 @@ pub(crate) fn admin_exchange(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<http::Response> {
-    let request = keel_wire::AdminRequest {
-        surface: surface.to_string(),
-        method: method.to_string(),
-        path: path.to_string(),
-        body: body
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_default(),
-    };
+    let request = admin_request(surface, method, path, body);
     keel_wire::write_message(stream, keel_wire::TAG_ADMIN, 1, &request)?;
     let (header, reply): (keel_wire::Header, keel_wire::AdminResponse) =
         keel_wire::read_message::<_, _>(stream, None)
@@ -1959,6 +1952,93 @@ pub(crate) fn admin_exchange(
     Ok(http::Response::json(reply.status, {
         serde_json::from_str(&reply.body).unwrap_or_else(|_| json!({ "message": reply.body }))
     }))
+}
+
+fn admin_request(
+    surface: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> keel_wire::AdminRequest {
+    if method == "GET" {
+        let (path_only, query) = http::split_target(path);
+        let q = |key: &str| -> Option<String> {
+            query
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+        match path_only.as_str() {
+            "/v1/status" => return keel_wire::AdminRequest::Status,
+            "/v1/doctor" => return keel_wire::AdminRequest::Doctor,
+            "/v1/board" => return keel_wire::AdminRequest::Board,
+            "/v1/items" => {
+                return keel_wire::AdminRequest::List { state: q("state") };
+            }
+            "/v1/queues/plan-review" => {
+                return keel_wire::AdminRequest::Queue {
+                    name: "plan-review".into(),
+                };
+            }
+            "/v1/queues/feedback" => {
+                return keel_wire::AdminRequest::Queue {
+                    name: "feedback".into(),
+                };
+            }
+            "/v1/resolve" => {
+                if let Some(id) = q("id") {
+                    return keel_wire::AdminRequest::Resolve { id };
+                }
+            }
+            "/v1/ask-target" => {
+                if let Some(id) = q("id") {
+                    return keel_wire::AdminRequest::AskTarget { id };
+                }
+            }
+            "/v1/worker" => {
+                if let (Some(id), Some(role)) = (q("id"), q("role")) {
+                    return keel_wire::AdminRequest::Worker { id, role };
+                }
+            }
+            "/v1/calendar" => {
+                if let (Some(from), Some(to)) = (q("from"), q("to")) {
+                    return keel_wire::AdminRequest::Calendar { from, to };
+                }
+            }
+            _ => {}
+        }
+        if let Some(rest) = path_only.strip_prefix("/v1/items/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                return keel_wire::AdminRequest::Item { id: rest.into() };
+            }
+        }
+        if let Some(rest) = path_only.strip_prefix("/v1/cards/") {
+            if !rest.is_empty() && !rest.contains('/') {
+                return keel_wire::AdminRequest::Card { id: rest.into() };
+            }
+        }
+        if let Some(rest) = path_only.strip_prefix("/v1/reviews/") {
+            let mut parts = rest.split('/');
+            if let (Some(item_id), Some(job_id), None) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if !item_id.is_empty() && !job_id.is_empty() {
+                    return keel_wire::AdminRequest::Review {
+                        item_id: item_id.into(),
+                        job_id: job_id.into(),
+                    };
+                }
+            }
+        }
+    }
+    keel_wire::AdminRequest::Route {
+        surface: surface.to_string(),
+        method: method.to_string(),
+        path: path.to_string(),
+        body: body
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default(),
+    }
 }
 
 fn connect(config: &Config) -> Result<UnixStream> {

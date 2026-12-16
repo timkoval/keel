@@ -15,7 +15,8 @@ pub const MAGIC: &[u8; 4] = b"KEEL";
 /// `3` adds the calendar.
 /// `4` moves the Unix admin/CLI/MCP surface off HTTP onto postcard.
 /// `5` adds `RetryNeeds` for durable ops needs steps.
-pub const VERSION: u8 = 5;
+/// `6` types the hot admin read requests and keeps `Route` for the rest.
+pub const VERSION: u8 = 6;
 pub const HEADER_LEN: usize = 16;
 /// Same cap as the HTTP body: a 256 KiB plan, the JSON-escape allowance, and the header slack.
 pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
@@ -26,16 +27,52 @@ pub const TAG_ERROR: u8 = 3;
 pub const TAG_ADMIN: u8 = 4;
 pub const TAG_ADMIN_RESPONSE: u8 = 5;
 
-/// Unix-socket admin calls. The request carries the JSON body the daemon's
-/// existing route functions already parse. `surface` is `cli`, `mcp`, or
-/// `internal`; there is no HTTP header on this path.
+/// Unix-socket admin calls. Hot read routes are typed. `Route` carries the
+/// remaining JSON body the daemon's existing route functions already parse.
+/// `surface` is `cli`, `mcp`, or `internal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminRequest {
-    pub surface: String,
-    pub method: String,
-    pub path: String,
-    #[serde(default)]
-    pub body: String,
+pub enum AdminRequest {
+    Route {
+        surface: String,
+        method: String,
+        path: String,
+        #[serde(default)]
+        body: String,
+    },
+    Status,
+    Doctor,
+    List {
+        #[serde(default)]
+        state: Option<String>,
+    },
+    Item {
+        id: String,
+    },
+    Board,
+    Card {
+        id: String,
+    },
+    Review {
+        item_id: String,
+        job_id: String,
+    },
+    Queue {
+        name: String,
+    },
+    Resolve {
+        id: String,
+    },
+    AskTarget {
+        id: String,
+    },
+    Worker {
+        id: String,
+        role: String,
+    },
+    Calendar {
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +646,29 @@ mod tests {
             feedback: Vec::new(),
         });
         assert_eq!(postcard::to_allocvec(&board).unwrap(), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn typed_admin_requests_round_trip() {
+        let status = AdminRequest::Status;
+        let bytes = postcard::to_allocvec(&status).unwrap();
+        let back: AdminRequest = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, status);
+        let list = AdminRequest::List {
+            state: Some("inbox".into()),
+        };
+        let bytes = postcard::to_allocvec(&list).unwrap();
+        let back: AdminRequest = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, list);
+        let route = AdminRequest::Route {
+            surface: "cli".into(),
+            method: "POST".into(),
+            path: "/v1/items".into(),
+            body: "{}".into(),
+        };
+        let bytes = postcard::to_allocvec(&route).unwrap();
+        let back: AdminRequest = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(back, route);
     }
 
     #[test]

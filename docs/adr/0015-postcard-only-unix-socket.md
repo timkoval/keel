@@ -30,13 +30,19 @@ form posts.
 - The existing JSON route handlers, action functions, state machine, guards,
   and audit events remain behind the admin frame. The admin frame carries the
   JSON body as a string so route behavior is unchanged in this step.
+- Hot read routes are typed in `AdminRequest`: `Status`, `Doctor`, `List`,
+  `Item`, `Board`, `Card`, `Review`, `Queue`, `Resolve`, `AskTarget`, `Worker`,
+  and `Calendar`. The client builds these variants for matching GET paths; the
+  daemon dispatches them directly. Everything else uses `AdminRequest::Route`
+  with the old method/path/body shape.
 - The TCP document port keeps HTTP and the same-origin board POST forms.
 
 ## Consequences
 
 - A mismatched Unix client gets a closed connection instead of an HTTP
   response. The socket protocol is binary-only.
-- The wire version moved to 4; daemon and TUI/CLI/MCP rebuild and restart
+- The wire version moved from 4 to 6 across the stack (5 added `RetryNeeds`,
+  6 typed the hot admin reads); daemon and TUI/CLI/MCP rebuild and restart
   together.
 - The admin frame is still stringly typed around `method`/`path`/JSON. A
   follow-up can split `daemon.rs` into domain modules and promote hot routes
