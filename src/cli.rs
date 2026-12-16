@@ -2001,7 +2001,7 @@ pub(crate) fn launch_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn url_encode(value: &str) -> String {
+pub(crate) fn url_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {

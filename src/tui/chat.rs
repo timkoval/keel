@@ -1,6 +1,8 @@
 //! Read-only orchestrator chat view.
 
 use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 mod worker;
 
@@ -291,20 +293,30 @@ pub(crate) struct ChatState {
     decision: Option<(String, bool)>,
     strong_typing: bool,
     confirm_text: String,
+    transcript_path: PathBuf,
+    session_path: PathBuf,
+    stats: String,
 }
 
 impl ChatState {
     pub(crate) fn new(config: &crate::config::Config) -> Result<Self> {
         let worker = ChatWorker::spawn(config)?;
+        let chat_dir = worker::chat_dir(config);
+        let transcript_path = chat_dir.join("transcript.jsonl");
+        let session_path = worker::session_path(config);
+        let mut transcript = load_transcript(&transcript_path);
+        if transcript.is_empty() {
+            transcript.push(Line::from(Span::styled(
+                "Orchestrator. Ask about cards, @k_<id> references, or what is waiting.",
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
         Ok(Self {
             worker,
             mode: ChatMode::Normal,
             input: String::new(),
             typing: false,
-            transcript: vec![Line::from(Span::styled(
-                "Read-only orchestrator. Ask about cards, @k_<id> references, or what is waiting.",
-                Style::default().fg(Color::DarkGray),
-            ))],
+            transcript,
             streaming: String::new(),
             status: "ready".into(),
             help_scroll: 0,
@@ -315,6 +327,9 @@ impl ChatState {
             decision: None,
             strong_typing: false,
             confirm_text: String::new(),
+            transcript_path,
+            session_path,
+            stats: String::new(),
         })
     }
 
@@ -376,6 +391,10 @@ impl ChatState {
         match event {
             ChatEvent::Started { session_id } => {
                 self.status = format!("session {}", short_id(&session_id));
+                if let Some(parent) = self.session_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&self.session_path, &session_id);
             }
             ChatEvent::Delta(text) => self.streaming.push_str(&text),
             ChatEvent::ToolUse(name) => {
@@ -384,6 +403,33 @@ impl ChatState {
                     format!("· {name}"),
                     Style::default().fg(Color::DarkGray),
                 )));
+            }
+            ChatEvent::Final(text) => {
+                append_transcript(&self.transcript_path, "assistant", &text);
+                if self.streaming.trim().is_empty() && !text.trim().is_empty() {
+                    for line in text.lines() {
+                        self.transcript.push(Line::from(Span::raw(line.to_string())));
+                    }
+                }
+            }
+            ChatEvent::Usage {
+                cost_usd,
+                input_tokens,
+                output_tokens,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(cost) = cost_usd {
+                    parts.push(format!("${cost:.3}"));
+                }
+                if let Some(input) = input_tokens {
+                    parts.push(format!("in {input}"));
+                }
+                if let Some(output) = output_tokens {
+                    parts.push(format!("out {output}"));
+                }
+                if !parts.is_empty() {
+                    self.stats = parts.join(" · ");
+                }
             }
             ChatEvent::TurnDone => {
                 self.flush_stream();
@@ -511,6 +557,7 @@ impl ChatState {
             return;
         }
         self.flush_stream();
+        append_transcript(&self.transcript_path, "user", &text);
         self.transcript.push(Line::from(Span::styled(
             format!("you> {text}"),
             Style::default().fg(Color::Cyan),
@@ -607,12 +654,17 @@ impl ChatState {
 
         let bar = Style::default().bg(Color::DarkGray).fg(Color::White);
         let hint = Style::default().bg(Color::DarkGray).fg(Color::Gray);
+        let stats = if self.stats.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", self.stats)
+        };
         let spans = vec![
             Span::styled(
                 " CHAT ",
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::REVERSED),
             ),
-            Span::styled(format!(" {}", self.status), bar),
+            Span::styled(format!(" {}{stats}", self.status), bar),
             Span::styled("  i type  ctrl-s send  j/k scroll  V board  ? help  q quit", hint),
         ];
         frame.render_widget(Paragraph::new(Line::from(spans)), split[2]);
@@ -662,6 +714,49 @@ impl Drop for ChatState {
     }
 }
 
+fn append_transcript(path: &Path, role: &str, text: &str) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let line = serde_json::json!({ "role": role, "text": text });
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn load_transcript(path: &Path) -> Vec<Line<'static>> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        let role = value.get("role").and_then(|value| value.as_str()).unwrap_or("");
+        let text = value.get("text").and_then(|value| value.as_str()).unwrap_or("");
+        if role == "user" {
+            lines.push(Line::from(Span::styled(
+                format!("you> {text}"),
+                Style::default().fg(Color::Cyan),
+            )));
+        } else if role == "assistant" {
+            for line in text.lines() {
+                lines.push(Line::from(Span::raw(line.to_string())));
+            }
+            lines.push(Line::from(""));
+        }
+    }
+    lines
+}
+
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
@@ -691,6 +786,9 @@ mod tests {
             decision: None,
             strong_typing: false,
             confirm_text: String::new(),
+            transcript_path: PathBuf::new(),
+            session_path: PathBuf::new(),
+            stats: String::new(),
         }
     }
 
@@ -814,6 +912,51 @@ mod tests {
         let (_, effect) = app.take_decision().unwrap();
         assert!(matches!(effect, Effect::Inbox { text } if text == "first"));
         assert_eq!(app.proposal, Some(second));
+    }
+
+    #[test]
+    fn transcript_round_trips_and_usage_updates_stats() {
+        let root = std::env::temp_dir().join(format!(
+            "keel-chat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = state();
+        app.transcript_path = root.join("transcript.jsonl");
+        app.session_path = root.join("session");
+        app.apply_event(ChatEvent::Started {
+            session_id: "session-123".into(),
+        });
+        assert_eq!(
+            std::fs::read_to_string(&app.session_path).unwrap(),
+            "session-123"
+        );
+        append_transcript(&app.transcript_path, "user", "hello");
+        app.apply_event(ChatEvent::Final("world".into()));
+        let loaded = load_transcript(&app.transcript_path);
+        let text: Vec<String> = loaded
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(text.iter().any(|line| line == "you> hello"), "{text:?}");
+        assert!(text.iter().any(|line| line == "world"), "{text:?}");
+        app.apply_event(ChatEvent::Usage {
+            cost_usd: Some(0.01),
+            input_tokens: Some(12),
+            output_tokens: Some(3),
+        });
+        assert_eq!(app.stats, "$0.010 · in 12 · out 3");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
