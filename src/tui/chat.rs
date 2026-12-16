@@ -296,6 +296,9 @@ pub(crate) struct ChatState {
     transcript_path: PathBuf,
     session_path: PathBuf,
     stats: String,
+    card_choices: Vec<(String, String)>,
+    suggestions: Vec<(String, String)>,
+    suggestion_cursor: usize,
 }
 
 impl ChatState {
@@ -330,7 +333,53 @@ impl ChatState {
             transcript_path,
             session_path,
             stats: String::new(),
+            card_choices: Vec::new(),
+            suggestions: Vec::new(),
+            suggestion_cursor: 0,
         })
+    }
+
+    pub(crate) fn set_card_choices(&mut self, choices: Vec<(String, String)>) {
+        self.card_choices = choices;
+    }
+
+    fn refresh_suggestions(&mut self) {
+        let token = self
+            .input
+            .rsplit(|ch: char| ch.is_whitespace())
+            .next()
+            .unwrap_or("");
+        self.suggestions.clear();
+        self.suggestion_cursor = 0;
+        let Some(query) = token.strip_prefix('@') else {
+            return;
+        };
+        let query = query.to_lowercase();
+        let mut out: Vec<(String, String)> = self
+            .card_choices
+            .iter()
+            .filter(|(id, title)| {
+                id.to_lowercase().contains(&query) || title.to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        out.truncate(8);
+        self.suggestions = out;
+    }
+
+    fn complete_suggestion(&mut self) -> bool {
+        let Some((id, _)) = self.suggestions.get(self.suggestion_cursor).cloned() else {
+            return false;
+        };
+        let head = match self.input.rfind(|ch: char| ch.is_whitespace()) {
+            Some(index) => self.input[..=index].to_string(),
+            None => String::new(),
+        };
+        self.input = format!("{head}@{id} ");
+        self.suggestions.clear();
+        self.suggestion_cursor = 0;
+        true
     }
 
     pub(crate) fn take_decision(&mut self) -> Option<(String, Effect)> {
@@ -520,11 +569,26 @@ impl ChatState {
                 Key::Submit => self.submit_input(),
                 Key::Backspace => {
                     self.input.pop();
+                    self.refresh_suggestions();
                 }
                 Key::Char(ch) => {
                     if !ch.is_control() {
                         self.input.push(ch);
+                        self.refresh_suggestions();
                     }
+                }
+                Key::Down if !self.suggestions.is_empty() => {
+                    self.suggestion_cursor =
+                        (self.suggestion_cursor + 1).min(self.suggestions.len() - 1);
+                }
+                Key::Up if !self.suggestions.is_empty() => {
+                    self.suggestion_cursor = self.suggestion_cursor.saturating_sub(1);
+                }
+                Key::Tab if !self.suggestions.is_empty() => {
+                    self.complete_suggestion();
+                }
+                Key::Enter if !self.suggestions.is_empty() => {
+                    self.complete_suggestion();
                 }
                 _ => {}
             }
@@ -651,6 +715,33 @@ impl ChatState {
             )),
             inner_input,
         );
+        if self.typing && !self.suggestions.is_empty() {
+            let width = area.width.min(72);
+            let height = (self.suggestions.len() as u16 + 2).min(10);
+            let x = area.x + area.width.saturating_sub(width) / 2;
+            let y = area.y + split[1].y.saturating_sub(height);
+            let popup = Rect { x, y, width, height };
+            frame.render_widget(Clear, popup);
+            let block = Block::default()
+                .title(" cards ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan));
+            let lines: Vec<Line> = self
+                .suggestions
+                .iter()
+                .enumerate()
+                .map(|(index, (id, title))| {
+                    let line = Line::from(format!("@{id}  {title}"));
+                    if index == self.suggestion_cursor {
+                        line.style(Style::default().add_modifier(Modifier::REVERSED))
+                    } else {
+                        line
+                    }
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines).block(block), popup);
+        }
 
         let bar = Style::default().bg(Color::DarkGray).fg(Color::White);
         let hint = Style::default().bg(Color::DarkGray).fg(Color::Gray);
@@ -790,6 +881,9 @@ mod tests {
             transcript_path: PathBuf::new(),
             session_path: PathBuf::new(),
             stats: String::new(),
+            card_choices: Vec::new(),
+            suggestions: Vec::new(),
+            suggestion_cursor: 0,
         }
     }
 
@@ -957,6 +1051,69 @@ mod tests {
             output_tokens: Some(3),
         });
         assert_eq!(app.stats, "$0.010 · in 12 · out 3");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn at_autocomplete_filters_cards_and_completes() {
+        let mut app = state();
+        app.set_card_choices(vec![
+            ("k_abc".into(), "Pin the walk".into()),
+            ("k_other".into(), "Other card".into()),
+        ]);
+        app.on_key(Key::Char('i'));
+        for ch in "summarize @k_ab".chars() {
+            app.on_key(Key::Char(ch));
+        }
+        assert_eq!(app.suggestions.len(), 1);
+        assert_eq!(app.suggestions[0].0, "k_abc");
+        app.on_key(Key::Tab);
+        assert_eq!(app.input, "summarize @k_abc ");
+        assert!(app.suggestions.is_empty());
+    }
+
+    #[test]
+    fn chat_skills_are_appended_to_the_system_prompt() {
+        let root = std::env::temp_dir().join(format!(
+            "keel-chat-skill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let skill_dir = root.join("skills").join("ops-systems");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "Use the CMS safely.").unwrap();
+        let config = crate::config::Config {
+            profile: "default".into(),
+            port: 7431,
+            data_dir: root.clone(),
+            work_root: root.clone(),
+            runtime_dir: root.clone(),
+            socket_path: root.join("keel.sock"),
+            lock_path: root.join("keel.lock"),
+            db_path: root.join("keel.db"),
+            docs_dir: root.join("docs"),
+            publish_root: root.join("artifacts"),
+            config_dir: root.clone(),
+            intakes: Vec::new(),
+            source_adapters: std::collections::BTreeMap::new(),
+            auto_plan: std::collections::BTreeSet::new(),
+            default_adapter: None,
+            project: None,
+            adapters: std::collections::BTreeMap::new(),
+            teams: None,
+            pr_skill: None,
+            pr_skills: std::collections::BTreeMap::new(),
+            chat_bridge: None,
+            chat_adapter: "claude".into(),
+            orchestrator_calendar: false,
+            chat_skills: vec!["ops-systems".into()],
+        };
+        let prompt = worker::system_prompt(&config);
+        assert!(prompt.contains("# Skill: ops-systems"), "{prompt}");
+        assert!(prompt.contains("Use the CMS safely."), "{prompt}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
