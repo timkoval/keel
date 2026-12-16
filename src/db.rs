@@ -102,6 +102,20 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Restore path. Migrates without the pre-migration daily backup side effect.
+pub(crate) fn open_for_restore(path: &Path) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    configure(&conn)?;
+    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > LATEST || version < 0 {
+        return Err(Error::Invalid(format!(
+            "database user_version {version} is newer than this binary ({LATEST})"
+        )));
+    }
+    migrate(&mut conn)?;
+    Ok(conn)
+}
+
 #[cfg(test)]
 pub(crate) fn open_in_memory() -> Result<Connection> {
     let mut conn = Connection::open_in_memory()?;
