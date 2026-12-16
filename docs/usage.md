@@ -18,7 +18,7 @@ keel url --board
 keel open --board
 ```
 
-`keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port. Serve forwards the whole port, so the only writes on it are the board's comment, approve, apply, reject, inbox, and reply forms.
+`keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel --version` prints the package version, git SHA when built from a checkout, wire version, and schema version. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port. Serve forwards the whole port, so the only writes on it are the board's comment, approve, apply, reject, inbox, and reply forms.
 
 `keel tui` is the board in the terminal. The list is on the left and the card is on the right. It uses the same socket as the other commands. It does not open the database, and it does not open a browser. The web board is still there.
 
@@ -346,7 +346,9 @@ A second profile is a second daemon and a second database, not a filter on this 
 
 `keel mcp` is a stdio proxy to the same socket. It can add, list, claim, and submit. It cannot approve, accept, merge, drop, or permit. A session Keel did not spawn uses the claim and submit steps above.
 
-`keel mcp --mode orchestrator` is the orchestrator bridge for the TUI chat. It exposes `keel_board`, `keel_card`, `keel_find`, and `keel_review`, plus `propose_*` tools for writes. With `[orchestrator] calendar_read = true`, it also exposes read-only `keel_calendar_list` and `keel_calendar_show`; calendar reads are off by default. The TUI chat view (`g` from the board or calendar) launches Claude with those tools and write/shell tools disallowed, runs it in a background thread, and streams its answer into a transcript pane. `i` types a prompt, `Ctrl-S` sends, `j`/`k` scrolls, `V` returns to the board, and `?` shows help. The chat transcript is stored at `<data_dir>/chat/transcript.jsonl`, and the Claude session id at `<data_dir>/chat/session` so the next start resumes it.
+`keel mcp --mode orchestrator` is the orchestrator bridge for the TUI chat. It exposes `keel_board`, `keel_card`, `keel_find`, and `keel_review`, plus `propose_*` tools for writes. With `[orchestrator] calendar_read = true`, it also exposes read-only `keel_calendar_list` and `keel_calendar_show`; calendar reads are off by default. The TUI chat view (`g` from the board or calendar) launches Claude by default, or Grok when `[orchestrator] adapter = "grok"` is set. Claude runs with write/shell tools disallowed; Grok uses single-turn `--resume` sessions with the project-scoped orchestrator MCP server. Both stream into the transcript pane. `i` types a prompt, `Ctrl-S` sends, `j`/`k` scrolls, `V` returns to the board, and `?` shows help. The chat transcript is stored at `<data_dir>/chat/transcript.jsonl`, and the session id at `<data_dir>/chat/session` so the next start resumes it. The status line shows the last turn's cost/token usage when available.
+
+The board's `f` filter cycles `all`, `needs you`, `plan review`, and `feedback`. `needs you` lists decisions and blockers: conflicts, questions, permits, plan approvals, ops dry runs, ready jobs, feedback, and queued manual work.
 
 The orchestrator cannot change a card directly. A `propose_*` call creates a pending action in the TUI and waits for a decision. Queued proposals are shown one at a time. Standard proposals confirm with `y`; strong proposals (`apply`, `drop`, `resolve PR`, `merge`, `send`, `discard`, calendar delete) require typing `CONFIRM` then `Ctrl-S`. `Esc` or `n` declines. Accepted actions execute through the same wire verbs as the board and appear in the normal event log.
 

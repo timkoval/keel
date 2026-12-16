@@ -1,6 +1,6 @@
 # ADR 0014: Embedded orchestrator chat in the TUI
 
-- Status: Accepted (v1 implemented; Grok, transcripts, skills, voice, and calendar reads remain follow-ups)
+- Status: Accepted (chat, transcripts, session resume, usage stats, calendar reads, and Grok backend implemented; skills and voice remain follow-ups)
 - Date: 2026-12-16
 - Scope: TUI chat view, MCP bridge, confirmed writes, skills, voice
 
@@ -36,9 +36,15 @@ views.
   clipped card snapshot into the prompt once per distinct card.
 - The orchestrator stays separate from worker sessions; if work is needed, it
   files an inbox card or proposes an existing card action.
-- The board is the memory, not the transcript. Chat transcripts are currently
-  in-memory only; persistent transcripts, session resume, Grok, skills, voice,
-  and calendar reads are follow-ups.
+- The board is the memory, not the transcript. Chat transcripts are appended to
+  `<data_dir>/chat/transcript.jsonl`, the session id is stored at
+  `<data_dir>/chat/session` for resume, and the status line shows the last
+  turn's cost/token usage when available. Skills and voice remain follow-ups.
+- `[orchestrator] adapter = "claude" | "grok"` selects the chat backend;
+  `[orchestrator] calendar_read = true` adds read-only `keel_calendar_list` and
+  `keel_calendar_show` tools (off by default).
+- Grok uses per-turn `grok --single --resume` runs with a project-scoped
+  orchestrator MCP config and the same proposal bridge/transcript path.
 
 ## Consequences
 
