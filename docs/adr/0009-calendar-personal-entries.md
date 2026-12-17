@@ -22,7 +22,7 @@ calendar v1.
   every kind; known keys are rendered by the TUI, unknown keys are preserved.
 - Kinds: `task`, `release`, `event`, `milestone`, `other`. A release is a date,
   not a Keel item; link it to the card that ships it.
-- Schema `user_version` is 15; wire `VERSION` is 4. Calendar reads and
+- Schema `user_version` is 15; wire `VERSION` is 6 (calendar entered at wire 4). Calendar reads and
   mutations use the Unix socket; the HTML board, Teams, and MCP have no
   calendar surface.
 - The TUI has a `View::Calendar` (`v` toggle) with a month grid, day agenda

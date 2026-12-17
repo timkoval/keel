@@ -32,7 +32,7 @@ spec fixed the v1 shape around one daemon and one SQLite file.
 - Clients fail closed when the daemon is down; they never invent a projection.
 - Daemon and TUI must rebuild and restart together when the wire version moves.
 - The `keel-wire` version and SQLite `user_version` are independent and both
-  currently moving (wire 4, schema 15).
+  currently moving (wire 6, schema 15).
 
 ## References
 

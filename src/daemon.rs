@@ -861,19 +861,54 @@ fn quiet(err: &Error) -> bool {
 }
 
 fn admin_response(shared: &Arc<Shared>, request: &keel_wire::AdminRequest) -> Response {
-    let (path, query) = http::split_target(&request.path);
-    let mut headers = Vec::new();
-    if !request.surface.is_empty() {
-        headers.push(("x-keel-surface".to_string(), request.surface.clone()));
+    use keel_wire::AdminRequest as Typed;
+    match request {
+        Typed::Status => status_response(shared),
+        Typed::Doctor => doctor_response(shared),
+        Typed::List { state } => list_response(shared, state.as_deref()),
+        Typed::Item { id } => {
+            if render::safe_id(id) {
+                item_response(shared, id)
+            } else {
+                missing(id)
+            }
+        }
+        Typed::Board => board_json_response(shared),
+        Typed::Card { id } => card_id_json_response(shared, id),
+        Typed::Review { item_id, job_id } => review_ids_json_response(shared, item_id, job_id),
+        Typed::Queue { name } => match name.as_str() {
+            "plan-review" => queue_json_response(shared, QueueKind::Plan),
+            "feedback" => queue_json_response(shared, QueueKind::Feedback),
+            other => missing(other),
+        },
+        Typed::Resolve { id } => resolve_response(shared, Some(id)),
+        Typed::AskTarget { id } => ask_target_response(shared, Some(id)),
+        Typed::Worker { id, role } => worker_response(shared, Some(id), Some(role)),
+        Typed::Calendar { from, to } => calendar_list_response(
+            shared,
+            &[("from".to_string(), from.clone()), ("to".to_string(), to.clone())],
+        ),
+        Typed::Route {
+            surface,
+            method,
+            path,
+            body,
+        } => {
+            let (path, query) = http::split_target(path);
+            let mut headers = Vec::new();
+            if !surface.is_empty() {
+                headers.push(("x-keel-surface".to_string(), surface.clone()));
+            }
+            let req = Request {
+                method: method.clone(),
+                path,
+                query,
+                headers,
+                body: body.as_bytes().to_vec(),
+            };
+            route_unix(&req, shared)
+        }
     }
-    let req = Request {
-        method: request.method.clone(),
-        path,
-        query,
-        headers,
-        body: request.body.as_bytes().to_vec(),
-    };
-    route_unix(&req, shared)
 }
 
 fn route_unix(req: &Request, shared: &Arc<Shared>) -> Response {
@@ -6836,7 +6871,14 @@ fn board_json_response(shared: &Shared) -> Response {
 
 fn card_json_response(shared: &Shared, path: &str) -> Response {
     let id = &path["/v1/cards/".len()..];
-    if id.is_empty() || id.contains('/') || !render::safe_id(id) {
+    if id.is_empty() || id.contains('/') {
+        return missing(id);
+    }
+    card_id_json_response(shared, id)
+}
+
+fn card_id_json_response(shared: &Shared, id: &str) -> Response {
+    if !render::safe_id(id) {
         return missing(id);
     }
     match card_frame(shared, id) {
@@ -6858,11 +6900,15 @@ fn review_json_response(shared: &Shared, path: &str) -> Response {
     let Some(job_id) = parts.next() else {
         return missing(path);
     };
-    if parts.next().is_some()
-        || !render::safe_id(item_id)
-        || !render::safe_id(job_id)
-    {
+    if parts.next().is_some() || item_id.is_empty() || job_id.is_empty() {
         return missing(path);
+    }
+    review_ids_json_response(shared, item_id, job_id)
+}
+
+fn review_ids_json_response(shared: &Shared, item_id: &str, job_id: &str) -> Response {
+    if !render::safe_id(item_id) || !render::safe_id(job_id) {
+        return missing(item_id);
     }
     match review_frame(shared, item_id, job_id) {
         Ok(keel_wire::Response::Review(snap)) => match serde_json::to_value(snap) {
@@ -13000,6 +13046,62 @@ mod tests {
             }
         }
         found
+    }
+
+    fn typed_admin(cfg: &Config, request: keel_wire::AdminRequest) -> keel_wire::AdminResponse {
+        let mut stream = UnixStream::connect(&cfg.socket_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        keel_wire::write_message(&mut stream, keel_wire::TAG_ADMIN, 1, &request).unwrap();
+        let (_header, reply): (keel_wire::Header, keel_wire::AdminResponse) =
+            keel_wire::read_message(&mut stream, None).unwrap();
+        reply
+    }
+
+    #[test]
+    fn typed_admin_frames_reach_the_hot_read_routes() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, running) = boot_at(&_rm.0).unwrap();
+        let created = post_item(&cfg, "Typed card", "body");
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let status = typed_admin(&cfg, keel_wire::AdminRequest::Status);
+        assert_eq!(status.status, 200, "{}", status.body);
+        assert!(status.body.contains("counts"), "{}", status.body);
+
+        let list = typed_admin(
+            &cfg,
+            keel_wire::AdminRequest::List {
+                state: Some("inbox".into()),
+            },
+        );
+        assert_eq!(list.status, 200, "{}", list.body);
+        assert!(list.body.contains("Typed card"), "{}", list.body);
+
+        let card = typed_admin(&cfg, keel_wire::AdminRequest::Card { id: id.clone() });
+        assert_eq!(card.status, 200, "{}", card.body);
+        assert!(card.body.contains("Typed card"), "{}", card.body);
+
+        let queue = typed_admin(
+            &cfg,
+            keel_wire::AdminRequest::Queue {
+                name: "plan-review".into(),
+            },
+        );
+        assert_eq!(queue.status, 200, "{}", queue.body);
+
+        let bad = typed_admin(
+            &cfg,
+            keel_wire::AdminRequest::Card {
+                id: "../escape".into(),
+            },
+        );
+        assert_eq!(bad.status, 404);
+        drop(running);
     }
 
     #[test]
