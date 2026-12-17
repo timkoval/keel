@@ -434,6 +434,13 @@ fn draw(frame: &mut Frame, app: &mut App) {
             }
         }
         if let Some(chat) = app.chat.as_mut() {
+            chat.set_card_choices(
+                app.cache
+                    .items
+                    .iter()
+                    .map(|item| (item.id.clone(), item.title.clone()))
+                    .collect(),
+            );
             chat.poll();
             if let Some((_, effect)) = chat.take_decision() {
                 app.pending_effect = Some(effect);
@@ -3553,6 +3560,7 @@ mod tests {
             chat_bridge: None,
             chat_adapter: "claude".into(),
             orchestrator_calendar: false,
+            chat_skills: Vec::new(),
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");

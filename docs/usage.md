@@ -350,6 +350,8 @@ A second profile is a second daemon and a second database, not a filter on this 
 
 The board's `f` filter cycles `all`, `needs you`, `plan review`, and `feedback`. `needs you` lists decisions and blockers: conflicts, questions, permits, plan approvals, ops dry runs, ready jobs, feedback, and queued manual work.
 
+In chat, typing `@` opens card suggestions from the current board; Up/Down and Tab or Enter complete the `@k_id`. `[orchestrator] skills = "ops-systems,pr-playbook"` appends those `config_dir/skills/<name>/SKILL.md` files (or bundled copies) to the chat system prompt.
+
 The orchestrator cannot change a card directly. A `propose_*` call creates a pending action in the TUI and waits for a decision. Queued proposals are shown one at a time. Standard proposals confirm with `y`; strong proposals (`apply`, `drop`, `resolve PR`, `merge`, `send`, `discard`, calendar delete) require typing `CONFIRM` then `Ctrl-S`. `Esc` or `n` declines. Accepted actions execute through the same wire verbs as the board and appear in the normal event log.
 
 `keel run` without `--adapter` uses the card's worker. `--adapter fake` does not call a model.

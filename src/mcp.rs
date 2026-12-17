@@ -1869,6 +1869,7 @@ mod tests {
             chat_bridge: None,
             chat_adapter: "claude".into(),
             orchestrator_calendar: false,
+            chat_skills: Vec::new(),
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

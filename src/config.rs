@@ -77,6 +77,8 @@ pub struct Config {
     pub chat_adapter: String,
     /// Let the orchestrator read personal calendar entries.
     pub orchestrator_calendar: bool,
+    /// Skill names whose `SKILL.md` is appended to the chat system prompt.
+    pub chat_skills: Vec<String>,
 }
 
 pub(crate) fn default_chat_bridge(runtime_dir: &Path) -> PathBuf {
@@ -202,6 +204,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut pr_skills = BTreeMap::new();
     let mut chat_adapter = "claude".to_string();
     let mut orchestrator_calendar = false;
+    let mut chat_skills: Vec<String> = Vec::new();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -235,7 +238,7 @@ fn resolve(spec: Spec) -> Result<Config> {
                 pr_skill = parsed.pr_skill;
                 pr_skills = parsed.pr_skills;
                 for key in parsed.orchestrator.keys() {
-                    if key != "adapter" && key != "calendar_read" {
+                    if key != "adapter" && key != "calendar_read" && key != "skills" {
                         return Err(Error::Invalid(format!("unknown orchestrator.{key}")));
                     }
                 }
@@ -253,6 +256,26 @@ fn resolve(spec: Spec) -> Result<Config> {
                             ))
                         }
                     };
+                }
+                if let Some(value) = parsed.orchestrator.get("skills") {
+                    chat_skills = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| {
+                            if name.len() > 64
+                                || !name
+                                    .chars()
+                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                            {
+                                Err(Error::Invalid(format!(
+                                    "orchestrator skills name {name:?} is not valid"
+                                )))
+                            } else {
+                                Ok(name.to_string())
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                 }
                 teams_raw = parsed.teams;
             }
@@ -321,6 +344,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         chat_bridge,
         chat_adapter,
         orchestrator_calendar,
+        chat_skills,
     })
 }
 
@@ -818,6 +842,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         chat_bridge: None,
         chat_adapter: "claude".into(),
         orchestrator_calendar: false,
+        chat_skills: Vec::new(),
     }
 }
 
