@@ -19,8 +19,34 @@ use crate::http;
 
 pub fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help" | "help") => {
+            println!("{}", usage());
+            return Ok(());
+        }
+        Some("-V" | "--version" | "version") => {
+            print_version();
+            return Ok(());
+        }
+        _ => {}
+    }
     let config = config::load()?;
     dispatch(&config, &args)
+}
+
+fn print_version() {
+    let sha = option_env!("KEEL_GIT_SHA").unwrap_or("");
+    let sha = if sha.is_empty() {
+        String::new()
+    } else {
+        format!(" ({sha})")
+    };
+    println!(
+        "keel {}{sha} (wire v{}, schema v{})",
+        env!("CARGO_PKG_VERSION"),
+        keel_wire::VERSION,
+        db::USER_VERSION
+    );
 }
 
 pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
@@ -34,18 +60,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("-V" | "--version" | "version") => {
-            let sha = option_env!("KEEL_GIT_SHA").unwrap_or("");
-            let sha = if sha.is_empty() {
-                String::new()
-            } else {
-                format!(" ({sha})")
-            };
-            println!(
-                "keel {}{sha} (wire v{}, schema v{})",
-                env!("CARGO_PKG_VERSION"),
-                keel_wire::VERSION,
-                db::USER_VERSION
-            );
+            print_version();
             Ok(())
         }
         Some("serve") => {
@@ -1637,6 +1652,11 @@ fn restore_cmd(config: &Config, args: &[String]) -> Result<()> {
                 let value = args
                     .get(index)
                     .ok_or_else(|| Error::Invalid("missing value for --from".into()))?;
+                if value == "--yes" || value.starts_with("--") {
+                    return Err(Error::Invalid(format!(
+                        "missing value for --from (got {value})"
+                    )));
+                }
                 from = Some(std::path::PathBuf::from(value));
             }
             "--yes" => yes = true,
@@ -1644,7 +1664,9 @@ fn restore_cmd(config: &Config, args: &[String]) -> Result<()> {
         }
         index += 1;
     }
-    let source = from.unwrap_or_else(|| config.db_path.with_file_name("keel.db.bak"));
+    let source = from
+        .clone()
+        .unwrap_or_else(|| config.db_path.with_file_name("keel.db.bak"));
     if !yes {
         return Err(Error::Invalid(format!(
             "restore rewrites {} from {}; stop keel.service and rerun with --yes",
@@ -1652,7 +1674,7 @@ fn restore_cmd(config: &Config, args: &[String]) -> Result<()> {
             source.display()
         )));
     }
-    let summary = crate::doctor::restore_from_backup(config, Some(&source))?;
+    let summary = crate::doctor::restore_from_backup(config, from.as_deref())?;
     println!("{summary}");
     Ok(())
 }
@@ -1661,7 +1683,7 @@ fn retry_needs_cmd(config: &Config, args: &[String]) -> Result<()> {
     if args.len() != 1 {
         return Err(Error::Invalid("usage: keel retry-needs ID".into()));
     }
-    let path = format!("/v1/items/{}/retry-needs", url_encode(&args[0]));
+    let path = item_action_path(config, &args[0], "retry-needs")?;
     let retried = daemon_json(config, "POST", &path, Some(b"{}".to_vec()))?;
     println!(
         "{} {}",
@@ -2282,6 +2304,66 @@ mod tests {
     use crate::daemon::{boot_at, scratch_dir, Rm};
     use crate::db::open;
     use rusqlite::params;
+
+    #[test]
+    fn admin_request_maps_typed_read_paths_and_falls_back_to_route() {
+        use keel_wire::AdminRequest;
+        let list = admin_request("cli", "GET", "/v1/items?state=inbox", None);
+        assert_eq!(list, AdminRequest::List { state: Some("inbox".into()) });
+        let review = admin_request("cli", "GET", "/v1/reviews/k_1/j_2", None);
+        assert_eq!(
+            review,
+            AdminRequest::Review {
+                item_id: "k_1".into(),
+                job_id: "j_2".into()
+            }
+        );
+        let calendar = admin_request("cli", "GET", "/v1/calendar?from=2026-01-01&to=2026-01-02", None);
+        assert_eq!(
+            calendar,
+            AdminRequest::Calendar {
+                from: "2026-01-01".into(),
+                to: "2026-01-02".into()
+            }
+        );
+        let fallback = admin_request("cli", "POST", "/v1/items/k_1/approve", Some(b"{}"));
+        assert!(matches!(fallback, AdminRequest::Route { .. }));
+    }
+
+    #[test]
+    fn restore_flag_parsing_and_retry_needs_prefix_resolution() {
+        let root = scratch_dir();
+        let _rm = Rm(root.clone());
+        let (cfg, running) = boot_at(&root).unwrap();
+        let err = dispatch(&cfg, &["restore".into(), "--from".into(), "--yes".into()]).unwrap_err();
+        assert!(err.to_string().contains("missing value for --from"), "{err}");
+        let id = create_ops_item(&cfg);
+        let prefix = &id[..id.len() - 2];
+        dispatch(&cfg, &["retry-needs".into(), prefix.into()]).unwrap_or_else(|err| {
+            // The item has no needs yet, so the daemon conflict is fine; ensure it resolved the prefix.
+            assert!(err.to_string().contains("needs"), "{err}");
+        });
+        drop(running);
+    }
+
+    fn create_ops_item(cfg: &Config) -> String {
+        dispatch(
+            cfg,
+            &[
+                "add".into(),
+                "--kind".into(),
+                "ops".into(),
+                "Run a manual step".into(),
+            ],
+        )
+        .unwrap();
+        open(&cfg.db_path)
+            .unwrap()
+            .query_row("SELECT id FROM items ORDER BY created_at DESC LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
 
     #[test]
     fn commands_talk_to_the_socket() {

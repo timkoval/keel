@@ -39,7 +39,7 @@ renders a `NEEDS YOU` block with the command and check, `approve` stays hidden
 while needs remain, and `R` or `keel retry-needs ID` returns the card to
 `preparing`/`applying` with no note. This is for longer waits that should not
 hold a worker session. `needs` is cleared on retry; the next result decides
-whether the step is done. Wire version 5 adds `RetryNeeds`.
+whether the step is done. `retry_needs` clears the stored prepare/apply result document and wire version 5 adds `RetryNeeds`.
 
 ## Consequences
 
@@ -47,7 +47,7 @@ whether the step is done. Wire version 5 adds `RetryNeeds`.
   permit row (Grok); the same session resumes with no re-plan and no typed
   note.
 - A long wait still holds the session/lease until answered; a durable
-  "needs you" step is intentionally a later feature.
+  "needs you" step lets it do the wait without holding a worker session.
 - The prompt text is part of the prepare/apply contract and is covered by
   prompt tests.
 

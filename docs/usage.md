@@ -4,11 +4,12 @@ Keel is the local queue from an inbox item to a merge on this machine. You add a
 
 The daemon starts with `keel serve`, and a command such as `keel status` starts it when the socket is missing. On this machine it is already running as the user service `keel.service`.
 
-Commands talk to the Unix socket. They do not open the database. The pages are the board, the queues, and each item's card and plan. Those pages are read-only except the forms on the board and the card.
+Commands talk to the Unix socket. The `keel restore` command is the one offline exception: it opens the database file directly while `keel.service` is stopped. The pages are the board, the queues, and each item's card and plan. Those pages are read-only except the forms on the board and the card.
 
 ## See the queue
 
 ```
+keel --version
 keel status
 keel inbox
 keel list
@@ -18,7 +19,7 @@ keel url --board
 keel open --board
 ```
 
-`keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel --version` prints the package version, git SHA when built from a checkout, wire version, and schema version. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port. Serve forwards the whole port, so the only writes on it are the board's comment, approve, apply, reject, inbox, and reply forms.
+`keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel --version` prints the package version, git SHA when built from a checkout, wire version, and schema version. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port. Serve forwards the whole port, so the only writes on it are the board's own forms (inbox, comment, approve, apply, reject, retry-needs, message, answer, drop, repo, resolve-pr, and job accept/fix/return).
 
 `keel tui` is the board in the terminal. The list is on the left and the card is on the right. It uses the same socket as the other commands. It does not open the database, and it does not open a browser. The web board is still there.
 
@@ -29,7 +30,7 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `j` / `k` or arrows | Move in the list, or scroll the card |
 | `<` / `>` | Narrow or widen the list. On the list, left and right do the same |
 | Enter, `o`, or Tab | Open the card in the right pane |
-| `f` | Cycle the list: all, plan review, feedback. Feedback also lists a card waiting for approval |
+| `f` | Cycle the list: all, needs you, plan review, feedback. Feedback also lists a card waiting for approval |
 | `/` | Search titles. The list narrows as you type. Enter keeps the search, Esc clears it |
 | `i` | File a card |
 | `r` | Refresh, or reconnect when the daemon was unreachable |
@@ -43,6 +44,7 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `s` | Send the draft under the cursor |
 | `D` | Discard the draft under the cursor. It asks first |
 | `C` | Resolve a pull-request conflict. It asks first because it can push |
+| `R` | Retry a card's waiting needs step. It asks first |
 | `Ctrl-D` / `Ctrl-U` | Scroll down or up inside a tall card section |
 | `PgUp` / `PgDn` | Page through a card section |
 | `m`, then `y` or Enter | Merge locally. This key does not push. The daemon still opens the pull request |
@@ -87,7 +89,7 @@ keel cal unlink c_... k_...
 keel cal rm c_...
 ```
 
-`--time` and `--end` are `HH:MM`; an entry with no time is all-day. `--meta` is a JSON object for every kind. Releases use `version`, `repo`, and `status`; the TUI renders those keys and preserves any others. Calendar mutations stay on the Unix socket; they are not on the HTML board, in Teams, or in `keel mcp`.
+`--time` and `--end` are `HH:MM`; an entry with no time is all-day. `--meta` is a JSON object for every kind. Releases use `version`, `repo`, and `status`; the TUI renders those keys and preserves any others. Calendar mutations stay on the Unix socket; they are not on the HTML board, in Teams, or in worker `keel mcp`. The orchestrator MCP can read calendar entries only when `[orchestrator] calendar_read = true`; its write tools remain TUI-confirmed proposals.
 
 ## Add an item
 
@@ -216,7 +218,9 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 `keel drop ID` leaves the queue. The card has the same control under the description. The field has to be `drop`, or `drop force` while an agent is holding the card. Any other word leaves the card where it is. `--force` is required while an agent is holding the item, and it stops a Keel-spawned process group. It does not signal an external claim.
 
-`keel reopen ID` returns a done ops item to `preparing`. A prepare or apply result may carry `needs: [{label, command, check}]`. The card shows a `NEEDS YOU` block and keeps approve hidden until the step is done; `R` on the card, or `keel retry-needs ID`, returns the card to `preparing`/`applying` with no typed note. The next result decides whether the step is clear. The daemon then starts prepare, the same way a rejected dry run does. It does not apply the change. A prepare result may include `messages`. When that field is set, it replaces the card's unsent agent drafts. Leaving it out keeps them. A person sends each draft.
+`keel reopen ID` returns a done ops item to `preparing`.
+
+A prepare or apply result may carry `needs: [{label, command, check}]`. While the item is `awaiting_approval`, the card shows a `NEEDS YOU` block with the command and keeps approve hidden until the step is done. `R` on the card, `keel retry-needs ID`, the board `done, retry` button, or the chat proposal returns the card to `preparing` or `applying` with no typed note. The daemon starts a new prepare or apply run for that role; the next result decides whether the step is clear. A prepare result may include `messages`. When that field is set, it replaces the card's unsent agent drafts. Leaving it out keeps them. A person sends each draft.
 
 `keel release ID` drops a claim you no longer want. A plan or revise worktree is removed. An implement worktree stays, so the next implement run reuses it.
 
@@ -332,7 +336,7 @@ keel doctor
 
 Doctor reports the schema version, whether the HTML matches its JSON, backup state, leftover worktrees, lease mismatches, and whether a recorded merge still matches the target branch. It does not move git. The only rewrite it does is to rebuild a missing current plan or review page from the JSON already stored.
 
-`keel restore [--from PATH] --yes` restores the live database from `keel.db.bak` (or `PATH`). Stop `keel.service` first: restore refuses while the daemon holds the lock. The current `keel.db` and its `-wal`/`-shm` files are moved aside as `keel.db.pre-restore-<timestamp>*`; the source is checked with `quick_check`, schema compatibility, and an `items` table check, copied atomically, migrated, and checked again. A failure puts the previous files back.
+`keel restore [--from PATH] --yes` restores the live database from `keel.db.bak` (or `PATH`). Stop `keel.service` first: restore refuses while the daemon holds the lock. Restore stages a copy of the source including WAL sidecars, validates `quick_check`, schema compatibility, required tables, and migration before touching live files, then moves the current `keel.db` and its `-wal`/`-shm` aside as `keel.db.pre-restore-<timestamp>*` and swaps the prepared file in atomically. A failure restores the previous files and reports rollback errors. Generated HTML and published copies from the older state are not removed; run `keel doctor` after restore.
 
 The database for the default profile is `$XDG_DATA_HOME/keel/default/keel.db` (`~/.local/share/keel/default/keel.db` when `XDG_DATA_HOME` is unset). The socket is `$XDG_RUNTIME_DIR/keel/default/keel.sock`. Logs, prompts, diffs, and results stay in that data directory.
 
@@ -348,11 +352,11 @@ A second profile is a second daemon and a second database, not a filter on this 
 
 `keel mcp` is a stdio proxy to the same socket. It can add, list, claim, and submit. It cannot approve, accept, merge, drop, or permit. A session Keel did not spawn uses the claim and submit steps above.
 
-`keel mcp --mode orchestrator` is the orchestrator bridge for the TUI chat. It exposes `keel_board`, `keel_card`, `keel_find`, and `keel_review`, plus `propose_*` tools for writes. With `[orchestrator] calendar_read = true`, it also exposes read-only `keel_calendar_list` and `keel_calendar_show`; calendar reads are off by default. The TUI chat view (`g` from the board or calendar) launches Claude by default, or Grok when `[orchestrator] adapter = "grok"` is set. Claude runs with write/shell tools disallowed; Grok uses single-turn `--resume` sessions with the project-scoped orchestrator MCP server. Both stream into the transcript pane. `i` types a prompt, `Ctrl-S` sends, `j`/`k` scrolls, `V` returns to the board, and `?` shows help. The chat transcript is stored at `<data_dir>/chat/transcript.jsonl`, and the session id at `<data_dir>/chat/session` so the next start resumes it. The status line shows the last turn's cost/token usage when available.
+`keel mcp --mode orchestrator` is the orchestrator bridge for the TUI chat. It exposes `keel_board`, `keel_card`, `keel_find`, and `keel_review`, plus `propose_*` tools for writes. With `[orchestrator] calendar_read = true`, it also exposes read-only `keel_calendar_list` and `keel_calendar_show`; calendar reads are off by default. The TUI chat view (`g` from the board or calendar) launches Claude by default, or Grok when `[orchestrator] adapter = "grok"` is set. Claude runs with write/shell tools disallowed; Grok uses single-turn `--resume` sessions with an isolated `GROK_HOME` and the Keel orchestrator MCP server. Both stream into the transcript pane. `i` types a prompt, `Ctrl-S` sends, `j`/`k` scrolls, `V` returns to the board, and `?` shows help. The chat transcript is stored at `<data_dir>/chat/transcript.jsonl`, and each backend keeps its own session id at `<data_dir>/chat/session-claude` or `session-grok` so the next start resumes it. A corrupt or expired session id is discarded and a fresh session starts. Grok runs with an isolated `GROK_HOME` under the data directory, the Keel MCP server, and only the `search_tool`/`use_tool` MCP meta-tools available. The status line shows the last turn's cost/token usage when available.
 
-The board's `f` filter cycles `all`, `needs you`, `plan review`, and `feedback`. `needs you` lists decisions and blockers: conflicts, questions, permits, plan approvals, ops dry runs, ready jobs, feedback, and queued manual work.
+The board's `f` filter cycles `all`, `needs you`, `plan review`, and `feedback`. `needs you` lists decisions and blockers: conflicts, questions, permits, plan approvals, op approvals, revision requests, ready jobs, feedback, and queued manual work.
 
-In chat, typing `@` opens card suggestions from the current board; Up/Down and Tab or Enter complete the `@k_id`. `[orchestrator] skills = "ops-systems,pr-playbook"` appends those `config_dir/skills/<name>/SKILL.md` files (or bundled copies) to the chat system prompt.
+In chat, typing `@` opens card suggestions from the current board; Up/Down and Tab or Enter complete the `@k_id`. `[orchestrator] skills = "board-file,teams-intake"` appends those `config_dir/skills/<name>/SKILL.md` files (or bundled copies) to the chat system prompt. A missing or unreadable skill fails chat startup with an error; total appended skill text is capped at 64 KiB.
 
 The orchestrator cannot change a card directly. A `propose_*` call creates a pending action in the TUI and waits for a decision. Queued proposals are shown one at a time. Standard proposals confirm with `y`; strong proposals (`apply`, `drop`, `resolve PR`, `merge`, `send`, `discard`, calendar delete) require typing `CONFIRM` then `Ctrl-S`. `Esc` or `n` declines. Accepted actions execute through the same wire verbs as the board and appear in the normal event log.
 

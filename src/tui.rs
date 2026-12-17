@@ -290,7 +290,7 @@ struct App {
     chat_error: Option<String>,
     config: Option<Config>,
     pending_effect: Option<Effect>,
-    rpc_busy: bool,
+    pending_rpc: usize,
 }
 
 const LIST_WIDTH: u16 = 36;
@@ -305,8 +305,8 @@ pub fn run(config: &Config) -> Result<()> {
     let mut app = App::new();
     app.config = Some(config.clone());
     let worker = RpcWorker::spawn(config.clone());
-    app.rpc_busy = true;
-    worker.send(RpcCmd::Reload { card_id: None });
+    app.pending_rpc = 1;
+    worker.send(RpcCmd::Reload);
     let mut terminal = ratatui::try_init().map_err(Error::Io)?;
     let result = event_loop(config, &mut terminal, &mut app, &worker);
     ratatui::restore();
@@ -345,14 +345,16 @@ fn event_loop(
             }
             continue;
         }
-        if Instant::now() >= next_poll && app.mode_allows_poll() && !app.rpc_busy {
-            worker.send(RpcCmd::Reload {
-                card_id: stale_open_card(app),
-            });
-            app.rpc_busy = true;
+        if Instant::now() >= next_poll && app.mode_allows_poll() && app.pending_rpc == 0 {
+            send_reload(app, worker);
             next_poll = Instant::now() + POLL;
         }
     }
+}
+
+fn send_reload(app: &mut App, worker: &RpcWorker) {
+    worker.send(RpcCmd::Reload);
+    app.pending_rpc += 1;
 }
 
 fn enqueue_effects(app: &mut App, worker: &RpcWorker, effects: Vec<Effect>) -> bool {
@@ -361,10 +363,7 @@ fn enqueue_effects(app: &mut App, worker: &RpcWorker, effects: Vec<Effect>) -> b
             return true;
         }
         if matches!(effect, Effect::Refresh) {
-            worker.send(RpcCmd::Reload {
-                card_id: stale_open_card(app),
-            });
-            app.rpc_busy = true;
+            send_reload(app, worker);
             continue;
         }
         let Some(request) = effect_request(&effect) else {
@@ -380,7 +379,7 @@ fn enqueue_effects(app: &mut App, worker: &RpcWorker, effects: Vec<Effect>) -> b
             request,
             timeout: effect_timeout(&effect),
         });
-        app.rpc_busy = true;
+        app.pending_rpc += 1;
     }
     false
 }
@@ -391,7 +390,16 @@ fn drain_rpc(app: &mut App, worker: &RpcWorker) {
             RpcEvent::Frame(Ok(response)) => {
                 let done = matches!(response, keel_wire::Response::Done { .. });
                 match response {
-                    keel_wire::Response::Board(board) => apply_board(app, board),
+                    keel_wire::Response::Board(board) => {
+                        apply_board(app, board);
+                        if let Some(id) = stale_open_card(app) {
+                            worker.send(RpcCmd::Request {
+                                request: keel_wire::Request::Card { id },
+                                timeout: Duration::from_secs(5),
+                            });
+                            app.pending_rpc += 1;
+                        }
+                    }
                     keel_wire::Response::Card(_) => {
                         apply_frame(app, response);
                     }
@@ -407,10 +415,7 @@ fn drain_rpc(app: &mut App, worker: &RpcWorker) {
                         let extra = app.calendar.reload_effect();
                         let _ = enqueue_effects(app, worker, extra);
                     } else {
-                        worker.send(RpcCmd::Reload {
-                            card_id: stale_open_card(app),
-                        });
-                        app.rpc_busy = true;
+                        send_reload(app, worker);
                     }
                 }
             }
@@ -418,7 +423,7 @@ fn drain_rpc(app: &mut App, worker: &RpcWorker) {
                 app.message = one_line(&err);
             }
             RpcEvent::Idle => {
-                app.rpc_busy = false;
+                app.pending_rpc = app.pending_rpc.saturating_sub(1);
             }
         }
     }
@@ -1348,7 +1353,7 @@ fn rest_lines(card: &keel_wire::CardSnap) -> Vec<Line<'static>> {
         }
         lines.extend(md::render(note));
     }
-    if !card.needs.is_empty() {
+    if card.state == "awaiting_approval" && !card.needs.is_empty() {
         if !lines.is_empty() {
             lines.push(Line::from(""));
         }
@@ -1567,7 +1572,7 @@ list
   enter   open the card in the pane
   i       file a card
   /       search titles. enter keeps it, esc clears it
-  f       all / plan review / feedback. feedback includes approval
+  f       all / needs you / plan review / feedback
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
@@ -1595,6 +1600,7 @@ card
   D       discard the draft under the cursor (asks first)
   c       new message, when the card has a recipient
   C       resolve a pull-request conflict (asks first; this can push)
+  R       retry a waiting needs step (asks first)
   p P     older plan / current plan
   space   toggle a question option
   ctrl-s  send the answer, or the text you are typing
@@ -1704,12 +1710,14 @@ fn title_matches(title: &str, needle: &str) -> bool {
 
 fn needs_you(item: &keel_wire::BoardRow) -> bool {
     render::attention_rank(row_facts(item)) <= 4
+        || item.state == "revision_requested"
         || item.jobs.iter().any(|job| {
             job.can_accept
                 || job.can_fix
                 || job.can_return
                 || job.state == "feedback_pending"
                 || job.state == "awaiting_accept"
+                || (job.kind == "manual" && job.state == "queued")
         })
 }
 
@@ -1909,7 +1917,7 @@ impl App {
             chat_error: None,
             config: None,
             pending_effect: None,
-            rpc_busy: false,
+            pending_rpc: 0,
         }
     }
 
@@ -2738,7 +2746,7 @@ impl App {
         let Some(card) = self.card.as_ref() else {
             return vec![];
         };
-        if card.needs.is_empty() {
+        if card.state != "awaiting_approval" || card.needs.is_empty() {
             self.message = "no needs step on this card".into();
             return vec![];
         }
@@ -3130,7 +3138,7 @@ struct Session {
 }
 
 enum RpcCmd {
-    Reload { card_id: Option<String> },
+    Reload,
     Request {
         request: keel_wire::Request,
         timeout: Duration,
@@ -3160,11 +3168,11 @@ impl RpcWorker {
                         session = Session::open(&config).ok();
                     }
                     match command {
-                        RpcCmd::Reload { card_id } => {
+                        RpcCmd::Reload => {
                             let mut broken = false;
                             let result = match session.as_mut() {
                                 Some(live) => {
-                                    let result = reload_requests(live, card_id);
+                                    let result = reload_requests(live);
                                     broken = live.broken;
                                     result
                                 }
@@ -3225,23 +3233,12 @@ impl RpcWorker {
     }
 }
 
-fn reload_requests(
-    session: &mut Session,
-    card_id: Option<String>,
-) -> Result<Vec<keel_wire::Response>> {
+fn reload_requests(session: &mut Session) -> Result<Vec<keel_wire::Response>> {
     let response = session.call(&keel_wire::Request::Board, Duration::from_secs(5))?;
     let keel_wire::Response::Board(board) = response else {
         return Err(Error::Invalid("board frame was not a board".into()));
     };
-    let mut frames = vec![keel_wire::Response::Board(board)];
-    if let Some(id) = card_id {
-        let response = session.call(&keel_wire::Request::Card { id }, Duration::from_secs(5))?;
-        let keel_wire::Response::Card(_) = &response else {
-            return Err(Error::Invalid("card frame was not a card".into()));
-        };
-        frames.push(response);
-    }
-    Ok(frames)
+    Ok(vec![keel_wire::Response::Board(board)])
 }
 
 impl Session {
@@ -3571,7 +3568,7 @@ mod tests {
         let _rm = crate::daemon::Rm(crate::daemon::scratch_dir());
         let (cfg, running) = crate::daemon::boot_at(&_rm.0).unwrap();
         let worker = RpcWorker::spawn(cfg);
-        worker.send(RpcCmd::Reload { card_id: None });
+        worker.send(RpcCmd::Reload);
         let mut saw_board = false;
         let mut saw_idle = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -3986,6 +3983,55 @@ mod tests {
         assert_eq!(app.help_scroll, 1);
         app.on_key(Key::PageDown);
         assert_eq!(app.help_scroll, 11);
+    }
+
+    #[test]
+    fn needs_you_includes_revision_requests_and_queued_manual_jobs() {
+        let revision = sample_board_row("k_rev", "revision_requested");
+        let manual = sample_board_row("k_manual", "awaiting_implementation");
+        let mut manual = manual;
+        manual.jobs = vec![keel_wire::JobRow {
+            id: "j_manual".into(),
+            title: "manual".into(),
+            state: "queued".into(),
+            kind: "manual".into(),
+            parent_id: None,
+            container: false,
+            outcome: None,
+            failure: None,
+            can_accept: false,
+            can_fix: false,
+            can_return: false,
+            has_review: false,
+        }];
+        let internal = sample_board_row("k_work", "implementing");
+        let cache = BoardCache {
+            items: vec![revision, manual, internal],
+            permits: Vec::new(),
+            plan_review: Vec::new(),
+            feedback: Vec::new(),
+        };
+        let rows = visible_rows(&cache, Filter::NeedsYou, "");
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert!(ids.contains(&"k_rev"), "{ids:?}");
+        assert!(ids.contains(&"k_manual"), "{ids:?}");
+        assert_eq!(ids.len(), 2, "{ids:?}");
+    }
+
+    #[test]
+    fn stale_needs_on_a_dropped_card_hide_in_the_tui() {
+        let mut card = sample_card("k_drop", "dropped");
+        card.needs = vec![keel_wire::NeedsStep {
+            label: "log in".into(),
+            command: "cms auth login".into(),
+            check: String::new(),
+        }];
+        assert!(!rest_lines(&card).iter().any(|line| line_text(line).contains("NEEDS YOU")));
+        let mut app = app(vec![item("k_drop", "dropped")]);
+        app.focus = Focus::Card;
+        app.card = Some(card);
+        assert!(app.on_key(Key::Char('R')).is_empty());
+        assert!(matches!(app.mode, Mode::Normal));
     }
 
     #[test]

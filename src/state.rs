@@ -1976,6 +1976,11 @@ pub fn submit_apply(
         }
     };
     let applied = result_bool(&object, "applied")?;
+    if applied && !needs.is_empty() {
+        return Err(Error::Invalid(
+            "applied true cannot carry needs steps".into(),
+        ));
+    }
     let next = if applied && needs.is_empty() {
         ItemState::Done
     } else {
@@ -2972,12 +2977,11 @@ fn result_needs(
         if label.chars().count() > 200 || command.chars().count() > 2000 {
             return Err(Error::Invalid("needs step is too long".into()));
         }
-        let check = entry
-            .get("check")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let check = match entry.get("check") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(text)) => text.trim().to_string(),
+            Some(_) => return Err(Error::Invalid("needs check must be a string".into())),
+        };
         if check.chars().count() > 2000 {
             return Err(Error::Invalid("needs check is too long".into()));
         }
@@ -6796,6 +6800,23 @@ mod tests {
         assert!(approve_change(&mut conn, &id).is_err());
         retry_needs(&mut conn, &id).unwrap();
         assert_eq!(item_state(&mut conn, &id), "applying");
+        let apply = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
+        let err = submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"applied":true,"summary":"done","needs":[{"label":"still","command":"x","check":""}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("applied true"), "{err}");
+        let err = submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"applied":false,"summary":"x","needs":[{"label":"x","command":"x","check":3}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("check must be a string"), "{err}");
     }
 
     #[test]

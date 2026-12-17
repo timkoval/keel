@@ -20,16 +20,16 @@ form posts.
 - Unix-socket clients now speak postcard only. The socket accepts
   `TAG_REQUEST` board/TUI frames and `TAG_ADMIN` admin frames; raw HTTP is
   rejected with a closed connection and a `frame rejected bad magic` log line.
-- `keel-wire` adds `AdminRequest { surface, method, path, body }` and
-  `AdminResponse { status, body }` with `TAG_ADMIN`/`TAG_ADMIN_RESPONSE`.
-  Wire `VERSION` is 4.
+- `keel-wire` adds the `AdminRequest` enum (`Route { surface, method, path,
+  body }` plus typed read variants) and `AdminResponse { status, body }` with
+  `TAG_ADMIN`/`TAG_ADMIN_RESPONSE`. Wire `VERSION` is 6.
 - The CLI, MCP, `ask-hook`, fake heartbeat, and test helpers send admin frames
   with an explicit surface (`cli`, `mcp`, `internal`). The daemon synthesizes
   the internal route request from the frame; there is no `x-keel-surface` HTTP
   header and no HTTP parser on the Unix socket.
 - The existing JSON route handlers, action functions, state machine, guards,
-  and audit events remain behind the admin frame. The admin frame carries the
-  JSON body as a string so route behavior is unchanged in this step.
+  and audit events remain behind the admin frame. `AdminRequest::Route` keeps
+  the old method/path/JSON-body shape for routes that are not typed yet.
 - Hot read routes are typed in `AdminRequest`: `Status`, `Doctor`, `List`,
   `Item`, `Board`, `Card`, `Review`, `Queue`, `Resolve`, `AskTarget`, `Worker`,
   and `Calendar`. The client builds these variants for matching GET paths; the

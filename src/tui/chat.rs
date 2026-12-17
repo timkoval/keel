@@ -1,7 +1,9 @@
 //! Read-only orchestrator chat view.
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 mod worker;
@@ -38,6 +40,7 @@ pub(crate) enum ChatProposalKind {
     Compose { id: String, text: String },
     Answer { kind: String, id: String, picks: Vec<Vec<String>>, others: Vec<String>, notes: String },
     Permit { kind: String, id: String, choice: String },
+    RetryNeeds { id: String },
     CalendarAdd { draft: keel_wire::CalendarDraft },
     CalendarUpdate { id: String, draft: keel_wire::CalendarDraft },
     CalendarDone { id: String, done: bool },
@@ -96,6 +99,7 @@ fn proposal_from_bridge(request: &crate::orchestrator_bridge::BridgeRequest) -> 
                 .to_string(),
         },
         "propose_permit" => ChatProposalKind::Permit { kind: arg("kind")?, id: arg("id")?, choice: arg("choice")? },
+        "propose_retry_needs" => ChatProposalKind::RetryNeeds { id: arg("id")? },
         "propose_calendar_add" => {
             let draft: keel_wire::CalendarDraft = args
                 .and_then(|map| map.get("draft"))
@@ -176,7 +180,8 @@ fn proposal_id(kind: &ChatProposalKind) -> Option<String> {
         | ChatProposalKind::Answer { id, .. }
         | ChatProposalKind::Permit { id, .. }
         | ChatProposalKind::CalendarDone { id, .. }
-        | ChatProposalKind::CalendarDelete { id } => Some(id.clone()),
+        | ChatProposalKind::CalendarDelete { id }
+        | ChatProposalKind::RetryNeeds { id } => Some(id.clone()),
         ChatProposalKind::CalendarUpdate { id, .. } => Some(id.clone()),
         ChatProposalKind::CalendarAdd { .. } => None,
         ChatProposalKind::Accept { item_id, .. }
@@ -208,6 +213,7 @@ fn proposal_summary(kind: &ChatProposalKind) -> (String, &'static str) {
         ChatProposalKind::Compose { id, text } => (format!("compose on {id}: {}", clip(text, 80)), "confirm"),
         ChatProposalKind::Answer { kind, id, .. } => (format!("answer {kind} {id}"), "confirm"),
         ChatProposalKind::Permit { kind, id, choice } => (format!("{choice} permit on {kind} {id}"), "confirm"),
+        ChatProposalKind::RetryNeeds { id } => (format!("retry needs step on {id}"), "confirm"),
         ChatProposalKind::CalendarAdd { draft } => (format!("add calendar entry {}", draft.title), "confirm"),
         ChatProposalKind::CalendarUpdate { id, draft } => {
             (format!("edit calendar entry {id}: {}", draft.title), "confirm")
@@ -248,6 +254,7 @@ fn proposal_effect(kind: &ChatProposalKind) -> Effect {
             id: id.clone(),
             choice: choice.clone(),
         },
+        ChatProposalKind::RetryNeeds { id } => Effect::RetryNeeds { id: id.clone() },
         ChatProposalKind::CalendarAdd { draft } => Effect::CalendarAdd { draft: draft.clone() },
         ChatProposalKind::CalendarUpdate { id, draft } => {
             Effect::CalendarUpdate { id: id.clone(), draft: draft.clone() }
@@ -294,19 +301,19 @@ pub(crate) struct ChatState {
     strong_typing: bool,
     confirm_text: String,
     transcript_path: PathBuf,
-    session_path: PathBuf,
     stats: String,
     card_choices: Vec<(String, String)>,
     suggestions: Vec<(String, String)>,
     suggestion_cursor: usize,
+    follow_tail: bool,
 }
 
 impl ChatState {
     pub(crate) fn new(config: &crate::config::Config) -> Result<Self> {
+        worker::ensure_chat_dir(config)?;
         let worker = ChatWorker::spawn(config)?;
         let chat_dir = worker::chat_dir(config);
         let transcript_path = chat_dir.join("transcript.jsonl");
-        let session_path = worker::session_path(config);
         let mut transcript = load_transcript(&transcript_path);
         if transcript.is_empty() {
             transcript.push(Line::from(Span::styled(
@@ -331,11 +338,11 @@ impl ChatState {
             strong_typing: false,
             confirm_text: String::new(),
             transcript_path,
-            session_path,
             stats: String::new(),
             card_choices: Vec::new(),
             suggestions: Vec::new(),
             suggestion_cursor: 0,
+            follow_tail: true,
         })
     }
 
@@ -372,8 +379,13 @@ impl ChatState {
         let Some((id, _)) = self.suggestions.get(self.suggestion_cursor).cloned() else {
             return false;
         };
-        let head = match self.input.rfind(|ch: char| ch.is_whitespace()) {
-            Some(index) => self.input[..=index].to_string(),
+        let head = match self
+            .input
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+        {
+            Some((index, ch)) => self.input[..index + ch.len_utf8()].to_string(),
             None => String::new(),
         };
         self.input = format!("{head}@{id} ");
@@ -440,10 +452,6 @@ impl ChatState {
         match event {
             ChatEvent::Started { session_id } => {
                 self.status = format!("session {}", short_id(&session_id));
-                if let Some(parent) = self.session_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&self.session_path, &session_id);
             }
             ChatEvent::Delta(text) => self.streaming.push_str(&text),
             ChatEvent::ToolUse(name) => {
@@ -454,7 +462,12 @@ impl ChatState {
                 )));
             }
             ChatEvent::Final(text) => {
-                append_transcript(&self.transcript_path, "assistant", &text);
+                if let Err(err) = append_transcript(&self.transcript_path, "assistant", &text) {
+                    self.transcript.push(Line::from(Span::styled(
+                        format!("error: transcript: {err}"),
+                        Style::default().fg(Color::Red),
+                    )));
+                }
                 if self.streaming.trim().is_empty() && !text.trim().is_empty() {
                     for line in text.lines() {
                         self.transcript.push(Line::from(Span::raw(line.to_string())));
@@ -487,6 +500,12 @@ impl ChatState {
             }
             ChatEvent::Error(text) => {
                 self.flush_stream();
+                if let Err(err) = append_transcript(&self.transcript_path, "error", &text) {
+                    self.transcript.push(Line::from(Span::styled(
+                        format!("error: transcript: {err}"),
+                        Style::default().fg(Color::Red),
+                    )));
+                }
                 self.transcript.push(Line::from(Span::styled(
                     format!("error: {text}"),
                     Style::default().fg(Color::Red),
@@ -564,6 +583,9 @@ impl ChatState {
             match key {
                 Key::Esc => {
                     self.typing = false;
+                    self.input.clear();
+                    self.suggestions.clear();
+                    self.suggestion_cursor = 0;
                     self.status = "ready".into();
                 }
                 Key::Submit => self.submit_input(),
@@ -602,12 +624,26 @@ impl ChatState {
             }
             Key::Char('i') => {
                 self.typing = true;
+                self.suggestions.clear();
+                self.suggestion_cursor = 0;
                 self.status = "i type  ctrl-s send  esc cancel".into();
             }
-            Key::Up | Key::Char('k') => self.scroll = self.scroll.saturating_sub(3),
-            Key::Down | Key::Char('j') => self.scroll = self.scroll.saturating_add(3),
-            Key::PageUp | Key::HalfUp => self.scroll = self.scroll.saturating_sub(12),
-            Key::PageDown | Key::HalfDown => self.scroll = self.scroll.saturating_add(12),
+            Key::Up | Key::Char('k') => {
+                self.follow_tail = false;
+                self.scroll = self.scroll.saturating_sub(3);
+            }
+            Key::Down | Key::Char('j') => {
+                self.scroll = self.scroll.saturating_add(3);
+                self.follow_tail = false;
+            }
+            Key::PageUp | Key::HalfUp => {
+                self.follow_tail = false;
+                self.scroll = self.scroll.saturating_sub(12);
+            }
+            Key::PageDown | Key::HalfDown => {
+                self.scroll = self.scroll.saturating_add(12);
+                self.follow_tail = false;
+            }
             _ => {}
         }
         false
@@ -616,17 +652,25 @@ impl ChatState {
     fn submit_input(&mut self) {
         let text = self.input.trim().to_string();
         self.typing = false;
+        self.suggestions.clear();
+        self.suggestion_cursor = 0;
         if text.is_empty() {
             self.status = "ready".into();
             return;
         }
         self.flush_stream();
-        append_transcript(&self.transcript_path, "user", &text);
+        if let Err(err) = append_transcript(&self.transcript_path, "user", &text) {
+            self.transcript.push(Line::from(Span::styled(
+                format!("error: transcript: {err}"),
+                Style::default().fg(Color::Red),
+            )));
+        }
         self.transcript.push(Line::from(Span::styled(
             format!("you> {text}"),
             Style::default().fg(Color::Cyan),
         )));
         self.input.clear();
+        self.follow_tail = true;
         self.status = "thinking".into();
         self.worker.send(ChatCmd::Turn(text));
     }
@@ -682,7 +726,7 @@ impl ChatState {
             )));
         }
         let max = lines.len().saturating_sub(inner.height as usize) as u16;
-        if self.scroll >= max {
+        if self.follow_tail || self.scroll > max {
             self.scroll = max;
         }
         frame.render_widget(Paragraph::new(lines).scroll((self.scroll, 0)), inner);
@@ -772,11 +816,13 @@ impl ChatState {
             Line::from("  ctrl-s  send"),
             Line::from("  esc     cancel typing"),
             Line::from("  j k     scroll"),
+            Line::from("  @       card suggestions (up/down, tab/enter)"),
             Line::from("  V       back to board"),
             Line::from("  ?       this help"),
             Line::from("  q       quit"),
             Line::from(""),
-            Line::from("@k_<id> mentions a card. Tools: keel_board, keel_card, keel_find, keel_review."),
+            Line::from("Proposals: y accepts, n/Esc declines; strong actions need CONFIRM then ctrl-s."),
+            Line::from("Transcript and session live under <data_dir>/chat."),
         ];
         let width = area.width.min(68);
         let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(4).max(6));
@@ -805,27 +851,50 @@ impl Drop for ChatState {
     }
 }
 
-fn append_transcript(path: &Path, role: &str, text: &str) {
+fn append_transcript(path: &Path, role: &str, text: &str) -> std::io::Result<()> {
     if path.as_os_str().is_empty() {
-        return;
+        return Ok(());
     }
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
-    {
-        let line = serde_json::json!({ "role": role, "text": text });
-        let _ = writeln!(file, "{line}");
-    }
+        .mode(0o600)
+        .open(path)?;
+    let line = serde_json::json!({ "role": role, "text": text });
+    writeln!(file, "{line}")?;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
+const TRANSCRIPT_READ_MAX: u64 = 512 * 1024;
+
 fn load_transcript(path: &Path) -> Vec<Line<'static>> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(mut file) = std::fs::File::open(path) else {
         return Vec::new();
     };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let mut text = String::new();
+    if len > TRANSCRIPT_READ_MAX {
+        let _ = file.seek(SeekFrom::Start(len - TRANSCRIPT_READ_MAX));
+        let mut tail = Vec::new();
+        if file.read_to_end(&mut tail).is_ok() {
+            let start = tail
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            text = String::from_utf8_lossy(&tail[start..]).into_owned();
+        }
+    } else {
+        let mut all = Vec::new();
+        if file.read_to_end(&mut all).is_ok() {
+            text = String::from_utf8_lossy(&all).into_owned();
+        }
+    }
     let mut lines = Vec::new();
     for raw in text.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -843,6 +912,11 @@ fn load_transcript(path: &Path) -> Vec<Line<'static>> {
                 lines.push(Line::from(Span::raw(line.to_string())));
             }
             lines.push(Line::from(""));
+        } else if role == "error" {
+            lines.push(Line::from(Span::styled(
+                format!("error: {text}"),
+                Style::default().fg(Color::Red),
+            )));
         }
     }
     lines
@@ -879,11 +953,11 @@ mod tests {
             strong_typing: false,
             confirm_text: String::new(),
             transcript_path: PathBuf::new(),
-            session_path: PathBuf::new(),
             stats: String::new(),
             card_choices: Vec::new(),
             suggestions: Vec::new(),
             suggestion_cursor: 0,
+            follow_tail: true,
         }
     }
 
@@ -959,6 +1033,19 @@ mod tests {
     }
 
     #[test]
+    fn retry_needs_proposal_maps_to_the_effect() {
+        let proposal = proposal_from_bridge(&BridgeRequest {
+            tool: "propose_retry_needs".into(),
+            args: serde_json::json!({ "id": "k_1" }),
+            card: None,
+        })
+        .unwrap();
+        assert_eq!(proposal.risk, "confirm");
+        let effect = proposal_effect(&proposal.kind);
+        assert!(matches!(effect, Effect::RetryNeeds { id } if id == "k_1"));
+    }
+
+    #[test]
     fn strong_proposals_require_a_typed_confirmation() {
         let mut app = state();
         let proposal = proposal_from_bridge(&BridgeRequest {
@@ -1023,15 +1110,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut app = state();
         app.transcript_path = root.join("transcript.jsonl");
-        app.session_path = root.join("session");
         app.apply_event(ChatEvent::Started {
             session_id: "session-123".into(),
         });
-        assert_eq!(
-            std::fs::read_to_string(&app.session_path).unwrap(),
-            "session-123"
-        );
-        append_transcript(&app.transcript_path, "user", "hello");
+        append_transcript(&app.transcript_path, "user", "hello").unwrap();
         app.apply_event(ChatEvent::Final("world".into()));
         let loaded = load_transcript(&app.transcript_path);
         let text: Vec<String> = loaded
@@ -1052,6 +1134,67 @@ mod tests {
         });
         assert_eq!(app.stats, "$0.010 · in 12 · out 3");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn autocomplete_clears_on_submit_cancel_and_handles_multibyte_space() {
+        let mut app = state();
+        app.set_card_choices(vec![("k_abc".into(), "Pin".into())]);
+        app.on_key(Key::Char('i'));
+        for ch in "ask @k_a".chars() {
+            app.on_key(Key::Char(ch));
+        }
+        assert_eq!(app.suggestions.len(), 1);
+        app.on_key(Key::Esc);
+        assert!(app.suggestions.is_empty());
+        app.on_key(Key::Char('i'));
+        assert!(app.suggestions.is_empty());
+        for ch in "summarize\u{00a0}@k_a".chars() {
+            app.on_key(Key::Char(ch));
+        }
+        assert_eq!(app.suggestions.len(), 1);
+        app.on_key(Key::Tab);
+        assert_eq!(app.input, "summarize\u{00a0}@k_abc ");
+    }
+
+    #[test]
+    fn missing_chat_skill_is_reported() {
+        let root = std::env::temp_dir().join(format!(
+            "keel-chat-missing-skill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = crate::config::Config {
+            profile: "default".into(),
+            port: 7431,
+            data_dir: root.clone(),
+            work_root: root.clone(),
+            runtime_dir: root.clone(),
+            socket_path: root.join("keel.sock"),
+            lock_path: root.join("keel.lock"),
+            db_path: root.join("keel.db"),
+            docs_dir: root.join("docs"),
+            publish_root: root.join("artifacts"),
+            config_dir: root.clone(),
+            intakes: Vec::new(),
+            source_adapters: std::collections::BTreeMap::new(),
+            auto_plan: std::collections::BTreeSet::new(),
+            default_adapter: None,
+            project: None,
+            adapters: std::collections::BTreeMap::new(),
+            teams: None,
+            pr_skill: None,
+            pr_skills: std::collections::BTreeMap::new(),
+            chat_bridge: None,
+            chat_adapter: "claude".into(),
+            orchestrator_calendar: false,
+            chat_skills: vec!["missing-skill".into()],
+        };
+        let err = worker::system_prompt(&config).unwrap_err();
+        assert!(err.to_string().contains("missing-skill"), "{err}");
     }
 
     #[test]
@@ -1111,7 +1254,7 @@ mod tests {
             orchestrator_calendar: false,
             chat_skills: vec!["ops-systems".into()],
         };
-        let prompt = worker::system_prompt(&config);
+        let prompt = worker::system_prompt(&config).unwrap();
         assert!(prompt.contains("# Skill: ops-systems"), "{prompt}");
         assert!(prompt.contains("Use the CMS safely."), "{prompt}");
         let _ = std::fs::remove_dir_all(&root);

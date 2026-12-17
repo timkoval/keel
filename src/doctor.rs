@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection};
 use serde_json::Value;
 
 use crate::config::Config;
@@ -62,6 +62,8 @@ fn write_backup(conn: &Connection, bak: &Path, tmp: &Path) -> Result<()> {
     fs::set_permissions(tmp, perms)?;
     let file = fs::OpenOptions::new().write(true).open(tmp)?;
     file.sync_all()?;
+    let _ = fs::remove_file(suffix_path(bak, "-wal"));
+    let _ = fs::remove_file(suffix_path(bak, "-shm"));
     fs::rename(tmp, bak)?;
     if let Some(parent) = bak.parent() {
         if let Ok(dir) = fs::File::open(parent) {
@@ -91,65 +93,176 @@ pub(crate) fn restore_from_backup(config: &Config, from: Option<&Path>) -> Resul
             ));
         }
     }
-    let source = Connection::open_with_flags(&from, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let check: String = source.pragma_query_value(None, "quick_check", |row| row.get(0))?;
-    if check != "ok" {
-        return Err(Error::Invalid(format!(
-            "restore source quick_check: {check}"
-        )));
-    }
-    let version: i32 = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version > db::USER_VERSION || version < 0 {
-        return Err(Error::Invalid(format!(
-            "restore source schema v{version} is not compatible with this binary (v{})",
-            db::USER_VERSION
-        )));
-    }
-    let has_items: i64 = source.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items'",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_items == 0 {
-        return Err(Error::Invalid(
-            "restore source is not a Keel database".into(),
-        ));
-    }
-    drop(source);
-
+    private_dir(&config.data_dir)?;
     let _lock = crate::daemon::acquire_lock(&config.lock_path).map_err(|err| {
-        Error::Invalid(format!(
-            "{err}; stop keel.service before restoring"
-        ))
+        let text = err.to_string();
+        if text.contains("daemon already running") {
+            Error::Invalid(format!("{text}; stop keel.service before restoring"))
+        } else {
+            err
+        }
     })?;
-    fs::create_dir_all(&config.data_dir)?;
+
+    let stage = config.db_path.with_file_name("keel.db.restore.tmp");
+    let stage_result = prepare_restore_stage(config, &from, &stage);
+    if let Err(err) = stage_result {
+        let _ = fs::remove_file(&stage);
+        return Err(err);
+    }
+
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let aside = config
-        .db_path
-        .with_file_name(format!("keel.db.pre-restore-{stamp}"));
+    let aside = unique_aside(&config.db_path, stamp);
     let mut moved = Vec::new();
+    if let Err(err) = move_live_aside(&config.db_path, &aside, &mut moved) {
+        let rollback = rollback_live(&config.db_path, moved);
+        let _ = fs::remove_file(&stage);
+        return Err(with_rollback_error(err, rollback, &aside));
+    }
+    if let Err(err) = fs::rename(&stage, &config.db_path) {
+        let _ = fs::remove_file(&stage);
+        let rollback = rollback_live(&config.db_path, moved);
+        return Err(with_rollback_error(Error::Io(err), rollback, &aside));
+    }
+    sync_dir(&config.data_dir);
+    let mut summary = format!(
+        "restored {} from {} (schema v{})",
+        config.db_path.display(),
+        from.display(),
+        db::USER_VERSION
+    );
+    if aside.exists() {
+        summary.push_str(&format!("; previous database saved as {}", aside.display()));
+    }
+    Ok(summary)
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+fn unique_aside(db_path: &Path, stamp: u128) -> PathBuf {
+    for attempt in 0..1000u32 {
+        let name = if attempt == 0 {
+            format!("keel.db.pre-restore-{stamp}")
+        } else {
+            format!("keel.db.pre-restore-{stamp}-{attempt}")
+        };
+        let candidate = db_path.with_file_name(name);
+        if !candidate.exists()
+            && !suffix_path(&candidate, "-wal").exists()
+            && !suffix_path(&candidate, "-shm").exists()
+        {
+            return candidate;
+        }
+    }
+    db_path.with_file_name(format!("keel.db.pre-restore-{stamp}-{}", std::process::id()))
+}
+
+fn move_live_aside(db_path: &Path, aside: &Path, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
     for suffix in ["", "-wal", "-shm"] {
-        let live = suffix_path(&config.db_path, suffix);
+        let live = suffix_path(db_path, suffix);
         if live.exists() {
-            let saved = suffix_path(&aside, suffix);
+            let saved = suffix_path(aside, suffix);
             fs::rename(&live, &saved)?;
             moved.push((live, saved));
         }
     }
-    let tmp = config.db_path.with_file_name("keel.db.restore.tmp");
-    let result = (|| -> Result<()> {
-        fs::copy(&from, &tmp)?;
-        let mut perms = fs::metadata(&tmp)?.permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp, perms)?;
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(&tmp) {
-            let _ = file.sync_all();
+    Ok(())
+}
+
+fn rollback_live(db_path: &Path, moved: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let mut failures = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        if let Err(err) = fs::remove_file(suffix_path(db_path, suffix)) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                failures.push(format!("remove {}: {err}", suffix_path(db_path, suffix).display()));
+            }
         }
-        fs::rename(&tmp, &config.db_path)?;
-        let conn = db::open_for_restore(&config.db_path)?;
+    }
+    for (live, saved) in moved.into_iter().rev() {
+        if let Err(err) = fs::rename(&saved, &live) {
+            failures.push(format!("restore {}: {err}", live.display()));
+        }
+    }
+    if let Some(parent) = db_path.parent() {
+        sync_dir(parent);
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Invalid(failures.join("; ")))
+    }
+}
+
+fn with_rollback_error(err: Error, rollback: Result<()>, aside: &Path) -> Error {
+    match rollback {
+        Ok(()) => err,
+        Err(rollback) => Error::Invalid(format!(
+            "{err}; rollback also failed ({rollback}); previous files may remain at {}",
+            aside.display()
+        )),
+    }
+}
+
+fn sync_dir(path: &Path) {
+    if let Ok(dir) = fs::File::open(path) {
+        let _ = dir.sync_all();
+    }
+}
+
+fn prepare_restore_stage(config: &Config, from: &Path, stage: &Path) -> Result<()> {
+    let _ = fs::remove_file(stage);
+    let scratch = config
+        .db_path
+        .with_file_name(format!("keel.db.restore-src-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    private_dir(&scratch)?;
+    let result = (|| -> Result<()> {
+        let source_copy = scratch.join("source.db");
+        fs::copy(from, &source_copy)?;
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = suffix_path(from, suffix);
+            if sidecar.is_file() {
+                fs::copy(&sidecar, suffix_path(&source_copy, suffix))?;
+            }
+        }
+        let source = Connection::open(&source_copy)?;
+        let check: String = source.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+        if check != "ok" {
+            return Err(Error::Invalid(format!(
+                "restore source quick_check: {check}"
+            )));
+        }
+        let version: i32 = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > db::USER_VERSION || version < 0 {
+            return Err(Error::Invalid(format!(
+                "restore source schema v{version} is not compatible with this binary (v{})",
+                db::USER_VERSION
+            )));
+        }
+        let has_items: i64 = source.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_items == 0 {
+            return Err(Error::Invalid(
+                "restore source is not a Keel database".into(),
+            ));
+        }
+        source.backup(rusqlite::MAIN_DB, stage, None)?;
+        drop(source);
+        let mut perms = fs::metadata(stage)?.permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(stage, perms)?;
+        let conn = db::open_for_restore(stage)?;
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version != db::USER_VERSION {
             return Err(Error::Invalid(format!(
@@ -161,28 +274,43 @@ pub(crate) fn restore_from_backup(config: &Config, from: Option<&Path>) -> Resul
         if check != "ok" {
             return Err(Error::Invalid(format!("restored quick_check: {check}")));
         }
+        validate_restored_schema(&conn)?;
+        drop(conn);
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(stage) {
+            file.sync_all()?;
+        }
         Ok(())
     })();
-    if let Err(err) = result {
-        let _ = fs::remove_file(&tmp);
-        let _ = fs::remove_file(&config.db_path);
-        let _ = fs::remove_file(suffix_path(&config.db_path, "-wal"));
-        let _ = fs::remove_file(suffix_path(&config.db_path, "-shm"));
-        for (live, saved) in moved.into_iter().rev() {
-            let _ = fs::rename(saved, live);
+    let _ = fs::remove_dir_all(&scratch);
+    result
+}
+
+const REQUIRED_TABLES: &[&str] = &[
+    "items",
+    "open_points",
+    "jobs",
+    "job_notes",
+    "events",
+    "intake_cursors",
+    "messages",
+    "calendar_entries",
+    "calendar_links",
+];
+
+fn validate_restored_schema(conn: &Connection) -> Result<()> {
+    for table in REQUIRED_TABLES {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )?;
+        if count == 0 {
+            return Err(Error::Invalid(format!(
+                "restored database is missing table {table}"
+            )));
         }
-        return Err(err);
     }
-    let mut summary = format!(
-        "restored {} from {} (schema v{})",
-        config.db_path.display(),
-        from.display(),
-        db::USER_VERSION
-    );
-    if aside.exists() {
-        summary.push_str(&format!("; previous database saved as {}", aside.display()));
-    }
-    Ok(summary)
+    Ok(())
 }
 
 fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
@@ -2122,6 +2250,85 @@ mod tests {
                     .starts_with("keel.db.pre-restore-")
             });
         assert!(saved, "previous database was not kept aside");
+    }
+
+    #[test]
+    fn restore_stages_wal_content_and_creates_a_fresh_profile_dir() {
+        let root = scratch();
+        let _rm = Rm(root.clone());
+        let source_cfg = crate::config::isolated(&root.join("src"), 7431);
+        fs::create_dir_all(&source_cfg.data_dir).unwrap();
+        let source = root.join("source.db");
+        {
+            let mut conn = crate::db::open(&source).unwrap();
+            restore_item(&mut conn, "wal only row");
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            restore_item(&mut conn, "in wal");
+            assert!(suffix_path(&source, "-wal").exists());
+        }
+        let cfg = crate::config::isolated(&root.join("fresh"), 7432);
+        assert!(!cfg.data_dir.exists());
+        let summary = restore_from_backup(&cfg, Some(&source)).unwrap();
+        assert!(summary.contains("restored"), "{summary}");
+        let conn = Connection::open(&cfg.db_path).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn restore_migrates_an_older_schema_without_replacing_the_bak() {
+        let root = scratch();
+        let _rm = Rm(root.clone());
+        let cfg = crate::config::isolated(&root, 7431);
+        private_dir(&cfg.data_dir).unwrap();
+        let source = root.join("older.db");
+        {
+            let conn = Connection::open(&source).unwrap();
+            configure_old_schema(&conn);
+            conn.execute(
+                "INSERT INTO items (id, title, body, source, state, created_at, updated_at)
+                 VALUES ('k_old', 'Old', 'Body', 'cli', 'inbox', '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let summary = restore_from_backup(&cfg, Some(&source)).unwrap();
+        assert!(summary.contains("schema v15"), "{summary}");
+        let conn = Connection::open(&cfg.db_path).unwrap();
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, db::USER_VERSION);
+        let title: String = conn
+            .query_row("SELECT title FROM items WHERE id = 'k_old'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "Old");
+        assert!(validate_restored_schema(&conn).is_ok());
+    }
+
+    fn configure_old_schema(conn: &Connection) {
+        conn.execute_batch(include_str!("../migrations/001_init.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+
+    #[test]
+    fn restore_rejects_a_database_missing_required_tables() {
+        let root = scratch();
+        let _rm = Rm(root.clone());
+        let cfg = crate::config::isolated(&root, 7431);
+        private_dir(&cfg.data_dir).unwrap();
+        let source = root.join("partial.db");
+        let conn = Connection::open(&source).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT); PRAGMA user_version = 15;",
+        )
+        .unwrap();
+        drop(conn);
+        let err = restore_from_backup(&cfg, Some(&source)).unwrap_err();
+        assert!(err.to_string().contains("missing table"), "{err}");
     }
 
     #[test]

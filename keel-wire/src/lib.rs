@@ -649,6 +649,20 @@ mod tests {
     }
 
     #[test]
+    fn typed_admin_request_variant_bytes_are_pinned() {
+        let status = postcard::to_allocvec(&AdminRequest::Status).unwrap();
+        assert_eq!(status, [1]);
+        let route = postcard::to_allocvec(&AdminRequest::Route {
+            surface: String::new(),
+            method: String::new(),
+            path: String::new(),
+            body: String::new(),
+        })
+        .unwrap();
+        assert_eq!(route[0], 0);
+    }
+
+    #[test]
     fn typed_admin_requests_round_trip() {
         let status = AdminRequest::Status;
         let bytes = postcard::to_allocvec(&status).unwrap();

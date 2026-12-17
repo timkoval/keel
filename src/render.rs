@@ -1278,7 +1278,15 @@ fn board_item_html(item: &BoardItemView) -> String {
         if !item.needs.is_empty() {
             out.push_str("<p class=\"mono\">NEEDS YOU: ");
             out.push_str(&escape(&item.needs[0].label));
-            out.push_str("</p>\n");
+            out.push_str("</p>\n<p class=\"mono\">run: <code>");
+            out.push_str(&escape(&item.needs[0].command));
+            out.push_str("</code></p>\n");
+            if item.needs.len() > 1 {
+                out.push_str(&format!(
+                    "<p class=\"mono dim\">{} more steps on the card</p>\n",
+                    item.needs.len() - 1
+                ));
+            }
             out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
             out.push_str(&escape(&item.id));
             out.push_str(
