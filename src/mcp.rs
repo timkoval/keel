@@ -25,6 +25,8 @@ const TOOLS: &[&str] = &[
     "keel_release",
 ];
 
+const ORCHESTRATOR_CALENDAR_TOOLS: &[&str] = &["keel_calendar_list", "keel_calendar_show"];
+
 const ORCHESTRATOR_TOOLS: &[&str] = &[
     "keel_board",
     "keel_card",
@@ -81,8 +83,12 @@ const PROPOSAL_TOOLS: &[&str] = &[
     "propose_calendar_unlink",
 ];
 
-pub(crate) fn orchestrator_tool_names() -> &'static [&'static str] {
-    ORCHESTRATOR_TOOLS
+pub(crate) fn orchestrator_tool_names(config: &Config) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = ORCHESTRATOR_TOOLS.to_vec();
+    if config.orchestrator_calendar {
+        names.extend(ORCHESTRATOR_CALENDAR_TOOLS);
+    }
+    names
 }
 
 pub fn serve(config: &Config, orchestrator: bool) -> Result<()> {
@@ -318,7 +324,7 @@ fn handle_value_mode(
     let result = match method {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_defs_mode(orchestrator) })),
+        "tools/list" => Ok(json!({ "tools": tool_defs_mode(orchestrator, config) })),
         "tools/call" => tools_call_mode(config, worker_id, &params, orchestrator),
         "notifications/initialized" | "notifications/cancelled" => Ok(Value::Null),
         _ => Err(rpc_failure(-32601, "method not found")),
@@ -365,15 +371,15 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn tool_defs_mode(orchestrator: bool) -> Vec<Value> {
+fn tool_defs_mode(orchestrator: bool, config: &Config) -> Vec<Value> {
     if orchestrator {
-        return orchestrator_tool_defs();
+        return orchestrator_tool_defs(config);
     }
     tool_defs()
 }
 
-fn orchestrator_tool_defs() -> Vec<Value> {
-    vec![
+fn orchestrator_tool_defs(config: &Config) -> Vec<Value> {
+    let mut defs = vec![
         tool(
             "keel_board",
             "Read the board: items with current state, waiting questions and permits, plan-review and feedback queues.",
@@ -674,7 +680,33 @@ fn orchestrator_tool_defs() -> Vec<Value> {
                 "required": ["entry_id", "item_id"]
             }),
         ),
-    ]
+    ];
+    if config.orchestrator_calendar {
+        defs.extend([
+            tool(
+                "keel_calendar_list",
+                "Read calendar entries between two local dates (YYYY-MM-DD), with linked Keel cards.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "string" },
+                        "to": { "type": "string" }
+                    },
+                    "required": ["from", "to"]
+                }),
+            ),
+            tool(
+                "keel_calendar_show",
+                "Read one calendar entry with its linked Keel cards.",
+                json!({
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"]
+                }),
+            ),
+        ]);
+    }
+    defs
 }
 
 fn tool_defs() -> Vec<Value> {
@@ -809,10 +841,10 @@ fn tools_call_mode(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| rpc_failure(-32602, "tool name is required"))?;
-    let allowed = if orchestrator {
-        ORCHESTRATOR_TOOLS
+    let allowed: Vec<&str> = if orchestrator {
+        orchestrator_tool_names(config)
     } else {
-        TOOLS
+        TOOLS.to_vec()
     };
     if !allowed.contains(&name) {
         // Not a JSON-RPC failure: the call happened, and it cannot change a row.
@@ -874,6 +906,8 @@ fn dispatch_tool_mode(
             "keel_card" => tool_card(config, args),
             "keel_find" => tool_find(config, args),
             "keel_review" => tool_review(config, args),
+            "keel_calendar_list" if config.orchestrator_calendar => tool_calendar_list(config, args),
+            "keel_calendar_show" if config.orchestrator_calendar => tool_calendar_show(config, args),
             _ => Err(Error::Invalid(format!("unknown tool {name}"))),
         };
     }
@@ -936,6 +970,22 @@ fn tool_review(config: &Config, args: &Map<String, Value>) -> Result<Value> {
         return Err(Error::NotFound(job_id));
     }
     socket(config, "GET", &format!("/v1/reviews/{item_id}/{job_id}"), None)
+}
+
+fn tool_calendar_list(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let from = required_str(args, "from")?;
+    let to = required_str(args, "to")?;
+    let path = format!(
+        "/v1/calendar?from={}&to={}",
+        crate::cli::url_encode(&from),
+        crate::cli::url_encode(&to)
+    );
+    socket(config, "GET", &path, None)
+}
+
+fn tool_calendar_show(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let id = require_id(args)?;
+    socket(config, "GET", &format!("/v1/calendar/{id}"), None)
 }
 
 fn tool_add(config: &Config, args: &Map<String, Value>) -> Result<Value> {
@@ -1268,6 +1318,65 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(denied["result"]["isError"], true, "{denied}");
+    }
+
+    #[test]
+    fn orchestrator_calendar_tools_are_opt_in() {
+        let _rm = Rm(scratch_dir());
+        let (cfg, _running) = boot_at(&_rm.0).unwrap();
+        let listed = handle_value_mode(
+            &cfg,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            WORKER,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(!names.contains(&"keel_calendar_list"), "{names:?}");
+        assert!(!names.contains(&"keel_calendar_show"), "{names:?}");
+
+        let mut cfg = cfg;
+        cfg.orchestrator_calendar = true;
+        let listed = handle_value_mode(
+            &cfg,
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            WORKER,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"keel_calendar_list"), "{names:?}");
+        assert!(names.contains(&"keel_calendar_show"), "{names:?}");
+
+        let called = handle_value_mode(
+            &cfg,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "keel_calendar_list",
+                    "arguments": {"from": "2026-12-01", "to": "2026-12-31"}
+                }
+            }),
+            WORKER,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(called["result"]["isError"], false, "{called}");
     }
 
     #[test]
@@ -1758,6 +1867,8 @@ mod tests {
             pr_skill: None,
             pr_skills: std::collections::BTreeMap::new(),
             chat_bridge: None,
+            chat_adapter: "claude".into(),
+            orchestrator_calendar: false,
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

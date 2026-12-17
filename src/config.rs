@@ -73,6 +73,10 @@ pub struct Config {
     /// Unix socket the orchestrator MCP process uses to ask the TUI to confirm
     /// a write proposal. `None` derives the default under the runtime dir.
     pub chat_bridge: Option<PathBuf>,
+    /// TUI chat backend. `claude` or `grok`.
+    pub chat_adapter: String,
+    /// Let the orchestrator read personal calendar entries.
+    pub orchestrator_calendar: bool,
 }
 
 pub(crate) fn default_chat_bridge(runtime_dir: &Path) -> PathBuf {
@@ -196,6 +200,8 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut adapters = BTreeMap::new();
     let mut pr_skill = None;
     let mut pr_skills = BTreeMap::new();
+    let mut chat_adapter = "claude".to_string();
+    let mut orchestrator_calendar = false;
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -228,6 +234,26 @@ fn resolve(spec: Spec) -> Result<Config> {
                 adapters = parsed.adapters;
                 pr_skill = parsed.pr_skill;
                 pr_skills = parsed.pr_skills;
+                for key in parsed.orchestrator.keys() {
+                    if key != "adapter" && key != "calendar_read" {
+                        return Err(Error::Invalid(format!("unknown orchestrator.{key}")));
+                    }
+                }
+                if let Some(value) = parsed.orchestrator.get("adapter") {
+                    chat_adapter = parse_worker_adapter(value)
+                        .map_err(|err| Error::Invalid(format!("orchestrator.adapter: {err}")))?;
+                }
+                if let Some(value) = parsed.orchestrator.get("calendar_read") {
+                    orchestrator_calendar = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(Error::Invalid(
+                                "orchestrator.calendar_read must be true or false".into(),
+                            ))
+                        }
+                    };
+                }
                 teams_raw = parsed.teams;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
@@ -293,6 +319,8 @@ fn resolve(spec: Spec) -> Result<Config> {
         pr_skill,
         pr_skills,
         chat_bridge,
+        chat_adapter,
+        orchestrator_calendar,
     })
 }
 
@@ -400,6 +428,7 @@ struct ParsedConfig {
     adapters: BTreeMap<String, String>,
     pr_skill: Option<String>,
     pr_skills: BTreeMap<String, String>,
+    orchestrator: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -409,6 +438,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut teams: BTreeMap<String, String> = BTreeMap::new();
     let mut adapters: BTreeMap<String, String> = BTreeMap::new();
     let mut pr_skills: BTreeMap<String, String> = BTreeMap::new();
+    let mut orchestrator: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -456,6 +486,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
                     )));
                 }
                 pr_skills.insert(key.to_string(), parse_pr_skill(&value)?);
+            }
+            Section::Orchestrator => {
+                orchestrator.insert(key.to_string(), value);
             }
         }
     }
@@ -560,6 +593,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         adapters,
         pr_skill,
         pr_skills,
+        orchestrator,
     })
 }
 
@@ -637,6 +671,7 @@ enum Section {
     NotifyTeams,
     Adapters,
     PrSkills,
+    Orchestrator,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -655,6 +690,9 @@ fn parse_section(line: &str) -> Result<Section> {
     }
     if name == "pr_skills" {
         return Ok(Section::PrSkills);
+    }
+    if name == "orchestrator" {
+        return Ok(Section::Orchestrator);
     }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
@@ -778,6 +816,8 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         pr_skill: None,
         pr_skills: BTreeMap::new(),
         chat_bridge: None,
+        chat_adapter: "claude".into(),
+        orchestrator_calendar: false,
     }
 }
 

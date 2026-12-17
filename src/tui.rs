@@ -3404,6 +3404,8 @@ mod tests {
             pr_skill: None,
             pr_skills: std::collections::BTreeMap::new(),
             chat_bridge: None,
+            chat_adapter: "claude".into(),
+            orchestrator_calendar: false,
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
