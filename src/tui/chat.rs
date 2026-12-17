@@ -17,7 +17,7 @@ use super::Key;
 use worker::{ChatCmd, ChatEvent, ChatWorker};
 
 use crate::db::Result;
-use crate::orchestrator_bridge::{BridgeReply, BridgeRequest, PendingBridge};
+use crate::orchestrator_bridge::{BridgeReply, PendingBridge};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChatProposalKind {
@@ -764,6 +764,7 @@ fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orchestrator_bridge::BridgeRequest;
 
     fn offscreen_worker() -> ChatWorker {
         ChatWorker::spawn_offscreen()

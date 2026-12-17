@@ -289,6 +289,7 @@ struct App {
     chat_error: Option<String>,
     config: Option<Config>,
     pending_effect: Option<Effect>,
+    rpc_busy: bool,
 }
 
 const LIST_WIDTH: u16 = 36;
@@ -302,60 +303,122 @@ pub fn run(config: &Config) -> Result<()> {
     }
     let mut app = App::new();
     app.config = Some(config.clone());
-    let mut session = match Session::open(config) {
-        Ok(session) => Some(session),
-        Err(err) => {
-            app.message = one_line(&err.to_string());
-            None
-        }
-    };
-    if let Some(session) = session.as_mut() {
-        if let Err(err) = reload(session, &mut app) {
-            app.message = one_line(&err.to_string());
-        }
-    }
+    let worker = RpcWorker::spawn(config.clone());
+    app.rpc_busy = true;
+    worker.send(RpcCmd::Reload { card_id: None });
     let mut terminal = ratatui::try_init().map_err(Error::Io)?;
-    let result = event_loop(config, &mut terminal, &mut app, &mut session);
+    let result = event_loop(config, &mut terminal, &mut app, &worker);
     ratatui::restore();
     result
 }
 
 fn event_loop(
-    config: &Config,
+    _config: &Config,
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    session: &mut Option<Session>,
+    worker: &RpcWorker,
 ) -> Result<()> {
     let mut next_poll = Instant::now() + POLL;
     loop {
+        drain_rpc(app, worker);
+        if let Some(effect) = app.pending_effect.take() {
+            if enqueue_effects(app, worker, vec![effect]) {
+                return Ok(());
+            }
+        }
         terminal.draw(|frame| draw(frame, app))?;
         let wait = next_poll.saturating_duration_since(Instant::now());
-        if !event::poll(wait.min(Duration::from_millis(200)))? {
-            if let Some(effect) = app.pending_effect.take() {
-                if apply(config, app, session, vec![effect])? {
-                    return Ok(());
-                }
+        if event::poll(wait.min(Duration::from_millis(200)))? {
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
             }
-            if Instant::now() >= next_poll && app.mode_allows_poll() {
-                if let Err(err) = reload_session(config, session, app) {
-                    app.message = one_line(&err.to_string());
-                }
-                next_poll = Instant::now() + POLL;
+            let Some(mapped) = map_key(key.code, key.modifiers) else {
+                continue;
+            };
+            let effects = app.on_key(mapped);
+            if enqueue_effects(app, worker, effects) {
+                return Ok(());
             }
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != KeyEventKind::Press {
+        if Instant::now() >= next_poll && app.mode_allows_poll() && !app.rpc_busy {
+            worker.send(RpcCmd::Reload {
+                card_id: stale_open_card(app),
+            });
+            app.rpc_busy = true;
+            next_poll = Instant::now() + POLL;
+        }
+    }
+}
+
+fn enqueue_effects(app: &mut App, worker: &RpcWorker, effects: Vec<Effect>) -> bool {
+    for effect in effects {
+        if matches!(effect, Effect::Quit) {
+            return true;
+        }
+        if matches!(effect, Effect::Refresh) {
+            worker.send(RpcCmd::Reload {
+                card_id: stale_open_card(app),
+            });
+            app.rpc_busy = true;
             continue;
         }
-        let Some(mapped) = map_key(key.code, key.modifiers) else {
+        let Some(request) = effect_request(&effect) else {
+            app.message = "bad id".into();
             continue;
         };
-        let effects = app.on_key(mapped);
-        if apply(config, app, session, effects)? {
-            return Ok(());
+        if matches!(effect, Effect::ShowCard { .. }) {
+            app.view = View::Board;
+            app.focus = Focus::Card;
+            app.pending_job = None;
+        }
+        worker.send(RpcCmd::Request {
+            request,
+            timeout: effect_timeout(&effect),
+        });
+        app.rpc_busy = true;
+    }
+    false
+}
+
+fn drain_rpc(app: &mut App, worker: &RpcWorker) {
+    while let Ok(event) = worker.events.try_recv() {
+        match event {
+            RpcEvent::Frame(Ok(response)) => {
+                let done = matches!(response, keel_wire::Response::Done { .. });
+                match response {
+                    keel_wire::Response::Board(board) => apply_board(app, board),
+                    keel_wire::Response::Card(_) => {
+                        apply_frame(app, response);
+                    }
+                    other => apply_frame(app, other),
+                }
+                if app.review_pending {
+                    app.review_pending = false;
+                    let extra = app.review_effect();
+                    let _ = enqueue_effects(app, worker, extra);
+                }
+                if done {
+                    if app.view == View::Calendar {
+                        let extra = app.calendar.reload_effect();
+                        let _ = enqueue_effects(app, worker, extra);
+                    } else {
+                        worker.send(RpcCmd::Reload {
+                            card_id: stale_open_card(app),
+                        });
+                        app.rpc_busy = true;
+                    }
+                }
+            }
+            RpcEvent::Frame(Err(err)) => {
+                app.message = one_line(&err);
+            }
+            RpcEvent::Idle => {
+                app.rpc_busy = false;
+            }
         }
     }
 }
@@ -1503,25 +1566,6 @@ card
 The browser board is still there. This screen is the one to use.
 ";
 
-fn reload(session: &mut Session, app: &mut App) -> Result<()> {
-    let response = session.call(&keel_wire::Request::Board, Duration::from_secs(5))?;
-    let keel_wire::Response::Board(board) = response else {
-        return Err(Error::Invalid("board frame was not a board".into()));
-    };
-    apply_board(app, board);
-    // The board frame is only the list. An open card stays on the snapshot
-    // from when it was opened unless its row has moved.
-    let Some(id) = stale_open_card(app) else {
-        return Ok(());
-    };
-    let response = session.call(&keel_wire::Request::Card { id }, Duration::from_secs(5))?;
-    let keel_wire::Response::Card(_) = &response else {
-        return Err(Error::Invalid("card frame was not a card".into()));
-    };
-    apply_frame(app, response);
-    Ok(())
-}
-
 /// The loaded card, when the list now shows a different state or time.
 /// Unchanged rows are not fetched again on the one-second poll.
 fn stale_open_card(app: &App) -> Option<String> {
@@ -1828,6 +1872,7 @@ impl App {
             chat_error: None,
             config: None,
             pending_effect: None,
+            rpc_busy: false,
         }
     }
 
@@ -3030,6 +3075,121 @@ struct Session {
     broken: bool,
 }
 
+enum RpcCmd {
+    Reload { card_id: Option<String> },
+    Request {
+        request: keel_wire::Request,
+        timeout: Duration,
+    },
+}
+
+enum RpcEvent {
+    Frame(std::result::Result<keel_wire::Response, String>),
+    Idle,
+}
+
+struct RpcWorker {
+    commands: std::sync::mpsc::Sender<RpcCmd>,
+    events: std::sync::mpsc::Receiver<RpcEvent>,
+}
+
+impl RpcWorker {
+    fn spawn(config: Config) -> Self {
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<RpcCmd>();
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<RpcEvent>();
+        std::thread::Builder::new()
+            .name("keel-tui-rpc".into())
+            .spawn(move || {
+                let mut session = Session::open(&config).ok();
+                for command in cmd_rx {
+                    if session.is_none() {
+                        session = Session::open(&config).ok();
+                    }
+                    match command {
+                        RpcCmd::Reload { card_id } => {
+                            let mut broken = false;
+                            let result = match session.as_mut() {
+                                Some(live) => {
+                                    let result = reload_requests(live, card_id);
+                                    broken = live.broken;
+                                    result
+                                }
+                                None => Err(Error::Invalid("daemon is not connected".into())),
+                            };
+                            match result {
+                                Ok(frames) => {
+                                    for response in frames {
+                                        let _ = event_tx.send(RpcEvent::Frame(Ok(response)));
+                                    }
+                                }
+                                Err(err) => {
+                                    if broken {
+                                        session = None;
+                                    }
+                                    let _ = event_tx
+                                        .send(RpcEvent::Frame(Err(one_line(&err.to_string()))));
+                                }
+                            }
+                            let _ = event_tx.send(RpcEvent::Idle);
+                        }
+                        RpcCmd::Request { request, timeout } => {
+                            let mut broken = false;
+                            let result = match session.as_mut() {
+                                Some(live) => {
+                                    let result = live.call(&request, timeout);
+                                    broken = live.broken;
+                                    result
+                                }
+                                None => Err(Error::Invalid("daemon is not connected".into())),
+                            };
+                            match result {
+                                Ok(response) => {
+                                    let _ = event_tx.send(RpcEvent::Frame(Ok(response)));
+                                }
+                                Err(err) => {
+                                    if broken {
+                                        session = None;
+                                    }
+                                    let _ = event_tx
+                                        .send(RpcEvent::Frame(Err(one_line(&err.to_string()))));
+                                }
+                            }
+                            let _ = event_tx.send(RpcEvent::Idle);
+                        }
+                    }
+                }
+            })
+            .expect("tui rpc thread");
+        Self {
+            commands: cmd_tx,
+            events: event_rx,
+        }
+    }
+
+    fn send(&self, command: RpcCmd) {
+        let _ = self.commands.send(command);
+    }
+}
+
+fn reload_requests(
+    session: &mut Session,
+    card_id: Option<String>,
+) -> Result<Vec<keel_wire::Response>> {
+    let response = session.call(&keel_wire::Request::Board, Duration::from_secs(5))?;
+    let keel_wire::Response::Board(board) = response else {
+        return Err(Error::Invalid("board frame was not a board".into()));
+    };
+    let mut frames = vec![keel_wire::Response::Board(board)];
+    if let Some(id) = card_id {
+        let response = session.call(&keel_wire::Request::Card { id }, Duration::from_secs(5))?;
+        let keel_wire::Response::Card(_) = &response else {
+            return Err(Error::Invalid("card frame was not a card".into()));
+        };
+        frames.push(response);
+    }
+    Ok(frames)
+}
+
 impl Session {
     fn open(config: &Config) -> Result<Self> {
         let _ = daemon_json(config, "GET", "/v1/status", None)?;
@@ -3247,105 +3407,6 @@ pub(crate) fn effect_request(effect: &Effect) -> Option<keel_wire::Request> {
     Some(request)
 }
 
-fn apply(
-    config: &Config,
-    app: &mut App,
-    session: &mut Option<Session>,
-    effects: Vec<Effect>,
-) -> Result<bool> {
-    for effect in effects {
-        if matches!(effect, Effect::Quit) {
-            return Ok(true);
-        }
-        if matches!(effect, Effect::Refresh) {
-            if session.is_some() {
-                if let Some(live) = session.as_mut() {
-                    let result = reload(live, app);
-                    let broken = live.broken;
-                    if let Err(err) = result {
-                        app.message = one_line(&err.to_string());
-                    }
-                    if broken {
-                        *session = None;
-                    }
-                }
-            } else if let Err(err) = reload_session(config, session, app) {
-                app.message = one_line(&err.to_string());
-            }
-            continue;
-        }
-        let Some(request) = effect_request(&effect) else {
-            app.message = "bad id".into();
-            continue;
-        };
-        if matches!(effect, Effect::ShowCard { .. }) {
-            app.view = View::Board;
-            app.focus = Focus::Card;
-            app.pending_job = None;
-        }
-        let timeout = effect_timeout(&effect);
-        let (result, broken) = {
-            let Some(live) = session.as_mut() else {
-                app.message = "not connected".into();
-                continue;
-            };
-            let result = live.call(&request, timeout);
-            (result, live.broken)
-        };
-        match result {
-            Ok(response) => {
-                let refresh = matches!(response, keel_wire::Response::Done { .. });
-                apply_frame(app, response);
-                if refresh {
-                    if app.view == View::Calendar {
-                        let extra = app.calendar.reload_effect();
-                        if !extra.is_empty() {
-                            return apply(config, app, session, extra);
-                        }
-                    } else if let Some(live) = session.as_mut() {
-                        let result = reload(live, app);
-                        let broken = live.broken;
-                        if let Err(err) = result {
-                            app.message = one_line(&err.to_string());
-                        }
-                        if broken {
-                            *session = None;
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                app.message = one_line(&err.to_string());
-                if broken {
-                    *session = None;
-                }
-            }
-        }
-    }
-    if app.review_pending {
-        app.review_pending = false;
-        let extra = app.review_effect();
-        if !extra.is_empty() {
-            return apply(config, app, session, extra);
-        }
-    }
-    Ok(false)
-}
-
-fn reload_session(config: &Config, slot: &mut Option<Session>, app: &mut App) -> Result<()> {
-    if slot.is_none() {
-        *slot = Some(Session::open(config)?);
-    }
-    let Some(session) = slot.as_mut() else {
-        return Ok(());
-    };
-    if let Err(err) = reload(session, app) {
-        *slot = None;
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
@@ -3445,6 +3506,31 @@ mod tests {
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
+    }
+
+    #[test]
+    fn rpc_worker_drains_board_and_idle_events() {
+        let _rm = crate::daemon::Rm(crate::daemon::scratch_dir());
+        let (cfg, running) = crate::daemon::boot_at(&_rm.0).unwrap();
+        let worker = RpcWorker::spawn(cfg);
+        worker.send(RpcCmd::Reload { card_id: None });
+        let mut saw_board = false;
+        let mut saw_idle = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && (!saw_board || !saw_idle) {
+            while let Ok(event) = worker.events.try_recv() {
+                match event {
+                    RpcEvent::Frame(Ok(keel_wire::Response::Board(_))) => saw_board = true,
+                    RpcEvent::Idle => saw_idle = true,
+                    RpcEvent::Frame(Ok(_)) => {}
+                    RpcEvent::Frame(Err(err)) => panic!("unexpected rpc error: {err}"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(saw_board, "board frame was not delivered");
+        assert!(saw_idle, "idle event was not delivered");
+        drop(running);
     }
 
     #[test]
