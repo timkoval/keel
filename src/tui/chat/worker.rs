@@ -138,6 +138,17 @@ fn worker_loop(
     commands: Receiver<ChatCmd>,
     events: Sender<ChatEvent>,
 ) -> Result<()> {
+    if config.chat_adapter == "grok" {
+        return worker_loop_grok(config, commands, events);
+    }
+    worker_loop_claude(config, commands, events)
+}
+
+fn worker_loop_claude(
+    config: &crate::config::Config,
+    commands: Receiver<ChatCmd>,
+    events: Sender<ChatEvent>,
+) -> Result<()> {
     let mut child = spawn_claude(config)?;
     let stdout = child
         .stdout
@@ -199,6 +210,175 @@ fn worker_loop(
     let _ = reader.join();
     let _ = event_tx.send(ChatEvent::TurnDone);
     Ok(())
+}
+
+fn worker_loop_grok(
+    config: &crate::config::Config,
+    commands: Receiver<ChatCmd>,
+    events: Sender<ChatEvent>,
+) -> Result<()> {
+    loop {
+        match commands.recv_timeout(Duration::from_millis(100)) {
+            Ok(ChatCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(ChatCmd::Turn(text)) => {
+                let text = expand_card_refs(config, text.trim());
+                if text.is_empty() {
+                    let _ = events.send(ChatEvent::TurnDone);
+                    continue;
+                }
+                let (session_id, saw_error) = grok_turn_stream(config, &text, &events)?;
+                let _ = saw_error;
+                if let Some(session_id) = session_id {
+                    let path = session_path(config);
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&path, &session_id);
+                }
+                let _ = events.send(ChatEvent::TurnDone);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Ok(())
+}
+
+/// One blocking Grok turn. Grok's headless mode is single-turn, so each turn
+/// starts a process and resumes the stored session. The project config
+/// carries the orchestrator MCP server; write tools are denied by the prompt
+/// instructions and the in-process confirmation bridge.
+fn grok_turn_stream(
+    config: &crate::config::Config,
+    text: &str,
+    events: &Sender<ChatEvent>,
+) -> Result<(Option<String>, bool)> {
+    let scratch = crate::config::scratch_dir(&config.work_root).join("orchestrator-grok");
+    std::fs::create_dir_all(&scratch)?;
+    write_grok_mcp_config(&scratch)?;
+    let probe = std::process::Command::new("grok").arg("--version").output();
+    if probe.is_err() {
+        return Err(Error::Invalid(
+            "cannot start grok: grok is not on PATH".into(),
+        ));
+    }
+    let resume = std::fs::read_to_string(session_path(config))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let mut cmd = Command::new("grok");
+    cmd.current_dir(&scratch)
+        .arg("--cwd")
+        .arg(&scratch)
+        .arg("-p")
+        .arg(text)
+        .arg("--output-format")
+        .arg("streaming-json")
+        .arg("--permission-mode")
+        .arg("auto")
+        .arg("--rules")
+        .arg(SYSTEM_PROMPT)
+        .arg("--disallowed-tools")
+        .arg("Bash,Edit,Write,MultiEdit,Read,Glob,Grep,WebFetch,WebSearch,Task")
+        .arg("--leader-socket")
+        .arg(scratch.join("leader.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(session) = resume {
+        cmd.arg("--resume").arg(session);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| Error::Invalid(format!("cannot start grok: {err}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Invalid("grok has no stdout".into()))?;
+    let mut saw_error = false;
+    let mut session_id = None;
+    let reader = BufReader::new(stdout);
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let value: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = events.send(ChatEvent::Error(format!("grok stream-json: {err}")));
+                saw_error = true;
+                continue;
+            }
+        };
+        for event in parse_grok_line(&value) {
+            if let ChatEvent::Started { session_id: id } = &event {
+                session_id = Some(id.clone());
+                continue;
+            }
+            if matches!(event, ChatEvent::Error(_)) {
+                saw_error = true;
+            }
+            let _ = events.send(event);
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() && !saw_error {
+        let _ = events.send(ChatEvent::Error(format!("grok exited {}", status)));
+        saw_error = true;
+    }
+    Ok((session_id, saw_error))
+}
+
+fn write_grok_mcp_config(dir: &std::path::Path) -> Result<()> {
+    let grok_dir = dir.join(".grok");
+    std::fs::create_dir_all(&grok_dir)?;
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let body = format!(
+        "[mcp_servers.keel]\ncommand = \"{exe}\"\nargs = [\"mcp\", \"--mode\", \"orchestrator\"]\nenabled = true\n"
+    );
+    std::fs::write(grok_dir.join("config.toml"), body)?;
+    Ok(())
+}
+
+pub(crate) fn parse_grok_line(value: &Value) -> Vec<ChatEvent> {
+    let mut out = Vec::new();
+    match value.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(text) = value.get("data").and_then(Value::as_str) {
+                out.push(ChatEvent::Delta(text.to_string()));
+            }
+        }
+        Some("tool") | Some("tool_use") => {
+            let name = value
+                .get("name")
+                .or_else(|| value.get("data").and_then(|data| data.get("name")))
+                .and_then(Value::as_str)
+                .unwrap_or("tool");
+            out.push(ChatEvent::ToolUse(name.to_string()));
+        }
+        Some("end") => {
+            if let Some(id) = value.get("sessionId").and_then(Value::as_str) {
+                out.push(ChatEvent::Started {
+                    session_id: id.to_string(),
+                });
+            }
+            if let Some(text) = value.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    out.push(ChatEvent::Final(text.to_string()));
+                }
+            }
+        }
+        Some("error") => {
+            let text = value
+                .get("message")
+                .or_else(|| value.get("data"))
+                .and_then(Value::as_str)
+                .unwrap_or("grok turn failed");
+            out.push(ChatEvent::Error(text.to_string()));
+        }
+        _ => {}
+    }
+    out
 }
 
 fn read_claude(stdout: std::process::ChildStdout, events: Sender<ChatEvent>) {
@@ -480,6 +660,26 @@ mod tests {
         assert_eq!(expanded.matches("[card context").count(), 1);
         let unchanged = expand_card_refs_with("no cards here", |_| Some("x".into()));
         assert_eq!(unchanged, "no cards here");
+    }
+
+    #[test]
+    fn grok_stream_events_parse_text_tool_end_and_error() {
+        assert_eq!(
+            parse_grok_line(&json!({"type":"text","data":"hello"})),
+            vec![ChatEvent::Delta("hello".into())]
+        );
+        assert_eq!(
+            parse_grok_line(&json!({"type":"end","stopReason":"EndTurn","sessionId":"s1"})),
+            vec![ChatEvent::Started { session_id: "s1".into() }]
+        );
+        assert_eq!(
+            parse_grok_line(&json!({"type":"tool","name":"keel__keel_board"})),
+            vec![ChatEvent::ToolUse("keel__keel_board".into())]
+        );
+        assert_eq!(
+            parse_grok_line(&json!({"type":"error","message":"nope"})),
+            vec![ChatEvent::Error("nope".into())]
+        );
     }
 
     #[test]

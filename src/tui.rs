@@ -90,6 +90,7 @@ impl Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Filter {
     All,
+    NeedsYou,
     PlanReview,
     Feedback,
 }
@@ -98,6 +99,7 @@ impl Filter {
     fn label(self) -> &'static str {
         match self {
             Filter::All => "all",
+            Filter::NeedsYou => "needs you",
             Filter::PlanReview => "plan review",
             Filter::Feedback => "feedback",
         }
@@ -105,7 +107,8 @@ impl Filter {
 
     fn next(self) -> Self {
         match self {
-            Filter::All => Filter::PlanReview,
+            Filter::All => Filter::NeedsYou,
+            Filter::NeedsYou => Filter::PlanReview,
             Filter::PlanReview => Filter::Feedback,
             Filter::Feedback => Filter::All,
         }
@@ -1554,6 +1557,28 @@ fn visible_rows(cache: &BoardCache, filter: Filter, query: &str) -> Vec<Row> {
             });
             items.into_iter().map(|item| item_row(&item, None)).collect()
         }
+        Filter::NeedsYou => {
+            let item_permits: Vec<&str> = cache
+                .permits
+                .iter()
+                .filter(|permit| permit.kind == keel_wire::TargetKind::Item)
+                .map(|permit| permit.id.as_str())
+                .collect();
+            let mut items: Vec<keel_wire::BoardRow> = cache
+                .items
+                .iter()
+                .filter(|item| {
+                    needs_you(item) || item_permits.contains(&item.id.as_str())
+                })
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                render::attention_rank(row_facts(left))
+                    .cmp(&render::attention_rank(row_facts(right)))
+                    .then_with(|| right.updated_at.cmp(&left.updated_at))
+            });
+            items.into_iter().map(|item| item_row(&item, None)).collect()
+        }
         Filter::PlanReview => cache
             .plan_review
             .iter()
@@ -1594,6 +1619,17 @@ fn visible_rows(cache: &BoardCache, filter: Filter, query: &str) -> Vec<Row> {
 
 fn title_matches(title: &str, needle: &str) -> bool {
     title.to_lowercase().contains(&needle.to_lowercase())
+}
+
+fn needs_you(item: &keel_wire::BoardRow) -> bool {
+    render::attention_rank(row_facts(item)) <= 4
+        || item.jobs.iter().any(|job| {
+            job.can_accept
+                || job.can_fix
+                || job.can_return
+                || job.state == "feedback_pending"
+                || job.state == "awaiting_accept"
+        })
 }
 
 fn row_facts(item: &keel_wire::BoardRow) -> RankFacts<'_> {
@@ -1664,7 +1700,7 @@ fn place_permits(mut rows: Vec<Row>, permits: &[keel_wire::PermitMark]) -> Vec<R
                 continue;
             }
         }
-        rows.insert(0, row);
+        rows.push(row);
     }
     rows
 }
@@ -3511,6 +3547,36 @@ mod tests {
         assert!(matches!(app.mode, Mode::Edit(Edit::Comment)));
         assert_eq!(app.message, "noted inbox");
         assert_eq!(app.rows[0].id, "k_1");
+    }
+
+    #[test]
+    fn needs_you_lists_human_actions_and_permits() {
+        let mut conflict = sample_board_row("k_conflict", "merge_conflict");
+        conflict.title = "Resolve me".into();
+        let mut internal = sample_board_row("k_internal", "implementing");
+        internal.title = "Agent working".into();
+        let mut approval = sample_board_row("k_ok", "awaiting_approval");
+        approval.title = "Approve me".into();
+        let cache = BoardCache {
+            items: vec![internal, conflict, approval],
+            permits: vec![keel_wire::PermitMark {
+                kind: keel_wire::TargetKind::Job,
+                id: "j_permit".into(),
+                item_id: Some("k_internal".into()),
+                permit_kind: "permission".into(),
+                text: "permit permission: bash".into(),
+                options: Vec::new(),
+            }],
+            plan_review: Vec::new(),
+            feedback: Vec::new(),
+        };
+        let rows = visible_rows(&cache, Filter::NeedsYou, "");
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert!(ids.contains(&"k_conflict"), "{ids:?}");
+        assert!(ids.contains(&"k_ok"), "{ids:?}");
+        assert!(ids.contains(&"j_permit"), "{ids:?}");
+        assert!(!ids.contains(&"k_internal"), "{ids:?}");
+        assert_eq!(rows[0].id, "k_conflict");
     }
 
     #[test]
