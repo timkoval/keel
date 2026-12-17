@@ -11,6 +11,11 @@ use super::{Effect, Key};
 
 const FORM_FIELDS: usize = 6;
 const FORM_LABELS: [&str; FORM_FIELDS] = ["title", "kind", "date", "time", "end", "notes"];
+const MONTH_WIDTH_WIDE: u16 = 37;
+const MONTH_WIDTH_COMPACT: u16 = 31;
+const CALENDAR_MAX_WIDTH: u16 = 120;
+const CALENDAR_MIN_SPLIT: u16 = 80;
+const CELL_WIDE: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
@@ -59,6 +64,7 @@ pub(crate) struct CalendarState {
     form: Option<Form>,
     link_query: String,
     link_cursor: usize,
+    link_scroll: u16,
     link_cards: Vec<(String, String, String)>,
     message: String,
 }
@@ -78,6 +84,7 @@ impl CalendarState {
             form: None,
             link_query: String::new(),
             link_cursor: 0,
+            link_scroll: 0,
             link_cards: Vec::new(),
             message: String::new(),
         }
@@ -229,6 +236,7 @@ impl CalendarState {
             .collect();
         self.link_query.clear();
         self.link_cursor = 0;
+        self.link_scroll = 0;
         self.mode = Mode::Link;
         self.message.clear();
         vec![]
@@ -357,7 +365,7 @@ impl CalendarState {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Help => {
                 match key {
-                    Key::Esc | Key::Char('q' | '?') => {}
+                    Key::Esc | Key::Char('q' | '?') => return vec![],
                     Key::Down | Key::Char('j') => {
                         self.help_scroll = self.help_scroll.saturating_add(1)
                     }
@@ -446,12 +454,12 @@ impl CalendarState {
                     self.message = "cancelled".into();
                     vec![]
                 }
-                Key::Up | Key::Char('k') => {
+                Key::Up => {
                     self.link_cursor = self.link_cursor.saturating_sub(1);
                     self.mode = Mode::Link;
                     vec![]
                 }
-                Key::Down | Key::Char('j') => {
+                Key::Down => {
                     let len = self.filtered_cards().len();
                     if len > 0 {
                         self.link_cursor = (self.link_cursor + 1).min(len - 1);
@@ -462,6 +470,7 @@ impl CalendarState {
                 Key::Backspace => {
                     self.link_query.pop();
                     self.link_cursor = 0;
+                    self.link_scroll = 0;
                     self.mode = Mode::Link;
                     vec![]
                 }
@@ -483,6 +492,7 @@ impl CalendarState {
                 Key::Char(ch) => {
                     self.link_query.push(ch);
                     self.link_cursor = 0;
+                    self.link_scroll = 0;
                     self.mode = Mode::Link;
                     vec![]
                 }
@@ -596,7 +606,7 @@ impl CalendarState {
                 Key::Char('d') => {
                     if let Some(id) = self.selected_entry() {
                         self.begin_confirm(
-                            "delete this entry. y confirms, esc cancels",
+                            "delete this entry",
                             Effect::CalendarDelete { id },
                         );
                     } else {
@@ -627,14 +637,31 @@ impl CalendarState {
     }
 
     pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        if area.width >= 96 {
+        let view_w = area.width.min(CALENDAR_MAX_WIDTH);
+        let view_x = area.x + area.width.saturating_sub(view_w) / 2;
+        let content = Rect {
+            x: view_x,
+            y: area.y,
+            width: view_w,
+            height: area.height,
+        };
+        if content.width >= CALENDAR_MIN_SPLIT {
+            let month_w = if content.width >= 96 {
+                MONTH_WIDTH_WIDE
+            } else {
+                MONTH_WIDTH_COMPACT
+            };
             let split =
-                Layout::horizontal([Constraint::Percentage(58), Constraint::Min(30)]).split(area);
+                Layout::horizontal([Constraint::Length(month_w), Constraint::Min(30)]).split(content);
             self.draw_month(frame, split[0]);
             self.draw_agenda(frame, split[1]);
         } else {
-            let split =
-                Layout::vertical([Constraint::Percentage(60), Constraint::Min(6)]).split(area);
+            let weeks = calendar::month_grid(self.month.year, self.month.month).len() as u16;
+            let month_h = (weeks + 3)
+                .min(content.height.saturating_sub(6))
+                .max(3.min(content.height));
+            let split = Layout::vertical([Constraint::Length(month_h), Constraint::Min(0)])
+                .split(content);
             self.draw_month(frame, split[0]);
             self.draw_agenda(frame, split[1]);
         }
@@ -647,8 +674,9 @@ impl CalendarState {
     }
 
     fn draw_month(&self, frame: &mut Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(
+        let focused = self.focus == Focus::Grid && matches!(self.mode, Mode::Normal);
+        let block = pane_chrome(
+            Line::from(Span::styled(
                 format!(
                     " calendar · {} {} ",
                     MONTHS[(self.month.month - 1) as usize],
@@ -657,18 +685,23 @@ impl CalendarState {
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray));
+            )),
+            focused,
+        );
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let cell_w = (inner.width as usize / 7).max(3);
+        let cell_w = (inner.width as usize / 7).clamp(3, CELL_WIDE);
+        let grid_w = cell_w * 7;
+        let pad_left = (inner.width as usize).saturating_sub(grid_w) / 2;
+        let leading = " ".repeat(pad_left);
         let mut lines = Vec::new();
         let mut header = Vec::new();
+        if !leading.is_empty() {
+            header.push(Span::raw(leading.clone()));
+        }
         for day in WEEKDAYS {
             header.push(Span::styled(
                 format!("{:^width$}", day, width = cell_w),
@@ -679,6 +712,9 @@ impl CalendarState {
         let today = calendar::today();
         for week in calendar::month_grid(self.month.year, self.month.month) {
             let mut spans = Vec::new();
+            if !leading.is_empty() {
+                spans.push(Span::raw(leading.clone()));
+            }
             for day in week {
                 let Some(date) = day else {
                     spans.push(Span::raw(" ".repeat(cell_w)));
@@ -694,30 +730,58 @@ impl CalendarState {
                 } else {
                     ' '
                 };
-                let text = format!("{:>2}{}", date.day, marker);
-                let mut style = Style::default();
-                if date == self.selected {
-                    style = style.add_modifier(Modifier::REVERSED);
+                let selected = date == self.selected;
+                let mut base = Style::default();
+                if date.weekday() >= 5 {
+                    base = base.fg(Color::Gray);
                 }
                 if date == today {
-                    style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                    base = base.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                 }
-                if date.weekday() >= 5 {
-                    style = style.fg(Color::Gray);
+                let day_style = if selected {
+                    base.add_modifier(Modifier::REVERSED)
+                } else {
+                    base
+                };
+                let marker_style = if selected {
+                    base.add_modifier(Modifier::REVERSED)
+                } else {
+                    match marker {
+                        '◆' => base.fg(Color::Yellow),
+                        '▪' => base.fg(Color::Cyan),
+                        '•' => base.fg(Color::White),
+                        _ => base,
+                    }
+                };
+                let left = (cell_w.saturating_sub(3)) / 2;
+                let right = cell_w.saturating_sub(left + 3);
+                if left > 0 {
+                    spans.push(Span::raw(" ".repeat(left)));
                 }
                 spans.push(Span::styled(
-                    format!("{:^width$}", text, width = cell_w),
-                    style,
+                    format!("{:>2}", date.day),
+                    day_style,
                 ));
+                spans.push(Span::styled(marker.to_string(), marker_style));
+                if right > 0 {
+                    spans.push(Span::raw(" ".repeat(right)));
+                }
             }
             lines.push(Line::from(spans));
+        }
+        if inner.height > lines.len() as u16 {
+            lines.push(Line::from(Span::styled(
+                clip("• task  ◆ release  ▪ linked", inner.width as usize),
+                Style::default().fg(Color::DarkGray),
+            )));
         }
         frame.render_widget(Paragraph::new(lines), inner);
     }
 
     fn draw_agenda(&mut self, frame: &mut Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(
+        let focused = self.focus == Focus::Agenda && matches!(self.mode, Mode::Normal);
+        let block = pane_chrome(
+            Line::from(Span::styled(
                 format!(
                     " {} {} {} ",
                     weekday_name(self.selected),
@@ -727,10 +791,9 @@ impl CalendarState {
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray));
+            )),
+            focused,
+        );
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -782,6 +845,9 @@ impl CalendarState {
                     cursor_line = Some(lines.len() as u16);
                 }
                 lines.push(entry_line(entry, selected, width));
+                if selected {
+                    push_notes(&mut lines, entry, width);
+                }
                 item += 1;
             }
         }
@@ -796,6 +862,9 @@ impl CalendarState {
                     cursor_line = Some(lines.len() as u16);
                 }
                 lines.push(entry_line(entry, selected, width));
+                if selected {
+                    push_notes(&mut lines, entry, width);
+                }
                 item += 1;
             }
         }
@@ -809,23 +878,50 @@ impl CalendarState {
                 if selected {
                     cursor_line = Some(lines.len() as u16);
                 }
+                let state_text = clip(&human_state(&link.state), 12);
+                let base_w = 2 + 2 + state_text.chars().count();
+                let label = if width >= 44 && width.saturating_sub(base_w) > 16 {
+                    format!(" ← {}", clip(&entry.title, 24))
+                } else {
+                    String::new()
+                };
+                let title_cap = width
+                    .saturating_sub(base_w + label.chars().count())
+                    .max(6);
                 let mut spans = vec![
                     Span::styled("▪ ", Style::default().fg(Color::Cyan)),
-                    Span::styled(link.title.clone(), Style::default()),
-                    Span::styled(format!("  {}", link.state), state_style(&link.state)),
+                    Span::styled(clip(&link.title, title_cap), Style::default()),
+                    Span::styled(
+                        format!("  {state_text}"),
+                        state_style(&link.state),
+                    ),
                 ];
-                let label = format!(" ← {}", entry.title);
-                spans.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
-                let line = Line::from(spans);
-                lines.push(if selected {
-                    line.style(Style::default().add_modifier(Modifier::REVERSED))
+                if !label.is_empty() {
+                    spans.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
+                }
+                let style = if selected {
+                    Style::default().add_modifier(Modifier::REVERSED)
                 } else {
+                    Style::default()
+                };
+                let line = if selected {
+                    let mut line = Line::from(
+                        spans
+                            .into_iter()
+                            .map(|span| Span::styled(span.content, span.style.patch(style)))
+                            .collect::<Vec<_>>(),
+                    );
+                    let mut padded = line.spans.clone();
+                    pad_line(&mut padded, width, style);
+                    line = Line::from(padded);
                     line
-                });
+                } else {
+                    Line::from(spans)
+                };
+                lines.push(line);
                 item += 1;
             }
         }
-        let _ = width;
         (lines, cursor_line)
     }
 
@@ -833,8 +929,8 @@ impl CalendarState {
         let Some(form) = self.form.as_ref() else {
             return;
         };
-        let width = area.width.saturating_sub(4).min(64);
-        let height = 10.min(area.height.saturating_sub(2));
+        let width = area.width.saturating_sub(4).min(64).max(1);
+        let height = 10.min(area.height).max(1);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect {
@@ -856,7 +952,12 @@ impl CalendarState {
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let value_width = inner.width.saturating_sub(7) as usize;
         let mut lines = Vec::new();
+        let mut selected_tail = 0usize;
         for (index, label) in FORM_LABELS.iter().enumerate() {
             let selected = index == form.field;
             let style = if selected {
@@ -880,17 +981,27 @@ impl CalendarState {
                 4 => form.end.clone(),
                 _ => form.notes.clone(),
             };
+            let shown = tail_fit(&value, value_width);
+            if selected {
+                selected_tail = shown.chars().count();
+            }
             lines.push(Line::from(vec![
                 Span::styled(format!("{:<7}", label), style),
-                Span::raw(value),
+                Span::raw(shown),
             ]));
         }
         frame.render_widget(Paragraph::new(lines), inner);
+        if form.field != 1 && (form.field as u16) < inner.height {
+            let cx = inner.x.saturating_add(7).saturating_add(selected_tail as u16);
+            let max_x = inner.x + inner.width.saturating_sub(1);
+            let cy = inner.y + form.field as u16;
+            frame.set_cursor_position((cx.min(max_x), cy));
+        }
     }
 
-    fn draw_link(&self, frame: &mut Frame, area: Rect) {
-        let width = area.width.saturating_sub(4).min(72);
-        let height = area.height.saturating_sub(4).min(20);
+    fn draw_link(&mut self, frame: &mut Frame, area: Rect) {
+        let width = area.width.saturating_sub(4).min(72).max(1);
+        let height = area.height.saturating_sub(4).min(20).max(1);
         let x = area.x + area.width.saturating_sub(width) / 2;
         let y = area.y + area.height.saturating_sub(height) / 2;
         let popup = Rect {
@@ -912,40 +1023,73 @@ impl CalendarState {
             .border_style(Style::default().fg(Color::Cyan));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
-        let mut lines = vec![Line::from(vec![
-            Span::styled("filter  ", Style::default().fg(Color::DarkGray)),
-            Span::raw(self.link_query.clone()),
-        ])];
-        lines.push(Line::from(""));
-        let cards = self.filtered_cards();
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let chunks = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).split(inner);
+        let header = vec![
+            Line::from(vec![
+                Span::styled("filter  ", Style::default().fg(Color::DarkGray)),
+                Span::raw(tail_fit(&self.link_query, inner.width.saturating_sub(8) as usize)),
+            ]),
+            Line::from(""),
+        ];
+        frame.render_widget(Paragraph::new(header), chunks[0]);
+        let list_h = chunks[1].height as usize;
+        let cards: Vec<(String, String, String)> =
+            self.filtered_cards().into_iter().cloned().collect();
+        let mut lines = Vec::new();
         if cards.is_empty() {
             lines.push(Line::from(Span::styled(
                 "no matching cards",
                 Style::default().fg(Color::DarkGray),
             )));
-        }
-        for (index, (id, title, state)) in cards.iter().enumerate() {
-            let selected = index == self.link_cursor;
-            let mark = if self.linked_to(id) { "*" } else { " " };
-            let spans = vec![
-                Span::styled(format!("{mark} "), Style::default().fg(Color::Cyan)),
-                Span::styled((*title).clone(), Style::default()),
-                Span::styled(format!("  {state}"), state_style(state)),
-            ];
-            let line = Line::from(spans);
-            lines.push(if selected {
-                line.style(Style::default().add_modifier(Modifier::REVERSED))
+        } else {
+            if self.link_cursor >= cards.len() {
+                self.link_cursor = cards.len() - 1;
+            }
+            let cursor = self.link_cursor.min(cards.len().saturating_sub(1)) as u16;
+            let top = if list_h > 0 {
+                reveal(self.link_scroll, cursor, list_h as u16)
             } else {
-                line
-            });
+                0
+            };
+            self.link_scroll = top;
+            let row_width = chunks[1].width as usize;
+            for (index, (id, title, state)) in cards.iter().enumerate() {
+                let selected = index == self.link_cursor;
+                let mark = if self.linked_to(id.as_str()) { "*" } else { " " };
+                let state_text = clip(&human_state(state), 12);
+                let cap = row_width
+                    .saturating_sub(2 + 2 + state_text.chars().count())
+                    .max(1);
+                let spans = vec![
+                    Span::styled(format!("{mark} "), Style::default().fg(Color::Cyan)),
+                    Span::styled(clip(title, cap), Style::default()),
+                    Span::styled(format!("  {state_text}"), state_style(state)),
+                ];
+                let mut line = Line::from(spans);
+                if selected {
+                    let style = Style::default().add_modifier(Modifier::REVERSED);
+                    let mut padded: Vec<Span<'static>> = line
+                        .spans
+                        .iter()
+                        .map(|span| Span::styled(span.content.clone().into_owned(), span.style.patch(style)))
+                        .collect();
+                    pad_line(&mut padded, row_width, style);
+                    line = Line::from(padded);
+                }
+                lines.push(line);
+            }
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(lines).scroll((self.link_scroll, 0)), chunks[1]);
     }
 
     fn draw_help(&self, frame: &mut Frame, area: Rect) {
         let lines = help_lines();
-        let width = area.width.min(68);
-        let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(4).max(6));
+        let width = area.width.min(68).max(1);
+        let max_height = area.height.saturating_sub(4).max(6).min(area.height);
+        let height = (lines.len() as u16 + 2).min(max_height).max(1);
         let inner = height.saturating_sub(2) as usize;
         let max_scroll = lines.len().saturating_sub(inner) as u16;
         let x = area.x + area.width.saturating_sub(width) / 2;
@@ -984,17 +1128,29 @@ impl CalendarState {
             Mode::Link => "LINK",
             Mode::Confirm { .. } => "CONFIRM",
         };
+        let compact = width < 84;
         let hints = match &self.mode {
             Mode::Help => "j/k scroll  esc closes".to_string(),
             Mode::Form => "tab field  space kind  ctrl-s save  esc cancel".to_string(),
-            Mode::Link => "type filter  j/k  enter link  esc cancel".to_string(),
-            Mode::Confirm { prompt, .. } => format!("{prompt}  y confirms  esc cancels"),
+            Mode::Link => "type filter  up/down  enter link  esc cancel".to_string(),
+            Mode::Confirm { prompt, .. } => {
+                format!("{prompt}  y confirms  esc cancels")
+            }
             Mode::Normal if self.focus == Focus::Grid => {
-                "h/j/k/l day  [ ] month  tab agenda  n new  L link  ? help".to_string()
+                if compact {
+                    "h/j/k/l  tab  n  L  v  ?".into()
+                } else {
+                    "h/j/k/l day  [ ] month  tab agenda  n new  L link  v board  ? help"
+                        .to_string()
+                }
             }
             Mode::Normal => {
-                "j/k select  enter open  e edit  space done  d delete  u unlink  tab grid"
-                    .to_string()
+                if compact {
+                    "j/k  enter  e  space  d  u  tab".into()
+                } else {
+                    "j/k select  enter open  e edit  space done  d delete  u unlink  tab grid"
+                        .to_string()
+                }
             }
         };
         let bar = Style::default().bg(Color::DarkGray).fg(Color::White);
@@ -1003,15 +1159,27 @@ impl CalendarState {
             .fg(Color::Cyan)
             .add_modifier(Modifier::REVERSED);
         let mut spans = vec![Span::styled(format!(" {mode} "), mode_style)];
-        if !self.message.is_empty() {
-            spans.push(Span::styled(format!(" {}", clip(&self.message, 60)), bar));
-            spans.push(Span::styled(format!("  {hints}"), hint_style));
-        } else {
-            spans.push(Span::styled(format!(" {hints}"), hint_style));
+        let mut remaining = width.saturating_sub(mode.chars().count() + 2);
+        if !self.message.is_empty() && remaining > 0 {
+            let cap = remaining.saturating_sub(2).min(60).min(remaining);
+            let message = clip(&self.message, cap);
+            remaining = remaining.saturating_sub(message.chars().count());
+            spans.push(Span::styled(format!(" {message}"), bar));
+        }
+        if remaining > 0 {
+            let prefix = if self.message.is_empty() { " " } else { "  " };
+            let hints = clip(&hints, remaining.saturating_sub(prefix.chars().count()));
+            let mut text = format!("{prefix}{hints}");
+            let used: usize = text.chars().count();
+            if used < remaining {
+                text.push_str(&" ".repeat(remaining - used));
+            }
+            spans.push(Span::styled(text, hint_style));
         }
         pad_line(&mut spans, width, bar);
         Line::from(spans)
     }
+
 }
 
 fn time_value(text: &str) -> std::result::Result<Option<u16>, String> {
@@ -1052,6 +1220,22 @@ fn heading(text: &str) -> Line<'static> {
     ))
 }
 
+fn pane_chrome(title: Line<'static>, focused: bool) -> Block<'static> {
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(if focused {
+            BorderType::Thick
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(if focused {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        })
+}
+
 fn entry_line(entry: &CalendarEntry, selected: bool, width: usize) -> Line<'static> {
     let time = entry
         .start_min
@@ -1077,6 +1261,8 @@ fn entry_line(entry: &CalendarEntry, selected: bool, width: usize) -> Line<'stat
             title = format!("{title}  {meta}");
         }
     }
+    let used = time.chars().count() + mark.chars().count() + 1;
+    let title = clip(&title, width.saturating_sub(used).max(1));
     let mut style = if entry.done {
         Style::default().fg(Color::DarkGray)
     } else {
@@ -1085,12 +1271,66 @@ fn entry_line(entry: &CalendarEntry, selected: bool, width: usize) -> Line<'stat
     if selected {
         style = style.add_modifier(Modifier::REVERSED);
     }
-    let _ = width;
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(time, Style::default().fg(Color::DarkGray)),
         Span::styled(format!("{mark} "), Style::default().fg(Color::Cyan)),
-        Span::styled(clip(&title, 72), style),
-    ])
+        Span::styled(title, style),
+    ];
+    if selected {
+        pad_line(&mut spans, width, style);
+    }
+    Line::from(spans)
+}
+
+fn push_notes(lines: &mut Vec<Line<'static>>, entry: &CalendarEntry, width: usize) {
+    let note = entry
+        .body
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if note.is_empty() {
+        return;
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  {}", clip(&note, width.saturating_sub(2).max(1))),
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::REVERSED),
+    )));
+}
+
+fn tail_fit(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= width {
+        return text.to_string();
+    }
+    let keep = width.saturating_sub(1);
+    let skip = count.saturating_sub(keep);
+    let tail: String = text.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+fn human_state(state: &str) -> String {
+    match state {
+        "awaiting_plan_review" => "plan review",
+        "revision_requested" => "revise",
+        "awaiting_implementation" => "to build",
+        "implementing" => "building",
+        "awaiting_merge" => "to merge",
+        "merge_conflict" => "conflict",
+        "awaiting_approval" => "approval",
+        "feedback_pending" => "review",
+        "awaiting_accept" => "to accept",
+        "ready_for_review" => "to review",
+        "in_review" => "reviewing",
+        other => return other.replace('_', " "),
+    }
+    .to_string()
 }
 
 fn release_meta(entry: &CalendarEntry) -> String {
@@ -1147,14 +1387,15 @@ fn reveal(top: u16, line: u16, height: u16) -> u16 {
 }
 
 fn clip(text: &str, cap: usize) -> String {
-    let mut out = String::new();
-    for (count, ch) in text.chars().enumerate() {
-        if count >= cap {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
+    if cap == 0 {
+        return String::new();
     }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= cap {
+        return text.to_string();
+    }
+    let mut out: String = chars.into_iter().take(cap - 1).collect();
+    out.push('…');
     out
 }
 
@@ -1166,36 +1407,34 @@ fn pad_line(spans: &mut Vec<Span<'static>>, width: usize, style: Style) {
 }
 
 fn help_lines() -> Vec<Line<'static>> {
-    [
+    let rows = [
+        ("h j k l", "move day / week"),
+        ("[ ]", "previous / next month"),
+        ("t", "today"),
+        ("tab", "grid / agenda"),
+        ("n", "new entry"),
+        ("e", "edit selected entry"),
+        ("space", "toggle done"),
+        ("d", "delete selected entry"),
+        ("L", "link a keel card"),
+        ("u", "unlink selected card"),
+        ("enter", "open linked card or edit entry"),
+        ("r", "refresh"),
+        ("v", "back to the board"),
+        ("?", "this help"),
+        ("q", "quit"),
+    ];
+    let mut lines = vec![Line::from(Span::styled(
         "calendar",
-        "  h j k l   move day / week",
-        "  [ ]       previous / next month",
-        "  t         today",
-        "  tab       grid / agenda",
-        "  n         new entry",
-        "  e         edit selected entry",
-        "  space     toggle done",
-        "  d         delete selected entry",
-        "  L         link a keel card",
-        "  u         unlink selected card",
-        "  enter     open linked card or edit entry",
-        "  r         refresh",
-        "  v         back to the board",
-        "  ?         this help",
-        "  q         quit",
-    ]
-    .into_iter()
-    .map(|line| {
-        if line.starts_with("  ") {
-            Line::from(Span::raw(line))
-        } else {
-            Line::from(Span::styled(
-                line,
-                Style::default().add_modifier(Modifier::BOLD),
-            ))
-        }
-    })
-    .collect()
+        Style::default().add_modifier(Modifier::BOLD),
+    ))];
+    for (key, desc) in rows {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:<9}", key), Style::default().fg(Color::Cyan)),
+            Span::raw(desc),
+        ]));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -1339,6 +1578,149 @@ mod tests {
                 item_id: "k_1".into(),
             }]
         );
+    }
+
+    #[test]
+    fn help_closes_with_esc_or_q() {
+        let mut state = CalendarState::new();
+        state.on_key(Key::Char('?'), &[]);
+        assert!(matches!(state.mode, Mode::Help));
+        state.on_key(Key::Esc, &[]);
+        assert!(matches!(state.mode, Mode::Normal));
+        state.on_key(Key::Char('?'), &[]);
+        state.on_key(Key::Char('q'), &[]);
+        assert!(matches!(state.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn link_picker_typing_j_and_k_filters_instead_of_navigating() {
+        let mut state = CalendarState::new();
+        state.selected = Date::parse("2026-12-18").unwrap();
+        state.set_entries(vec![calendar_entry("c_task", "task", "2026-12-18")]);
+        let cards = vec![card("k_1", "Pin the walk"), card("k_2", "Other card")];
+        state.on_key(Key::Char('L'), &cards);
+        state.on_key(Key::Char('j'), &[]);
+        assert_eq!(state.link_query, "j");
+        assert_eq!(state.link_cursor, 0);
+        state.on_key(Key::Char('k'), &[]);
+        assert_eq!(state.link_query, "jk");
+        assert_eq!(state.filtered_cards().len(), 0);
+    }
+
+    #[test]
+    fn agenda_shows_selected_notes_and_clips_link_rows() {
+        let mut state = CalendarState::new();
+        let mut task = calendar_entry("c_task", "task", "2026-12-18");
+        task.title = "A very long personal task title that must be clipped safely".into();
+        task.body = "bring insurance card".into();
+        task.links.push(keel_wire::CalendarLink {
+            item_id: "k_1".into(),
+            title: "A very long linked Keel card title that must be clipped safely".into(),
+            state: "awaiting_plan_review".into(),
+            pr_url: None,
+        });
+        state.selected = Date::parse("2026-12-18").unwrap();
+        state.set_entries(vec![task]);
+        let (lines, _) = state.agenda_lines(36);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect())
+            .collect();
+        assert!(text.iter().any(|line| line.contains("bring insurance card")), "{text:?}");
+        assert!(text.iter().any(|line| line.contains("plan review")), "{text:?}");
+        assert!(text.iter().all(|line| line.chars().count() <= 50), "{text:?}");
+    }
+
+    #[test]
+    fn the_calendar_status_line_fits_narrow_widths() {
+        let state = CalendarState::new();
+        for width in [20usize, 40, 60, 80, 100] {
+            let line = state.status_line(width);
+            let used: usize = line.spans.iter().map(|span| span.content.chars().count()).sum();
+            assert!(used <= width.max(1), "width {width}: {used}");
+        }
+    }
+
+    #[test]
+    fn wide_calendar_centers_and_caps_the_month_pane() {
+        let mut state = CalendarState::new();
+        state.month = Date::parse("2026-12-01").unwrap();
+        state.selected = Date::parse("2026-12-18").unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(180, 30)).unwrap();
+        terminal
+            .draw(|frame| state.draw(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut titles = Vec::new();
+        for y in 0..buffer.area.height {
+            let mut row = String::new();
+            for x in 0..buffer.area.width {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            if row.contains("calendar") || row.contains("Fri December 18") {
+                titles.push((y, row));
+            }
+        }
+        assert!(!titles.is_empty(), "calendar titles not rendered");
+        let calendar_title = titles
+            .iter()
+            .find(|(_, row)| row.contains("calendar"))
+            .expect("calendar title");
+        let month_start = calendar_title
+            .1
+            .chars()
+            .take_while(|ch| *ch == ' ')
+            .count();
+        assert_eq!(
+            month_start, 30, "calendar should be centered at 180 cols: {:?}",
+            calendar_title.1
+        );
+        let agenda_start = calendar_title
+            .1
+            .find("Fri December 18")
+            .expect("agenda title");
+        assert!(
+            agenda_start < 120,
+            "agenda should stay within the capped view: {}",
+            calendar_title.1
+        );
+        let agenda_title = titles
+            .iter()
+            .find(|(_, row)| row.contains("Fri December 18"))
+            .expect("agenda title");
+        let expected = MONTHS[(state.selected.month - 1) as usize];
+        assert!(
+            agenda_title
+                .1
+                .contains(&format!("Fri {expected} 18")),
+            "agenda title: {}",
+            agenda_title.1
+        );
+    }
+
+    #[test]
+    fn the_calendar_handles_many_terminal_sizes() {
+        let mut state = CalendarState::new();
+        state.selected = Date::parse("2026-12-18").unwrap();
+        state.set_entries(vec![
+            calendar_entry("c_task", "task", "2026-12-18"),
+            calendar_entry("c_release", "release", "2026-12-18"),
+        ]);
+        for (width, height) in [
+            (180, 45),
+            (120, 40),
+            (96, 30),
+            (80, 24),
+            (60, 24),
+            (40, 12),
+            (30, 8),
+            (22, 6),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| state.draw(frame, frame.area()))
+                .unwrap();
+        }
     }
 
     #[test]
