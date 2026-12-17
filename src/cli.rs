@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, Config};
 use crate::daemon::{self, ITEM_STATES};
-use crate::db::{Error, Result};
+use crate::db::{self, Error, Result};
 use crate::http;
 
 pub fn main() -> Result<()> {
@@ -31,6 +31,21 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         }
         Some("-h" | "--help" | "help") => {
             println!("{}", usage());
+            Ok(())
+        }
+        Some("-V" | "--version" | "version") => {
+            let sha = option_env!("KEEL_GIT_SHA").unwrap_or("");
+            let sha = if sha.is_empty() {
+                String::new()
+            } else {
+                format!(" ({sha})")
+            };
+            println!(
+                "keel {}{sha} (wire v{}, schema v{})",
+                env!("CARGO_PKG_VERSION"),
+                keel_wire::VERSION,
+                db::USER_VERSION
+            );
             Ok(())
         }
         Some("serve") => {
@@ -139,6 +154,7 @@ fn usage() -> &'static str {
     "\
 usage:
   keel serve
+  keel --version
   keel status
   keel doctor
   keel tui

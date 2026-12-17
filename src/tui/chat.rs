@@ -15,7 +15,7 @@ use super::Key;
 use worker::{ChatCmd, ChatEvent, ChatWorker};
 
 use crate::db::Result;
-use crate::orchestrator_bridge::{BridgeReply, PendingBridge, BridgeRequest};
+use crate::orchestrator_bridge::{BridgeReply, BridgeRequest, PendingBridge};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChatProposalKind {
