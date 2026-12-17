@@ -1244,6 +1244,7 @@ mod tests {
             fixer_cap: None,
             ops_ready: false,
             ops_note: None,
+            needs: Vec::new(),
             diff_excerpt: None,
             jobs: Vec::new(),
             has_question: false,

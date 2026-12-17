@@ -245,6 +245,7 @@ pub(crate) enum Effect {
     CalendarDone { id: String, done: bool },
     CalendarLink { entry_id: String, item_id: String },
     CalendarUnlink { entry_id: String, item_id: String },
+    RetryNeeds { id: String },
     ShowCard { id: String },
 }
 
@@ -1340,6 +1341,35 @@ fn rest_lines(card: &keel_wire::CardSnap) -> Vec<Line<'static>> {
         }
         lines.extend(md::render(note));
     }
+    if !card.needs.is_empty() {
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            "NEEDS YOU",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )));
+        for step in &card.needs {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", step.label),
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("    run: {}", step.command),
+                Style::default(),
+            )));
+            if !step.check.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("    check: {}", step.check),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        lines.push(Line::from(Span::styled(
+            "  R done, retry (no note)",
+            Style::default().fg(Color::Cyan),
+        )));
+    }
     if let Some(diff) = card.diff.as_deref().filter(|text| !text.is_empty()) {
         if !lines.is_empty() {
             lines.push(Line::from(""));
@@ -2104,6 +2134,7 @@ impl App {
             Key::Char('D') => self.discard_draft(),
             Key::Char('c') => self.begin_compose(),
             Key::Char('C') => self.resolve_pr(),
+            Key::Char('R') => self.retry_needs(),
             Key::Char('p') => self.older_plan(),
             Key::Char('P') => self.current_plan(),
             Key::Char(' ') => self.toggle_option(),
@@ -2692,6 +2723,22 @@ impl App {
         self.begin_confirm(
             "resolve PR conflicts; this can push the feature branch. y confirms, esc cancels",
             Effect::ResolvePr { id },
+        );
+        vec![]
+    }
+
+    fn retry_needs(&mut self) -> Vec<Effect> {
+        let Some(card) = self.card.as_ref() else {
+            return vec![];
+        };
+        if card.needs.is_empty() {
+            self.message = "no needs step on this card".into();
+            return vec![];
+        }
+        let id = card.id.clone();
+        self.begin_confirm(
+            "retry the blocked step with no note. y confirms, esc cancels",
+            Effect::RetryNeeds { id },
         );
         vec![]
     }
@@ -3399,6 +3446,9 @@ pub(crate) fn effect_request(effect: &Effect) -> Option<keel_wire::Request> {
                 item_id: item_id.clone(),
             }
         }
+        Effect::RetryNeeds { id } if render::safe_id(id) => {
+            keel_wire::Request::RetryNeeds { id: id.clone() }
+        }
         Effect::ShowCard { id } if render::safe_id(id) => {
             keel_wire::Request::Card { id: id.clone() }
         }
@@ -3931,6 +3981,25 @@ mod tests {
     }
 
     #[test]
+    fn needs_you_retry_key_confirms_and_targets_the_open_card() {
+        let mut card = sample_card("k_needs", "awaiting_approval");
+        card.needs = vec![keel_wire::NeedsStep {
+            label: "log in".into(),
+            command: "cms auth login".into(),
+            check: "cms auth status".into(),
+        }];
+        let mut app = app(vec![item("k_other", "awaiting_approval")]);
+        app.focus = Focus::Card;
+        app.card = Some(card);
+        assert!(app.on_key(Key::Char('R')).is_empty());
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        assert_eq!(
+            app.on_key(Key::Char('y')),
+            vec![Effect::RetryNeeds { id: "k_needs".into() }]
+        );
+    }
+
+    #[test]
     fn resolve_pr_asks_before_it_can_push() {
         let mut card = sample_card("k_1", "merged");
         card.pr_url = Some("https://example.test/pr/1".into());
@@ -3994,6 +4063,7 @@ mod tests {
             diff: None,
             ops_ready: false,
             ops_note: None,
+            needs: Vec::new(),
             repo_open: false,
             comment_open: true,
         }
@@ -4061,6 +4131,7 @@ mod tests {
             fixer_cap: None,
             ops_ready: false,
             ops_note: None,
+            needs: Vec::new(),
             diff_excerpt: None,
             jobs: Vec::new(),
             has_question: false,

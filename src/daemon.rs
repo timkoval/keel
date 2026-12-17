@@ -570,6 +570,10 @@ fn handle_frame(
             require_frame_id(item_id)?;
             act_calendar_unlink(shared, entry_id, item_id)
         }
+        keel_wire::Request::RetryNeeds { id } => {
+            require_frame_id(id)?;
+            act_retry_needs(shared, id)
+        }
     };
     done.map(act_wire).map_err(proto_fail)
 }
@@ -672,6 +676,7 @@ fn board_row(conn: &Connection, item: &render::BoardItemView) -> Result<keel_wir
         fixer_cap: item.fixer.as_ref().map(|fixer| fixer.cap),
         ops_ready: item.ops_ready,
         ops_note: item.ops_note.clone(),
+        needs: needs_wire(&item.needs),
         diff_excerpt: item.diff.as_ref().map(|text| clip_chars(text, 1500)),
         jobs: item.jobs.iter().map(job_row_wire).collect(),
         has_question: item.question.is_some(),
@@ -962,6 +967,7 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "answer"
             | "ask"
             | "message"
+            | "retry-needs"
     ) {
         return None;
     }
@@ -1138,6 +1144,7 @@ fn mutate_response(
         }),
         "reopen" => item_action(target, action, || reopen_response(shared, id, surface_cli)),
         "message" => item_action(target, action, || message_create_response(shared, id, req)),
+        "retry-needs" => item_action(target, action, || retry_needs_response(shared, id, surface_cli)),
         _ => missing(action),
     }
 }
@@ -1296,6 +1303,7 @@ fn board_post_route(path: &str) -> Option<(&str, &str)> {
             | "repo"
             | "answer"
             | "drop"
+            | "retry-needs"
     ) {
         return None;
     }
@@ -1389,6 +1397,10 @@ fn route_board_post(req: &Request, shared: &Arc<Shared>) -> Response {
         "approve" => board_approve(shared, id),
         "apply" => board_apply(shared, id),
         "reject" => board_reject(shared, id, req),
+        "retry-needs" => match act_retry_needs(shared, id) {
+            Ok(_) => see_other("/board"),
+            Err(err) => board_fail(err),
+        },
         "message" => board_compose(shared, id, req),
         "answer" => board_answer(shared, id, req),
         "drop" => board_drop(shared, id, req),
@@ -1528,6 +1540,27 @@ fn act_calendar_link(shared: &Arc<Shared>, entry_id: &str, item_id: &str) -> Res
         id: entry_id.to_string(),
         state: "calendar".into(),
         detail: "linked".into(),
+    })
+}
+
+fn act_retry_needs(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::retry_needs(&mut conn, id)?;
+    }
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    if state_name == "applying" {
+        maybe_auto_apply(shared, id);
+    } else {
+        maybe_auto_prepare(shared, id);
+    }
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("retry needs {state_name}"),
     })
 }
 
@@ -1815,6 +1848,7 @@ fn card_snap(
         diff: card.diff.clone(),
         ops_ready: card.ops_ready,
         ops_note: card.ops_note.clone(),
+        needs: needs_wire(&card.needs),
         repo_open: repo_form_open(card),
         comment_open: !matches!(card.state.as_str(), "merged" | "dropped" | "done"),
     }
@@ -5727,6 +5761,19 @@ fn reject_response(shared: &Arc<Shared>, id: &str, req: &Request, surface_cli: b
     }
 }
 
+fn retry_needs_response(shared: &Arc<Shared>, id: &str, surface_cli: bool) -> Response {
+    if let Err(err) = require_cli(surface_cli) {
+        return fail(err);
+    }
+    match act_retry_needs(shared, id) {
+        Ok(done) => Response::json(
+            200,
+            json!({ "id": done.id, "state": done.state, "detail": done.detail }),
+        ),
+        Err(err) => fail(err),
+    }
+}
+
 fn retry_response(shared: &Arc<Shared>, id: &str, surface_cli: bool) -> Response {
     if let Err(err) = require_cli(surface_cli) {
         return fail(err);
@@ -6949,6 +6996,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
         let fixer = fixer_count(conn, &id, &state_name)?;
         let (diff, ops_ready, ops_note) =
             ops_fields(&state_name, prepare_json.as_deref(), apply_json.as_deref());
+        let needs = ops_needs(prepare_json.as_deref(), apply_json.as_deref());
         let note = if state_name == "inbox" && !summary.is_empty() {
             Some(summary)
         } else if state_name == "awaiting_merge" {
@@ -6971,6 +7019,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
             diff,
             ops_ready,
             ops_note,
+            needs,
             link: link.filter(|url| state::https_url(url)),
             reason: drop_reason.filter(|text| !text.is_empty()),
             note,
@@ -7006,6 +7055,28 @@ fn latest_detail(conn: &Connection, id: &str, kind: &str) -> Result<Option<Strin
     Ok(detail.filter(|text| !text.is_empty()))
 }
 
+fn ops_needs(
+    prepare_json: Option<&str>,
+    apply_json: Option<&str>,
+) -> Vec<state::NeedsStep> {
+    let needs = state::needs_steps(apply_json);
+    if !needs.is_empty() {
+        return needs;
+    }
+    state::needs_steps(prepare_json)
+}
+
+fn needs_wire(needs: &[state::NeedsStep]) -> Vec<keel_wire::NeedsStep> {
+    needs
+        .iter()
+        .map(|step| keel_wire::NeedsStep {
+            label: step.label.clone(),
+            command: step.command.clone(),
+            check: step.check.clone(),
+        })
+        .collect()
+}
+
 fn ops_fields(
     state: &str,
     prepare_json: Option<&str>,
@@ -7013,6 +7084,7 @@ fn ops_fields(
 ) -> (Option<String>, bool, Option<String>) {
     let dry = state::dry_run_view(prepare_json);
     let failure = state::apply_failure_summary(apply_json);
+    let needs = ops_needs(prepare_json, apply_json);
     let note = if state == "awaiting_approval" {
         let mut parts = Vec::new();
         if !dry.ready {
@@ -7023,6 +7095,9 @@ fn ops_fields(
         }
         if let Some(text) = failure {
             parts.push(format!("not applied: {text}"));
+        }
+        if let Some(step) = needs.first() {
+            parts.push(format!("needs you: {}", step.label));
         }
         if parts.is_empty() {
             None
@@ -7037,7 +7112,7 @@ fn ops_fields(
     } else {
         None
     };
-    let ready = state != "awaiting_approval" || dry.ready;
+    let ready = state != "awaiting_approval" || (dry.ready && needs.is_empty());
     (dry.diff, ready, note)
 }
 
@@ -7305,6 +7380,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                 let reply_target: Option<String> = row.get(18)?;
                 let (diff, ops_ready, ops_note) =
                     ops_fields(&state, prepare_json.as_deref(), apply_json.as_deref());
+                let needs = ops_needs(prepare_json.as_deref(), apply_json.as_deref());
                 Ok(CardView {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -7327,6 +7403,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                     diff,
                     ops_ready,
                     ops_note,
+                    needs,
                     link: row.get(14)?,
                     drop_reason: row.get(15)?,
                     messages: Vec::new(),

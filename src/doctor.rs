@@ -1194,6 +1194,7 @@ mod tests {
             diff: None,
             ops_ready: true,
             ops_note: None,
+            needs: Vec::new(),
             link: None,
             drop_reason: None,
             messages: Vec::new(),

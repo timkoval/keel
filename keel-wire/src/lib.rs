@@ -14,7 +14,8 @@ pub const MAGIC: &[u8; 4] = b"KEEL";
 /// `2` is the board schema. Variant order matches the board, so the byte moved.
 /// `3` adds the calendar.
 /// `4` moves the Unix admin/CLI/MCP surface off HTTP onto postcard.
-pub const VERSION: u8 = 4;
+/// `5` adds `RetryNeeds` for durable ops needs steps.
+pub const VERSION: u8 = 5;
 pub const HEADER_LEN: usize = 16;
 /// Same cap as the HTTP body: a 256 KiB plan, the JSON-escape allowance, and the header slack.
 pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
@@ -160,6 +161,7 @@ pub struct BoardRow {
     pub fixer_cap: Option<i64>,
     pub ops_ready: bool,
     pub ops_note: Option<String>,
+    pub needs: Vec<NeedsStep>,
     pub diff_excerpt: Option<String>,
     pub jobs: Vec<JobRow>,
     pub has_question: bool,
@@ -234,8 +236,16 @@ pub struct CardSnap {
     pub diff: Option<String>,
     pub ops_ready: bool,
     pub ops_note: Option<String>,
+    pub needs: Vec<NeedsStep>,
     pub repo_open: bool,
     pub comment_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeedsStep {
+    pub label: String,
+    pub command: String,
+    pub check: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +353,7 @@ pub enum Request {
     CalendarDone { id: String, done: bool },
     CalendarLink { entry_id: String, item_id: String },
     CalendarUnlink { entry_id: String, item_id: String },
+    RetryNeeds { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +435,7 @@ pub fn request_name(request: &Request) -> &'static str {
         Request::CalendarDone { .. } => "CalendarDone",
         Request::CalendarLink { .. } => "CalendarLink",
         Request::CalendarUnlink { .. } => "CalendarUnlink",
+        Request::RetryNeeds { .. } => "RetryNeeds",
     }
 }
 

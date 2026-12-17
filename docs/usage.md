@@ -216,7 +216,7 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 `keel drop ID` leaves the queue. The card has the same control under the description. The field has to be `drop`, or `drop force` while an agent is holding the card. Any other word leaves the card where it is. `--force` is required while an agent is holding the item, and it stops a Keel-spawned process group. It does not signal an external claim.
 
-`keel reopen ID` returns a done ops item to `preparing`. The daemon then starts prepare, the same way a rejected dry run does. It does not apply the change. A prepare result may include `messages`. When that field is set, it replaces the card's unsent agent drafts. Leaving it out keeps them. A person sends each draft.
+`keel reopen ID` returns a done ops item to `preparing`. A prepare or apply result may carry `needs: [{label, command, check}]`. The card shows a `NEEDS YOU` block and keeps approve hidden until the step is done; `R` on the card, or `keel retry-needs ID`, returns the card to `preparing`/`applying` with no typed note. The next result decides whether the step is clear. The daemon then starts prepare, the same way a rejected dry run does. It does not apply the change. A prepare result may include `messages`. When that field is set, it replaces the card's unsent agent drafts. Leaving it out keeps them. A person sends each draft.
 
 `keel release ID` drops a claim you no longer want. A plan or revise worktree is removed. An implement worktree stays, so the next implement run reuses it.
 
