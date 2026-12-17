@@ -8,9 +8,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::config::Config;
@@ -69,6 +69,126 @@ fn write_backup(conn: &Connection, bak: &Path, tmp: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn restore_from_backup(config: &Config, from: Option<&Path>) -> Result<String> {
+    let from = match from {
+        Some(path) => path.to_path_buf(),
+        None => config.db_path.with_file_name("keel.db.bak"),
+    };
+    let meta = fs::metadata(&from)
+        .map_err(|err| Error::Invalid(format!("restore source {}: {err}", from.display())))?;
+    if !meta.is_file() {
+        return Err(Error::Invalid(format!(
+            "restore source {} is not a file",
+            from.display()
+        )));
+    }
+    if let (Ok(src), Ok(live)) = (fs::canonicalize(&from), fs::canonicalize(&config.db_path)) {
+        if src == live {
+            return Err(Error::Invalid(
+                "restore source is the live database".into(),
+            ));
+        }
+    }
+    let source = Connection::open_with_flags(&from, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let check: String = source.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+    if check != "ok" {
+        return Err(Error::Invalid(format!(
+            "restore source quick_check: {check}"
+        )));
+    }
+    let version: i32 = source.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > db::USER_VERSION || version < 0 {
+        return Err(Error::Invalid(format!(
+            "restore source schema v{version} is not compatible with this binary (v{})",
+            db::USER_VERSION
+        )));
+    }
+    let has_items: i64 = source.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'items'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_items == 0 {
+        return Err(Error::Invalid(
+            "restore source is not a Keel database".into(),
+        ));
+    }
+    drop(source);
+
+    let _lock = crate::daemon::acquire_lock(&config.lock_path).map_err(|err| {
+        Error::Invalid(format!(
+            "{err}; stop keel.service before restoring"
+        ))
+    })?;
+    fs::create_dir_all(&config.data_dir)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let aside = config
+        .db_path
+        .with_file_name(format!("keel.db.pre-restore-{stamp}"));
+    let mut moved = Vec::new();
+    for suffix in ["", "-wal", "-shm"] {
+        let live = suffix_path(&config.db_path, suffix);
+        if live.exists() {
+            let saved = suffix_path(&aside, suffix);
+            fs::rename(&live, &saved)?;
+            moved.push((live, saved));
+        }
+    }
+    let tmp = config.db_path.with_file_name("keel.db.restore.tmp");
+    let result = (|| -> Result<()> {
+        fs::copy(&from, &tmp)?;
+        let mut perms = fs::metadata(&tmp)?.permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&tmp, perms)?;
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&tmp) {
+            let _ = file.sync_all();
+        }
+        fs::rename(&tmp, &config.db_path)?;
+        let conn = db::open_for_restore(&config.db_path)?;
+        let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != db::USER_VERSION {
+            return Err(Error::Invalid(format!(
+                "restored schema v{version} did not migrate to v{}",
+                db::USER_VERSION
+            )));
+        }
+        let check: String = conn.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+        if check != "ok" {
+            return Err(Error::Invalid(format!("restored quick_check: {check}")));
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&config.db_path);
+        let _ = fs::remove_file(suffix_path(&config.db_path, "-wal"));
+        let _ = fs::remove_file(suffix_path(&config.db_path, "-shm"));
+        for (live, saved) in moved.into_iter().rev() {
+            let _ = fs::rename(saved, live);
+        }
+        return Err(err);
+    }
+    let mut summary = format!(
+        "restored {} from {} (schema v{})",
+        config.db_path.display(),
+        from.display(),
+        db::USER_VERSION
+    );
+    if aside.exists() {
+        summary.push_str(&format!("; previous database saved as {}", aside.display()));
+    }
+    Ok(summary)
+}
+
+fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 pub(crate) fn run(db: &Mutex<Connection>, config: &Config) -> Result<Vec<String>> {
@@ -1943,6 +2063,106 @@ mod tests {
         let tcp_response = crate::http::exchange(&mut tcp, "GET", "/v1/doctor", None).unwrap();
         assert_eq!(tcp_response.status, 404);
         drop(running);
+    }
+
+    fn restore_item(conn: &mut Connection, title: &str) {
+        state::create_item(
+            conn,
+            RawIntake {
+                source: "cli".into(),
+                external_id: None,
+                title: title.into(),
+                body: "body".into(),
+                repo: None,
+                target_branch: None,
+                kind: "code".into(),
+                drop_reason: None,
+                link: None,
+                adapter: None,
+                reply_target: None,
+                project: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restore_swaps_the_backup_and_keeps_the_previous_database() {
+        let root = scratch();
+        let _rm = Rm(root.clone());
+        let cfg = crate::config::isolated(&root, 7431);
+        fs::create_dir_all(&cfg.data_dir).unwrap();
+        {
+            let mut conn = crate::db::open(&cfg.db_path).unwrap();
+            restore_item(&mut conn, "from backup");
+            backup_if_stale(&conn, &cfg.db_path).unwrap();
+        }
+        {
+            let mut conn = crate::db::open(&cfg.db_path).unwrap();
+            restore_item(&mut conn, "live only");
+        }
+        let summary = restore_from_backup(&cfg, None).unwrap();
+        assert!(summary.contains("restored"), "{summary}");
+        let conn = Connection::open(&cfg.db_path).unwrap();
+        let titles: Vec<String> = conn
+            .prepare("SELECT title FROM items ORDER BY title")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(titles, vec!["from backup"]);
+        let saved = fs::read_dir(&cfg.data_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("keel.db.pre-restore-")
+            });
+        assert!(saved, "previous database was not kept aside");
+    }
+
+    #[test]
+    fn restore_refuses_while_the_daemon_lock_is_held() {
+        let root = scratch();
+        let _rm = Rm(root.clone());
+        let cfg = crate::config::isolated(&root, 7431);
+        fs::create_dir_all(&cfg.data_dir).unwrap();
+        {
+            let mut conn = crate::db::open(&cfg.db_path).unwrap();
+            restore_item(&mut conn, "from backup");
+            backup_if_stale(&conn, &cfg.db_path).unwrap();
+        }
+        let _lock = crate::daemon::acquire_lock(&cfg.lock_path).unwrap();
+        let err = restore_from_backup(&cfg, None).unwrap_err();
+        assert!(err.to_string().contains("daemon already running"), "{err}");
+    }
+
+    #[test]
+    fn restore_rejects_a_bad_or_incompatible_source() {
+        let root = scratch();
+        let _rm = Rm(root.clone());
+        let cfg = crate::config::isolated(&root, 7431);
+        fs::create_dir_all(&cfg.data_dir).unwrap();
+        {
+            let conn = crate::db::open(&cfg.db_path).unwrap();
+            backup_if_stale(&conn, &cfg.db_path).unwrap();
+        }
+        let bad = root.join("bad.db");
+        fs::write(&bad, "not a database").unwrap();
+        assert!(restore_from_backup(&cfg, Some(&bad)).is_err());
+        let newer = root.join("newer.db");
+        fs::copy(&cfg.db_path, &newer).unwrap();
+        {
+            let conn = Connection::open(&newer).unwrap();
+            conn.pragma_update(None, "user_version", 99).unwrap();
+        }
+        let err = restore_from_backup(&cfg, Some(&newer)).unwrap_err();
+        assert!(err.to_string().contains("not compatible"), "{err}");
+        let err = restore_from_backup(&cfg, Some(&cfg.db_path)).unwrap_err();
+        assert!(err.to_string().contains("live database"), "{err}");
     }
 
     fn git(repo: &Path, args: &[&str]) {

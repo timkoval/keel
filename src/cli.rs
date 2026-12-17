@@ -106,6 +106,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
             }
             Ok(())
         }
+        Some("restore") => restore_cmd(config, &args[1..]),
         Some("tui") => {
             no_args("tui", args)?;
             crate::tui::run(config)
@@ -158,6 +159,7 @@ usage:
   keel --version
   keel status
   keel doctor
+  keel restore [--from PATH] --yes
   keel tui
   keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] [--reply-to JSON] [--project NAME] TITLE
   keel cal add [--date YYYY-MM-DD] [--kind task|release|event|milestone|other] [--time HH:MM] [--end HH:MM] [--body TEXT] [--meta JSON] [--done] TITLE
@@ -1621,6 +1623,37 @@ fn reject_cmd(config: &Config, args: &[String]) -> Result<()> {
         rejected["state"].as_str().unwrap_or(""),
         rejected["item_state"].as_str().unwrap_or("")
     );
+    Ok(())
+}
+
+fn restore_cmd(config: &Config, args: &[String]) -> Result<()> {
+    let mut from: Option<std::path::PathBuf> = None;
+    let mut yes = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--from" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| Error::Invalid("missing value for --from".into()))?;
+                from = Some(std::path::PathBuf::from(value));
+            }
+            "--yes" => yes = true,
+            other => return Err(Error::Invalid(format!("unknown flag {other}"))),
+        }
+        index += 1;
+    }
+    let source = from.unwrap_or_else(|| config.db_path.with_file_name("keel.db.bak"));
+    if !yes {
+        return Err(Error::Invalid(format!(
+            "restore rewrites {} from {}; stop keel.service and rerun with --yes",
+            config.db_path.display(),
+            source.display()
+        )));
+    }
+    let summary = crate::doctor::restore_from_backup(config, Some(&source))?;
+    println!("{summary}");
     Ok(())
 }
 
