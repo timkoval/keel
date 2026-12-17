@@ -2034,7 +2034,7 @@ fn build_prompt(
                 "You cannot post to Teams. messages is optional. When it is set, it replaces this card's unsent agent drafts. Omit it and those drafts stay. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
             );
             push_manual_step_guidance(&mut out, "ready", "dry-run");
-            out.push_str("A durable needs step can be returned in needs instead of holding the session: label, the exact command the person runs, and an optional check command. The card shows Needs you and R retries without a note.\n");
+            out.push_str("A durable needs step can be returned in needs instead of holding the session: label, the exact command the person runs, and an optional check command. Include ready (false while the step blocks) and a non-empty summary. The card shows Needs you and R retries without a note.\n");
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
         Role::Apply => {
@@ -2065,7 +2065,7 @@ fn build_prompt(
                 "applied is true only when the change is in place. false does not finish the card. summary is the reason shown on the board, and the card returns to awaiting approval.\n",
             );
             push_manual_step_guidance(&mut out, "applied", "apply");
-            out.push_str("A durable needs step can be returned in needs instead of holding the session: label, the exact command the person runs, and an optional check command. The card shows Needs you and R retries without a note.\n");
+            out.push_str("A durable needs step can be returned in needs instead of holding the session: label, the exact command the person runs, and an optional check command. Set applied to false and include a summary while the step blocks. The card shows Needs you and R retries without a note.\n");
             out.push_str(&format!("Output path: {}\n", output_path.display()));
         }
     }

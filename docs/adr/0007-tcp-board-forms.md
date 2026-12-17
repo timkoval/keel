@@ -22,12 +22,13 @@ page. Those actions must work without exposing a general API to the tailnet.
   Cross-site and mismatched origins are refused.
 - Board writes call the same daemon action functions as the CLI/TUI; they do
   not open a second write path into SQLite.
-- Unix-socket CLI-only routes generally check `x-keel-surface: cli`. MCP does
-  not send that header and exposes only worker/intake tools. This is a tool
-  schema split, not authentication; a local process can spoof the header.
-- The current exceptions are `note`, `message`, `answer`, `ask`, and `submit`,
-  which do not check the surface. They are reachable over the socket by any
-  local client that knows the route; MCP does not expose them.
+- Unix-socket CLI-only routes check the admin frame's `surface` field (`cli`);
+  the daemon synthesizes the internal route header from it. Orchestrator MCP
+  exposes read/propose tools and sends `mcp`, so it cannot reach human-only
+  verbs. This is a tool schema split, not authentication; the socket is
+  owner-only. The current exceptions are `note`, `message`, `answer`, `ask`,
+  and `submit`, which do not check the surface. They are reachable over the
+  socket by any local client that knows the route; MCP does not expose them.
 - Teams and reply flows are file/outbox based: the daemon writes drafts or
   outbox files, marks stuck drafts, and does not call Teams. A person sends.
 - The board remains GET-only outside the listed form routes; there is no

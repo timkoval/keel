@@ -15,7 +15,7 @@ jobs:
           toolchain: "1.91.1"
           components: rustfmt, clippy
       - name: Test
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --workspace --locked -- --test-threads=1
       - name: Clippy
         # Pre-existing warnings are visible but not a merge gate yet.
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets --locked

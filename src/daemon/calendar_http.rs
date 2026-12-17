@@ -1,3 +1,5 @@
+//! Calendar frame handlers and camel/snake JSON routes.
+
 use super::*;
 
 pub(super) fn calendar_frame(
@@ -12,7 +14,7 @@ pub(super) fn calendar_frame(
     ))
 }
 
-pub(super) fn calendar_snap(entry: calendar::CalendarEntry) -> keel_wire::CalendarEntry {
+fn calendar_snap(entry: calendar::CalendarEntry) -> keel_wire::CalendarEntry {
     keel_wire::CalendarEntry {
         id: entry.id,
         kind: entry.kind,
@@ -36,7 +38,7 @@ pub(super) fn calendar_snap(entry: calendar::CalendarEntry) -> keel_wire::Calend
     }
 }
 
-pub(super) fn calendar_draft(draft: &keel_wire::CalendarDraft) -> calendar::CalendarDraft {
+fn calendar_draft(draft: &keel_wire::CalendarDraft) -> calendar::CalendarDraft {
     calendar::CalendarDraft {
         id: draft.id.clone(),
         kind: draft.kind.clone(),
@@ -118,7 +120,7 @@ pub(super) fn act_calendar_unlink(shared: &Arc<Shared>, entry_id: &str, item_id:
     })
 }
 
-pub(super) fn calendar_path(path: &str) -> Option<(&str, Option<&str>)> {
+fn calendar_path(path: &str) -> Option<(&str, Option<&str>)> {
     let rest = path.strip_prefix("/v1/calendar/")?;
     let mut parts = rest.split('/');
     let id = parts.next().filter(|id| !id.is_empty())?;
@@ -129,7 +131,7 @@ pub(super) fn calendar_path(path: &str) -> Option<(&str, Option<&str>)> {
     Some((id, action))
 }
 
-pub(super) fn json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
+fn json_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
     serde_json::from_slice(body).map_err(|err| Error::Invalid(format!("json: {err}")))
 }
 
@@ -270,4 +272,3 @@ pub(super) fn calendar_action_response(shared: &Shared, path: &str, body: &[u8])
         Some(_) => missing(path),
     }
 }
-

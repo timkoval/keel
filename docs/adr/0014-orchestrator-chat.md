@@ -1,6 +1,6 @@
 # ADR 0014: Embedded orchestrator chat in the TUI
 
-- Status: Accepted (chat, transcripts, session resume, usage stats, calendar reads, and Grok backend implemented; skills and voice remain follow-ups)
+- Status: Accepted (chat, transcripts, session resume, usage stats, calendar reads, skills, and Claude/Grok backends implemented; voice remains a follow-up)
 - Date: 2026-12-16
 - Scope: TUI chat view, MCP bridge, confirmed writes, skills, voice
 
@@ -37,14 +37,18 @@ views.
 - The orchestrator stays separate from worker sessions; if work is needed, it
   files an inbox card or proposes an existing card action.
 - The board is the memory, not the transcript. Chat transcripts are appended to
-  `<data_dir>/chat/transcript.jsonl`, the session id is stored at
-  `<data_dir>/chat/session` for resume, and the status line shows the last
-  turn's cost/token usage when available. Skills and voice remain follow-ups.
+  `<data_dir>/chat/transcript.jsonl` (bounded loading to the last 512 KiB), the
+  session id is stored per adapter at `<data_dir>/chat/session-<adapter>` for
+  resume, and the status line shows the last turn's cost/token usage when
+  available. Voice remains a follow-up.
 - `[orchestrator] adapter = "claude" | "grok"` selects the chat backend;
   `[orchestrator] calendar_read = true` adds read-only `keel_calendar_list` and
-  `keel_calendar_show` tools (off by default).
-- Grok uses per-turn `grok --single --resume` runs with a project-scoped
-  orchestrator MCP config and the same proposal bridge/transcript path.
+  `keel_calendar_show` tools (off by default); `[orchestrator] skills` appends
+  configured skill files to the chat prompt.
+- Grok uses per-turn `grok --single --resume` runs with an isolated `GROK_HOME`
+  under the data directory, a Keel MCP server definition, and only the
+  `search_tool`/`use_tool` MCP meta-tools available, sharing the proposal
+  bridge/transcript path.
 
 ## Consequences
 
@@ -52,9 +56,9 @@ views.
   model turn cannot freeze rendering.
 - The confirmed-write queue is required before the orchestrator can drive
   cards; the existing wire verbs and daemon guards remain the authority.
-- Grok needs MCP server wiring in its ACP `session/new`/`session/load`, and
-  its answer/question path differs from Claude's. Live Claude turns on the
-  build host remain unverified until the CLI is logged in.
+- Grok headless turns auto-deny calls that permission rules refuse; the
+  orchestrator exposes no shell/file tools in the first place. Live Claude
+  turns on the build host remain unverified until the CLI is logged in.
 - The proposal mechanism does not change worker claims, leases, or merge
   rules.
 

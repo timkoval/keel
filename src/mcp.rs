@@ -55,6 +55,7 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "propose_calendar_delete",
     "propose_calendar_link",
     "propose_calendar_unlink",
+    "propose_retry_needs",
 ];
 
 const PROPOSAL_TOOLS: &[&str] = &[
@@ -81,6 +82,7 @@ const PROPOSAL_TOOLS: &[&str] = &[
     "propose_calendar_delete",
     "propose_calendar_link",
     "propose_calendar_unlink",
+    "propose_retry_needs",
 ];
 
 pub(crate) fn orchestrator_tool_names(config: &Config) -> Vec<&'static str> {
@@ -678,6 +680,15 @@ fn orchestrator_tool_defs(config: &Config) -> Vec<Value> {
                     "item_id": { "type": "string" }
                 },
                 "required": ["entry_id", "item_id"]
+            }),
+        ),
+        tool(
+            "propose_retry_needs",
+            "Propose retrying a card's waiting needs step after the operator ran it.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
             }),
         ),
     ];

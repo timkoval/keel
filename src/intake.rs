@@ -28,7 +28,7 @@ pub(crate) fn skill_id(skill: &str) -> Result<String> {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
     if !ok {
         return Err(Error::Invalid(format!(
-            "intake skill {skill:?} is not a name"
+            "skill {skill:?} is not a name"
         )));
     }
     Ok(name.to_string())

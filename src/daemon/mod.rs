@@ -34,10 +34,14 @@ use crate::render::{
 use crate::state::{self, RawIntake};
 
 mod admin;
-use admin::*;
+use admin::admin_response;
 
 mod calendar_http;
-use calendar_http::*;
+use calendar_http::{
+    act_calendar_add, act_calendar_delete, act_calendar_done, act_calendar_link,
+    act_calendar_unlink, act_calendar_update, calendar_add_response, calendar_action_response,
+    calendar_delete_response, calendar_frame, calendar_get_response, calendar_list_response,
+};
 
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
@@ -6669,7 +6673,7 @@ fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
         let fixer = fixer_count(conn, &id, &state_name)?;
         let (diff, ops_ready, ops_note) =
             ops_fields(&state_name, prepare_json.as_deref(), apply_json.as_deref());
-        let needs = ops_needs(prepare_json.as_deref(), apply_json.as_deref());
+        let needs = ops_needs(&state_name, prepare_json.as_deref(), apply_json.as_deref());
         let note = if state_name == "inbox" && !summary.is_empty() {
             Some(summary)
         } else if state_name == "awaiting_merge" {
@@ -6729,9 +6733,13 @@ fn latest_detail(conn: &Connection, id: &str, kind: &str) -> Result<Option<Strin
 }
 
 fn ops_needs(
+    state: &str,
     prepare_json: Option<&str>,
     apply_json: Option<&str>,
 ) -> Vec<state::NeedsStep> {
+    if state != "awaiting_approval" {
+        return Vec::new();
+    }
     let needs = state::needs_steps(apply_json);
     if !needs.is_empty() {
         return needs;
@@ -6757,7 +6765,7 @@ fn ops_fields(
 ) -> (Option<String>, bool, Option<String>) {
     let dry = state::dry_run_view(prepare_json);
     let failure = state::apply_failure_summary(apply_json);
-    let needs = ops_needs(prepare_json, apply_json);
+    let needs = ops_needs(state, prepare_json, apply_json);
     let note = if state == "awaiting_approval" {
         let mut parts = Vec::new();
         if !dry.ready {
@@ -7053,7 +7061,7 @@ fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
                 let reply_target: Option<String> = row.get(18)?;
                 let (diff, ops_ready, ops_note) =
                     ops_fields(&state, prepare_json.as_deref(), apply_json.as_deref());
-                let needs = ops_needs(prepare_json.as_deref(), apply_json.as_deref());
+                let needs = ops_needs(&state, prepare_json.as_deref(), apply_json.as_deref());
                 Ok(CardView {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -8040,6 +8048,9 @@ fn plan_response(shared: &Shared, id: &str, rev: Option<i64>) -> Response {
         return missing(&format!("{id}/plan"));
     }
     let rev = rev.unwrap_or(current);
+    if rev < 1 || rev > current {
+        return missing(&format!("{id}/plan r{rev}"));
+    }
     let path = plan_file(shared, id, rev);
     // The current page is a projection of the stored JSON. Re-render it so a
     // layout fix reaches a plan that was written by an older binary. Older

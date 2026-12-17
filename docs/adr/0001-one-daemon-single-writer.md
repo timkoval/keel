@@ -13,18 +13,23 @@ spec fixed the v1 shape around one daemon and one SQLite file.
 
 ## Decision
 
-- `keel serve` is one process and the only writer of the SQLite database.
+- `keel serve` is one process and the only live writer of the SQLite database.
+  The offline exception is `keel restore`, which opens the database directly
+  only while the daemon lock is free.
 - CLI, TUI, and MCP talk to the daemon over the Unix socket. They do not open
   SQLite. MCP is a stdio JSON-RPC proxy over that socket.
 - The document port is loopback HTTP. It serves rendered documents and the
   board; mutations use the socket except for the same-origin board forms
   recorded in ADR 0007.
 - Board/TUI reads use the versioned postcard wire protocol in `keel-wire`.
-  Variants are append-only; a schema change bumps `VERSION` (currently 4).
+  Variants are append-only; a schema change bumps `VERSION` (currently 6).
   The Unix admin surface also uses postcard frames (ADR 0015).
-- MCP exposes only the worker/intake tools and deliberately does not send
-  `x-keel-surface: cli`, so it cannot reach human-only verbs. The surface
-  header is a schema split, not an authentication boundary.
+- MCP has two modes: worker/intake tools, and the orchestrator mode
+  (`--mode orchestrator`) with read-only board/card/review tools, opt-in
+  calendar reads, and `propose_*` writes confirmed by the TUI. Admin frames
+  carry the `surface` field (`cli`, `mcp`, `internal`) and the daemon
+  synthesizes the route context; the surface split is not an authentication
+  boundary because the Unix socket is owner-only.
 
 ## Consequences
 

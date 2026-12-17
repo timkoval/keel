@@ -263,19 +263,13 @@ fn resolve(spec: Spec) -> Result<Config> {
                         .map(str::trim)
                         .filter(|name| !name.is_empty())
                         .map(|name| {
-                            if name.len() > 64
-                                || !name
-                                    .chars()
-                                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-                            {
-                                Err(Error::Invalid(format!(
-                                    "orchestrator skills name {name:?} is not valid"
-                                )))
-                            } else {
-                                Ok(name.to_string())
-                            }
+                            crate::intake::skill_id(name).map_err(|err| {
+                                Error::Invalid(format!("orchestrator skills: {err}"))
+                            })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    chat_skills.sort();
+                    chat_skills.dedup();
                 }
                 teams_raw = parsed.teams;
             }
@@ -1008,6 +1002,41 @@ mod tests {
         bad.xdg_config_home = Some(dir.join("cfg"));
         let err = resolve(bad).unwrap_err();
         assert!(err.to_string().contains("project"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orchestrator_skills_accept_the_keel_prefix_and_dedupe() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-cfg-orch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[orchestrator]\nskills = \"keel:teams-intake, teams-intake\"\nadapter = \"grok\"\ncalendar_read = true\n",
+        )
+        .unwrap();
+        let mut good = spec("/home/op");
+        good.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(good).unwrap();
+        assert_eq!(cfg.chat_skills, vec!["teams-intake"]);
+        assert_eq!(cfg.chat_adapter, "grok");
+        assert!(cfg.orchestrator_calendar);
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[orchestrator]\nskills = \"bad name\"\n",
+        )
+        .unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        let err = resolve(bad).unwrap_err();
+        assert!(err.to_string().contains("orchestrator skills"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
