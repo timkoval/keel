@@ -13,7 +13,6 @@ const FORM_FIELDS: usize = 6;
 const FORM_LABELS: [&str; FORM_FIELDS] = ["title", "kind", "date", "time", "end", "notes"];
 const MONTH_WIDTH_WIDE: u16 = 37;
 const MONTH_WIDTH_COMPACT: u16 = 31;
-const CALENDAR_MAX_WIDTH: u16 = 120;
 const CALENDAR_MIN_SPLIT: u16 = 80;
 const CELL_WIDE: usize = 5;
 
@@ -637,14 +636,7 @@ impl CalendarState {
     }
 
     pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let view_w = area.width.min(CALENDAR_MAX_WIDTH);
-        let view_x = area.x + area.width.saturating_sub(view_w) / 2;
-        let content = Rect {
-            x: view_x,
-            y: area.y,
-            width: view_w,
-            height: area.height,
-        };
+        let content = area;
         if content.width >= CALENDAR_MIN_SPLIT {
             let month_w = if content.width >= 96 {
                 MONTH_WIDTH_WIDE
@@ -1642,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_calendar_centers_and_caps_the_month_pane() {
+    fn wide_calendar_anchors_the_month_left_and_gives_the_rest_to_the_agenda() {
         let mut state = CalendarState::new();
         state.month = Date::parse("2026-12-01").unwrap();
         state.selected = Date::parse("2026-12-18").unwrap();
@@ -1672,17 +1664,23 @@ mod tests {
             .take_while(|ch| *ch == ' ')
             .count();
         assert_eq!(
-            month_start, 30, "calendar should be centered at 180 cols: {:?}",
+            month_start, 0, "calendar should be anchored left at 180 cols: {:?}",
             calendar_title.1
         );
         let agenda_start = calendar_title
             .1
             .find("Fri December 18")
+            .map(|byte| calendar_title.1[..byte].chars().count().saturating_sub(2))
             .expect("agenda title");
-        assert!(
-            agenda_start < 120,
-            "agenda should stay within the capped view: {}",
+        assert_eq!(
+            agenda_start, MONTH_WIDTH_WIDE as usize,
+            "agenda should take the rest of the row: {}",
             calendar_title.1
+        );
+        assert_eq!(
+            calendar_title.1.chars().count(),
+            180,
+            "calendar should span the available width"
         );
         let agenda_title = titles
             .iter()
