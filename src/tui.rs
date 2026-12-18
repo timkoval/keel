@@ -3566,6 +3566,7 @@ mod tests {
             pr_skills: std::collections::BTreeMap::new(),
             chat_bridge: None,
             chat_adapter: "claude".into(),
+            chat_model: None,
             orchestrator_calendar: false,
             chat_skills: Vec::new(),
         };

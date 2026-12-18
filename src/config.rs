@@ -75,6 +75,8 @@ pub struct Config {
     pub chat_bridge: Option<PathBuf>,
     /// TUI chat backend. `claude` or `grok`.
     pub chat_adapter: String,
+    /// Optional model id passed to the chat backend (`--model`).
+    pub chat_model: Option<String>,
     /// Let the orchestrator read personal calendar entries.
     pub orchestrator_calendar: bool,
     /// Skill names whose `SKILL.md` is appended to the chat system prompt.
@@ -203,6 +205,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut pr_skill = None;
     let mut pr_skills = BTreeMap::new();
     let mut chat_adapter = "claude".to_string();
+    let mut chat_model = None;
     let mut orchestrator_calendar = false;
     let mut chat_skills: Vec<String> = Vec::new();
     let mut work_root_raw = None;
@@ -238,13 +241,31 @@ fn resolve(spec: Spec) -> Result<Config> {
                 pr_skill = parsed.pr_skill;
                 pr_skills = parsed.pr_skills;
                 for key in parsed.orchestrator.keys() {
-                    if key != "adapter" && key != "calendar_read" && key != "skills" {
+                    if key != "adapter"
+                        && key != "model"
+                        && key != "calendar_read"
+                        && key != "skills"
+                    {
                         return Err(Error::Invalid(format!("unknown orchestrator.{key}")));
                     }
                 }
                 if let Some(value) = parsed.orchestrator.get("adapter") {
                     chat_adapter = parse_worker_adapter(value)
                         .map_err(|err| Error::Invalid(format!("orchestrator.adapter: {err}")))?;
+                }
+                if let Some(value) = parsed.orchestrator.get("model") {
+                    let value = value.trim();
+                    if value.is_empty()
+                        || value.len() > 128
+                        || !value
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':'))
+                    {
+                        return Err(Error::Invalid(format!(
+                            "orchestrator.model {value:?} is not a model id"
+                        )));
+                    }
+                    chat_model = Some(value.to_string());
                 }
                 if let Some(value) = parsed.orchestrator.get("calendar_read") {
                     orchestrator_calendar = match value.as_str() {
@@ -337,6 +358,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         pr_skills,
         chat_bridge,
         chat_adapter,
+        chat_model,
         orchestrator_calendar,
         chat_skills,
     })
@@ -835,6 +857,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         pr_skills: BTreeMap::new(),
         chat_bridge: None,
         chat_adapter: "claude".into(),
+        chat_model: None,
         orchestrator_calendar: false,
         chat_skills: Vec::new(),
     }
@@ -1018,7 +1041,7 @@ mod tests {
         fs::create_dir_all(dir.join("cfg/keel")).unwrap();
         fs::write(
             dir.join("cfg/keel/config.toml"),
-            "[orchestrator]\nskills = \"keel:teams-intake, teams-intake\"\nadapter = \"grok\"\ncalendar_read = true\n",
+            "[orchestrator]\nskills = \"keel:teams-intake, teams-intake\"\nadapter = \"grok\"\nmodel = \"deepseek-v4.1-flash\"\ncalendar_read = true\n",
         )
         .unwrap();
         let mut good = spec("/home/op");
@@ -1026,6 +1049,7 @@ mod tests {
         let cfg = resolve(good).unwrap();
         assert_eq!(cfg.chat_skills, vec!["teams-intake"]);
         assert_eq!(cfg.chat_adapter, "grok");
+        assert_eq!(cfg.chat_model.as_deref(), Some("deepseek-v4.1-flash"));
         assert!(cfg.orchestrator_calendar);
 
         fs::write(

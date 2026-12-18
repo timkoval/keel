@@ -41,7 +41,9 @@ views.
   session id is stored per adapter at `<data_dir>/chat/session-<adapter>` for
   resume, and the status line shows the last turn's cost/token usage when
   available. Voice remains a follow-up.
-- `[orchestrator] adapter = "claude" | "grok"` selects the chat backend;
+- `[orchestrator] adapter = "claude" | "grok"` selects the chat backend and
+  optional `model` passes `--model` (Grok also gets the matching model/provider
+  definitions copied into its isolated `GROK_HOME`);
   `[orchestrator] calendar_read = true` adds read-only `keel_calendar_list` and
   `keel_calendar_show` tools (off by default); `[orchestrator] skills` appends
   configured skill files to the chat prompt.
