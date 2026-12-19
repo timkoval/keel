@@ -4340,4 +4340,9 @@ fn remote_token_is_created_private_and_pairing_payload_has_expected_shape() {
     assert_eq!(payload["token"], token);
     assert_eq!(crate::remote::ct_eq(b"abc", b"abc"), true);
     assert_eq!(crate::remote::ct_eq(b"abc", b"abd"), false);
+    let mut bad = cfg.clone();
+    bad.remote.token = Some("short".into());
+    assert!(crate::remote::load_or_create_token(&bad).is_err());
+    bad.remote.token = Some("bad token with spaces".into());
+    assert!(crate::remote::load_or_create_token(&bad).is_err());
 }
