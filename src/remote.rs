@@ -18,6 +18,8 @@ pub fn read_token_file(path: &Path) -> Result<Option<String>> {
             if token.is_empty() {
                 return Err(Error::Invalid(format!("{} is empty", path.display())));
             }
+            validate_token(&token)
+                .map_err(|err| Error::Invalid(format!("{}: {err}", path.display())))?;
             let mode = fs::metadata(path)?.permissions().mode() & 0o077;
             if mode != 0 {
                 return Err(Error::Invalid(format!(
@@ -34,10 +36,7 @@ pub fn read_token_file(path: &Path) -> Result<Option<String>> {
 
 pub fn load_or_create_token(config: &Config) -> Result<String> {
     if let Some(token) = config.remote.token.as_deref() {
-        let token = token.trim();
-        if token.len() < 16 {
-            return Err(Error::Invalid("remote token is too short".into()));
-        }
+        let token = validate_token(token)?;
         return Ok(token.to_string());
     }
     let path = token_path(config);
@@ -46,6 +45,20 @@ pub fn load_or_create_token(config: &Config) -> Result<String> {
     }
     let token = generate_token()?;
     write_token_file(&path, &token)?;
+    Ok(token)
+}
+
+pub fn validate_token(raw: &str) -> Result<&str> {
+    let token = raw.trim();
+    let ok = (16..=256).contains(&token.len())
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
+    if !ok {
+        return Err(Error::Invalid(
+            "remote token must be 16-256 ASCII letters, digits, '-' or '_'".into(),
+        ));
+    }
     Ok(token)
 }
 
@@ -61,11 +74,24 @@ pub fn write_token_file(path: &Path, token: &str) -> Result<()> {
         fs::set_permissions(parent, perms)?;
     }
     let tmp = path.with_extension("token.tmp");
-    fs::write(&tmp, format!("{token}\n"))?;
-    let mut perms = fs::metadata(&tmp)?.permissions();
-    perms.set_mode(0o600);
-    fs::set_permissions(&tmp, perms)?;
+    let _ = fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        writeln!(file, "{token}")?;
+        file.sync_all()?;
+    }
     fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -127,6 +153,7 @@ pub fn pairing_json(config: &Config, token: &str) -> serde_json::Value {
 }
 
 pub fn pairing_qr(payload: &serde_json::Value) -> Result<String> {
+
     let text = serde_json::to_string(payload).map_err(|err| Error::Invalid(err.to_string()))?;
     let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
         .map_err(|err| Error::Invalid(format!("qr: {err}")))?;
@@ -213,17 +240,14 @@ pub fn inspect_apk_cached(cache: &std::sync::Mutex<Option<ApkInfo>>, config: &Co
     let meta = fs::metadata(&path).ok()?;
     let modified = meta.modified().ok();
     let size = meta.len();
-    if let Ok(guard) = cache.lock() {
-        if let Some(cached) = guard.as_ref() {
-            if cached.path == path && cached.modified == modified && cached.size == size {
-                return Some(cached.clone());
-            }
+    let mut guard = cache.lock().ok()?;
+    if let Some(cached) = guard.as_ref() {
+        if cached.path == path && cached.modified == modified && cached.size == size {
+            return Some(cached.clone());
         }
     }
     let info = inspect_apk(config)?;
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(info.clone());
-    }
+    *guard = Some(info.clone());
     Some(info)
 }
 

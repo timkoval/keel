@@ -151,6 +151,11 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
     };
     unix.set_nonblocking(true)?;
     tcp.set_nonblocking(true)?;
+    if !config.remote.enabled && config.remote.token.is_some() {
+        return Err(Error::Invalid(
+            "remote.token is set while remote.enabled is false".into(),
+        ));
+    }
     let remote_token = if config.remote.enabled {
         Some(crate::remote::load_or_create_token(config)?)
     } else {
