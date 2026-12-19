@@ -175,11 +175,12 @@ pub fn pairing_qr(payload: &serde_json::Value) -> Result<String> {
         for x in 0..n {
             let top = dark(x, y);
             let bottom = if y + 1 < n { dark(x, y + 1) } else { false };
+            // On a dark terminal the quiet zone is white (`█`) and dark modules are spaces.
             match (top, bottom) {
-                (true, true) => out.push('█'),
-                (true, false) => out.push('▀'),
-                (false, true) => out.push('▄'),
-                (false, false) => out.push(' '),
+                (true, true) => out.push(' '),
+                (true, false) => out.push('▄'),
+                (false, true) => out.push('▀'),
+                (false, false) => out.push('█'),
             }
         }
         out.push('\n');

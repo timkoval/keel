@@ -134,6 +134,16 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
     // flock is ours, so a second runtime dir cannot open the same database.
     let _lock = acquire_lock(&config.lock_path)?;
     ensure_private_dir(&config.runtime_dir)?;
+    if !config.remote.enabled && config.remote.token.is_some() {
+        return Err(Error::Invalid(
+            "remote.token is set while remote.enabled is false".into(),
+        ));
+    }
+    let remote_token = if config.remote.enabled {
+        Some(crate::remote::load_or_create_token(config)?)
+    } else {
+        None
+    };
     let _ = fs::remove_file(&config.socket_path);
     let unix = bind_socket(&config.socket_path)?;
     let tcp = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], config.port))) {
@@ -151,16 +161,6 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
     };
     unix.set_nonblocking(true)?;
     tcp.set_nonblocking(true)?;
-    if !config.remote.enabled && config.remote.token.is_some() {
-        return Err(Error::Invalid(
-            "remote.token is set while remote.enabled is false".into(),
-        ));
-    }
-    let remote_token = if config.remote.enabled {
-        Some(crate::remote::load_or_create_token(config)?)
-    } else {
-        None
-    };
     let wire = if config.remote.enabled {
         let bind = config
             .remote
