@@ -81,6 +81,21 @@ pub struct Config {
     pub orchestrator_calendar: bool,
     /// Skill names whose `SKILL.md` is appended to the chat system prompt.
     pub chat_skills: Vec<String>,
+    /// Optional remote TCP/OTA settings (`[remote]`).
+    pub remote: RemoteConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RemoteConfig {
+    pub enabled: bool,
+    pub wire_bind: Option<String>,
+    pub token: Option<String>,
+    pub host_name: Option<String>,
+    pub pair_wire: Option<String>,
+    pub pair_ota: Option<String>,
+    pub apk: Option<PathBuf>,
+    pub apk_version_code: Option<i64>,
+    pub apk_version_name: Option<String>,
 }
 
 pub(crate) fn default_chat_bridge(runtime_dir: &Path) -> PathBuf {
@@ -208,6 +223,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut chat_model = None;
     let mut orchestrator_calendar = false;
     let mut chat_skills: Vec<String> = Vec::new();
+    let mut remote = RemoteConfig::default();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -292,11 +308,54 @@ fn resolve(spec: Spec) -> Result<Config> {
                     chat_skills.sort();
                     chat_skills.dedup();
                 }
+                for key in parsed.remote.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "enabled"
+                            | "wire_bind"
+                            | "token"
+                            | "host_name"
+                            | "pair_wire"
+                            | "pair_ota"
+                            | "apk"
+                            | "apk_version_code"
+                            | "apk_version_name"
+                    ) {
+                        return Err(Error::Invalid(format!("unknown remote.{key}")));
+                    }
+                }
+                if let Some(value) = parsed.remote.get("enabled") {
+                    remote.enabled = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(Error::Invalid(
+                                "remote.enabled must be true or false".into(),
+                            ))
+                        }
+                    };
+                }
+                remote.wire_bind = parsed.remote.get("wire_bind").cloned();
+                remote.token = parsed.remote.get("token").cloned();
+                remote.host_name = parsed.remote.get("host_name").cloned();
+                remote.pair_wire = parsed.remote.get("pair_wire").cloned();
+                remote.pair_ota = parsed.remote.get("pair_ota").cloned();
+                remote.apk = parsed.remote.get("apk").cloned().map(PathBuf::from);
+                remote.apk_version_code = match parsed.remote.get("apk_version_code") {
+                    None => None,
+                    Some(value) => Some(value.parse::<i64>().map_err(|_| {
+                        Error::Invalid("remote.apk_version_code is not a number".into())
+                    })?),
+                };
+                remote.apk_version_name = parsed.remote.get("apk_version_name").cloned();
                 teams_raw = parsed.teams;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound && !explicit => {}
             Err(err) => return Err(err.into()),
         }
+    }
+    if let Some(token) = env_string("KEEL_REMOTE_TOKEN") {
+        remote.token = Some(token);
     }
     if let Some(value) = spec.profile.as_deref() {
         profile = value.to_string();
@@ -334,6 +393,18 @@ fn resolve(spec: Spec) -> Result<Config> {
         Some(dir) => dir.join("keel").join(&profile),
         None => data_dir.clone(),
     };
+    if let Some(apk) = remote.apk.take() {
+        remote.apk = Some(expand_home(&apk.to_string_lossy(), &spec.home, "remote.apk")?);
+    }
+    if let Some(bind) = &remote.wire_bind {
+        validate_wire_bind(bind)?;
+        let wire_port = bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        if remote.enabled && wire_port == Some(port) {
+            return Err(Error::Invalid(
+                "remote.wire_bind must not use the document port".into(),
+            ));
+        }
+    }
     let chat_bridge = Some(default_chat_bridge(&runtime_dir));
     Ok(Config {
         profile,
@@ -361,6 +432,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         chat_model,
         orchestrator_calendar,
         chat_skills,
+        remote,
     })
 }
 
@@ -447,6 +519,18 @@ pub(crate) fn scratch_dir(work_root: &Path) -> PathBuf {
     work_root.join("scratch")
 }
 
+fn validate_wire_bind(value: &str) -> Result<()> {
+    let addr: std::net::SocketAddr = value
+        .parse()
+        .map_err(|_| Error::Invalid(format!("remote.wire_bind {value:?} is not host:port")))?;
+    if addr.port() == 0 {
+        return Err(Error::Invalid(
+            "remote.wire_bind port must be fixed".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_port(value: &str) -> Result<u16> {
     let port: u16 = value
         .trim()
@@ -469,6 +553,7 @@ struct ParsedConfig {
     pr_skill: Option<String>,
     pr_skills: BTreeMap<String, String>,
     orchestrator: BTreeMap<String, String>,
+    remote: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -479,6 +564,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut adapters: BTreeMap<String, String> = BTreeMap::new();
     let mut pr_skills: BTreeMap<String, String> = BTreeMap::new();
     let mut orchestrator: BTreeMap<String, String> = BTreeMap::new();
+    let mut remote: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -529,6 +615,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
             Section::Orchestrator => {
                 orchestrator.insert(key.to_string(), value);
+            }
+            Section::Remote => {
+                remote.insert(key.to_string(), value);
             }
         }
     }
@@ -634,6 +723,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         pr_skill,
         pr_skills,
         orchestrator,
+        remote,
     })
 }
 
@@ -712,6 +802,7 @@ enum Section {
     Adapters,
     PrSkills,
     Orchestrator,
+    Remote,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -733,6 +824,9 @@ fn parse_section(line: &str) -> Result<Section> {
     }
     if name == "orchestrator" {
         return Ok(Section::Orchestrator);
+    }
+    if name == "remote" {
+        return Ok(Section::Remote);
     }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
@@ -860,6 +954,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         chat_model: None,
         orchestrator_calendar: false,
         chat_skills: Vec::new(),
+        remote: RemoteConfig::default(),
     }
 }
 
@@ -878,6 +973,47 @@ mod tests {
             port: None,
             publish_root: None,
         }
+    }
+
+    #[test]
+    fn remote_config_parses_and_validates_bind_and_unknown_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-cfg-remote-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[remote]\nenabled = true\nwire_bind = \"127.0.0.1:7444\"\nhost_name = \"desk\"\npair_wire = \"tls://desk.ts.net:7432\"\npair_ota = \"https://desk.ts.net:8445\"\napk = \"~/keel.apk\"\n",
+        )
+        .unwrap();
+        let mut good = spec("/home/op");
+        good.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(good).unwrap();
+        assert!(cfg.remote.enabled);
+        assert_eq!(cfg.remote.wire_bind.as_deref(), Some("127.0.0.1:7444"));
+        assert_eq!(cfg.remote.host_name.as_deref(), Some("desk"));
+        assert_eq!(cfg.remote.apk, Some(PathBuf::from("/home/op/keel.apk")));
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[remote]\nenabled = true\nwire_bind = \"127.0.0.1:7431\"\n",
+        )
+        .unwrap();
+        let mut collision = spec("/home/op");
+        collision.xdg_config_home = Some(dir.join("cfg"));
+        let err = resolve(collision).unwrap_err();
+        assert!(err.to_string().contains("document port"), "{err}");
+
+        fs::write(dir.join("cfg/keel/config.toml"), "[remote]\nbogus = 1\n").unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(bad).unwrap_err().to_string().contains("unknown remote.bogus"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

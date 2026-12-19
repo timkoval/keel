@@ -3569,6 +3569,7 @@ mod tests {
             chat_model: None,
             orchestrator_calendar: false,
             chat_skills: Vec::new(),
+            remote: Default::default(),
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");

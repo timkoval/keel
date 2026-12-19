@@ -51,6 +51,8 @@ const LEASE_CAP: i64 = 4;
 /// Abort starts the count over. This is what stops a review loop from spending
 /// another Grok session every pass.
 const RESOLVE_CAP: i64 = 3;
+const MAX_WIRE_CONNS: usize = 16;
+const WIRE_IDLE: Duration = Duration::from_secs(90);
 
 pub(crate) const ITEM_STATES: &[&str] = &[
     "inbox",
@@ -87,6 +89,20 @@ struct Shared {
     intake_busy: Mutex<std::collections::BTreeSet<String>>,
     /// `repo` + NUL + branch, while that pull-request skill run has not returned.
     pr_busy: Mutex<std::collections::BTreeSet<String>>,
+    /// Optional pairing token for the remote TCP/OTA surface.
+    remote_token: Option<String>,
+    /// Cached APK metadata for OTA replies.
+    apk_cache: Mutex<Option<crate::remote::ApkInfo>>,
+    /// Open TCP wire connections.
+    wire_conns: std::sync::atomic::AtomicUsize,
+}
+
+struct WireConnGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for WireConnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct LockGuard {
@@ -135,6 +151,33 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
     };
     unix.set_nonblocking(true)?;
     tcp.set_nonblocking(true)?;
+    let remote_token = if config.remote.enabled {
+        Some(crate::remote::load_or_create_token(config)?)
+    } else {
+        None
+    };
+    let wire = if config.remote.enabled {
+        let bind = config
+            .remote
+            .wire_bind
+            .as_deref()
+            .unwrap_or("127.0.0.1:7432");
+        let listener = match TcpListener::bind(bind) {
+            Ok(listener) => listener,
+            Err(err) => {
+                drop(unix);
+                let _ = fs::remove_file(&config.socket_path);
+                return Err(Error::Io(std::io::Error::new(
+                    err.kind(),
+                    format!("bind wire {bind}: {err}"),
+                )));
+            }
+        };
+        listener.set_nonblocking(true)?;
+        Some(listener)
+    } else {
+        None
+    };
     // Migration runs inside open. A failure must not leave the socket: the
     // process is not listening, and the pre-migration bak stays put.
     let db = match open(&config.db_path) {
@@ -163,6 +206,9 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     });
     // Before accept, so a restart cannot hand the worktree to a new claim
     // while the previous group is still alive. Failures leave the row leased.
@@ -191,6 +237,29 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
             Err(err) => {
                 let _ = fs::remove_file(&config.socket_path);
                 return Err(err.into());
+            }
+        }
+        if let Some(wire) = wire.as_ref() {
+            match wire.accept() {
+                Ok((stream, _)) => {
+                    idle = false;
+                    if shared.wire_conns.fetch_add(1, Ordering::SeqCst) >= MAX_WIRE_CONNS {
+                        shared.wire_conns.fetch_sub(1, Ordering::SeqCst);
+                        reject_frame(&shared, "tcp cap");
+                        continue;
+                    }
+                    let shared = Arc::clone(&shared);
+                    thread::spawn(move || {
+                        let counter = Arc::clone(&shared);
+                        let _guard = WireConnGuard(&counter.wire_conns);
+                        handle_wire_tcp(stream, shared);
+                    });
+                }
+                Err(err) if is_idle(&err) => {}
+                Err(err) => {
+                    let _ = fs::remove_file(&config.socket_path);
+                    return Err(err.into());
+                }
             }
         }
         match tcp.accept() {
@@ -312,7 +381,9 @@ fn handle_unix(mut stream: UnixStream, shared: Arc<Shared>) {
         reject_frame(&shared, "bad magic");
         return;
     }
-    frame_session(stream, shared, magic);
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    frame_session(stream, shared, Some(magic.to_vec()), true);
 }
 
 fn quiet_io(err: &std::io::Error) -> bool {
@@ -326,11 +397,13 @@ fn quiet_io(err: &std::io::Error) -> bool {
     )
 }
 
-/// One long-lived postcard session. The four magic bytes are already in `magic`.
-fn frame_session(mut stream: UnixStream, shared: Arc<Shared>, magic: [u8; 4]) {
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut prefix = Some(magic.to_vec());
+/// One long-lived postcard session. `prefix` is the already-read magic on Unix.
+fn frame_session<S: Read + Write>(
+    mut stream: S,
+    shared: Arc<Shared>,
+    mut prefix: Option<Vec<u8>>,
+    allow_admin: bool,
+) {
     loop {
         let (header, payload) = match keel_wire::read_raw(&mut stream, prefix.take()) {
             Ok(frame) => frame,
@@ -360,6 +433,10 @@ fn frame_session(mut stream: UnixStream, shared: Arc<Shared>, magic: [u8; 4]) {
             }
         };
         if header.tag == keel_wire::TAG_ADMIN {
+            if !allow_admin {
+                let _ = write_error(&mut stream, header.corr, &keel_wire::ProtoError::UnknownTag(header.tag));
+                return;
+            }
             let request: keel_wire::AdminRequest = match keel_wire::decode_admin_request(&payload) {
                 Ok(request) => request,
                 Err(err) => {
@@ -437,8 +514,73 @@ fn frame_session(mut stream: UnixStream, shared: Arc<Shared>, magic: [u8; 4]) {
     }
 }
 
-fn write_error(stream: &mut UnixStream, corr: u32, err: &keel_wire::ProtoError) -> std::io::Result<()> {
+fn write_error<S: Write>(stream: &mut S, corr: u32, err: &keel_wire::ProtoError) -> std::io::Result<()> {
     keel_wire::write_message(stream, keel_wire::TAG_ERROR, corr, err)
+}
+
+fn handle_wire_tcp(mut stream: TcpStream, shared: Arc<Shared>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut magic = [0u8; 4];
+    let read = match stream.read(&mut magic) {
+        Ok(0) => return,
+        Ok(n) => n,
+        Err(err) if quiet_io(&err) => return,
+        Err(_) => return,
+    };
+    if read < 4 && stream.read_exact(&mut magic[read..]).is_err() {
+        return;
+    }
+    if &magic != keel_wire::MAGIC {
+        reject_frame(&shared, "tcp bad magic");
+        return;
+    }
+    let (header, payload) =
+        match keel_wire::read_raw_capped(&mut stream, Some(magic.to_vec()), keel_wire::AUTH_FRAME_MAX)
+        {
+            Ok(frame) => frame,
+            Err(keel_wire::ReadError::UnknownVersion(version)) => {
+                let _ = write_error(&mut stream, 0, &keel_wire::ProtoError::UnknownVersion(version));
+                return;
+            }
+            Err(keel_wire::ReadError::TooLarge(len)) => {
+                let _ = write_error(&mut stream, 0, &keel_wire::ProtoError::TooLarge(len));
+                return;
+            }
+            Err(_) => return,
+        };
+    let reject_auth = |stream: &mut TcpStream| {
+        thread::sleep(Duration::from_millis(250));
+        let _ = write_error(stream, header.corr, &keel_wire::ProtoError::Unauthorized);
+    };
+    if header.tag != keel_wire::TAG_AUTH {
+        reject_auth(&mut stream);
+        return;
+    }
+    let Ok(request) = keel_wire::decode_auth_request(&payload) else {
+        reject_auth(&mut stream);
+        return;
+    };
+    let Some(expected) = shared.remote_token.as_deref() else {
+        reject_auth(&mut stream);
+        return;
+    };
+    if !crate::remote::ct_eq(expected.as_bytes(), request.token.as_bytes()) {
+        reject_auth(&mut stream);
+        return;
+    }
+    let ok = keel_wire::AuthOk {
+        daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+        wire_version: keel_wire::VERSION,
+        profile: shared.config.profile.clone(),
+    };
+    if keel_wire::write_message(&mut stream, keel_wire::TAG_AUTH_OK, header.corr, &ok).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(WIRE_IDLE));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    frame_session(stream, shared, None, false);
 }
 
 fn reject_frame(shared: &Shared, reason: &str) {
@@ -583,6 +725,15 @@ fn handle_frame(
         keel_wire::Request::RetryNeeds { id } => {
             require_frame_id(id)?;
             act_retry_needs(shared, id)
+        }
+        keel_wire::Request::Reopen { id } => {
+            require_frame_id(id)?;
+            act_reopen(shared, id)
+        }
+        keel_wire::Request::RetryJob { item_id, job_id } => {
+            require_frame_id(item_id)?;
+            require_frame_id(job_id)?;
+            act_retry_job(shared, item_id, job_id)
         }
     };
     done.map(act_wire).map_err(proto_fail)
@@ -851,8 +1002,71 @@ fn handle_tcp(mut stream: TcpStream, shared: Arc<Shared>) {
             return;
         }
     };
+    if req.method == "GET" && matches!(req.path.as_str(), "/v1/app/latest" | "/v1/app/apk") {
+        let _ = ota_http(&mut stream, &req, &shared);
+        return;
+    }
     let response = route_tcp(&req, &shared);
     let _ = http::write_response(&mut stream, &response);
+}
+
+fn ota_authorized(req: &Request, shared: &Shared) -> bool {
+    if !shared.config.remote.enabled {
+        return false;
+    }
+    let Some(expected) = shared.remote_token.as_deref() else {
+        return false;
+    };
+    let Some(value) = http::header(&req.headers, "Authorization") else {
+        return false;
+    };
+    let Some(token) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    crate::remote::ct_eq(expected.as_bytes(), token.trim().as_bytes())
+}
+
+fn ota_http(stream: &mut TcpStream, req: &Request, shared: &Arc<Shared>) -> Result<()> {
+    if !shared.config.remote.enabled {
+        return http::write_response(stream, &Response::json(404, json!({"error": "remote disabled"})));
+    }
+    if !ota_authorized(req, shared) {
+        return http::write_response(stream, &Response::json(401, json!({"error": "unauthorized"})));
+    }
+    match req.path.as_str() {
+        "/v1/app/latest" => {
+            let body = match crate::remote::inspect_apk_cached(&shared.apk_cache, &shared.config) {
+                Some(info) => json!({
+                    "available": true,
+                    "versionCode": info.version_code,
+                    "versionName": info.version_name,
+                    "sha256": info.sha256,
+                    "size": info.size,
+                }),
+                None => json!({"available": false}),
+            };
+            http::write_response(stream, &Response::json(200, body))
+        }
+        "/v1/app/apk" => {
+            let Some(info) = crate::remote::inspect_apk_cached(&shared.apk_cache, &shared.config) else {
+                return http::write_response(stream, &Response::json(404, json!({"error": "no apk"})));
+            };
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+            let extra = vec![(
+                "Content-Disposition".to_string(),
+                "attachment; filename=\"keel.apk\"".to_string(),
+            )];
+            http::write_file_response(
+                stream,
+                200,
+                "application/vnd.android.package-archive",
+                &extra,
+                &info.path,
+                info.size,
+            )
+        }
+        _ => http::write_response(stream, &Response::json(404, json!({"error": "missing"}))),
+    }
 }
 
 fn quiet(err: &Error) -> bool {
@@ -1390,6 +1604,48 @@ fn act_retry_needs(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
         id: id.to_string(),
         state: state_name.clone(),
         detail: format!("retry needs {state_name}"),
+    })
+}
+
+fn act_reopen(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::reopen_item(&mut conn, id)?;
+    }
+    maybe_auto_prepare(shared, id);
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("reopen {state_name}"),
+    })
+}
+
+fn act_retry_job(shared: &Arc<Shared>, item_id: &str, job_id: &str) -> Result<ActDone> {
+    let (job_state, owner) = {
+        let mut conn = lock_db(&shared.db)?;
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT item_id FROM jobs WHERE id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner.as_deref() != Some(item_id) {
+            return Err(Error::NotFound(job_id.to_string()));
+        }
+        state::retry_job(&mut conn, job_id)?;
+        let (job_state, _, _) = job_view(&conn, job_id)?;
+        (job_state, item_id.to_string())
+    };
+    maybe_auto_implement(shared, job_id);
+    Ok(ActDone {
+        id: job_id.to_string(),
+        state: job_state.clone(),
+        detail: format!("retry job {job_state} on {owner}"),
     })
 }
 

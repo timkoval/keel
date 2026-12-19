@@ -16,16 +16,36 @@ pub const MAGIC: &[u8; 4] = b"KEEL";
 /// `4` moves the Unix admin/CLI/MCP surface off HTTP onto postcard.
 /// `5` adds `RetryNeeds` for durable ops needs steps.
 /// `6` types the hot admin read requests and keeps `Route` for the rest.
-pub const VERSION: u8 = 6;
+/// `7` adds TCP auth frames plus Reopen and RetryJob requests.
+pub const VERSION: u8 = 7;
 pub const HEADER_LEN: usize = 16;
 /// Same cap as the HTTP body: a 256 KiB plan, the JSON-escape allowance, and the header slack.
 pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
+/// The first frame on a TCP wire connection is small. Auth stops at 4 KiB.
+pub const AUTH_FRAME_MAX: usize = 4 * 1024;
 
 pub const TAG_REQUEST: u8 = 1;
 pub const TAG_RESPONSE: u8 = 2;
 pub const TAG_ERROR: u8 = 3;
 pub const TAG_ADMIN: u8 = 4;
 pub const TAG_ADMIN_RESPONSE: u8 = 5;
+pub const TAG_AUTH: u8 = 6;
+pub const TAG_AUTH_OK: u8 = 7;
+
+/// TCP handshake request. The token is compared by the daemon; never log it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRequest {
+    pub token: String,
+    pub client: String,
+}
+
+/// Reply to a valid handshake. `wire_version` is server `VERSION`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthOk {
+    pub daemon_version: String,
+    pub wire_version: u8,
+    pub profile: String,
+}
 
 /// Unix-socket admin calls. Hot read routes are typed. `Route` carries the
 /// remaining JSON body the daemon's existing route functions already parse.
@@ -391,6 +411,8 @@ pub enum Request {
     CalendarLink { entry_id: String, item_id: String },
     CalendarUnlink { entry_id: String, item_id: String },
     RetryNeeds { id: String },
+    Reopen { id: String },
+    RetryJob { item_id: String, job_id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,6 +433,7 @@ pub enum ProtoError {
     UnknownTag(u8),
     TooLarge(u32),
     Failed { status: u16, message: String },
+    Unauthorized,
 }
 
 impl ProtoError {
@@ -421,6 +444,7 @@ impl ProtoError {
             ProtoError::UnknownTag(tag) => format!("frame tag {tag} is not a request"),
             ProtoError::TooLarge(len) => format!("frame is {len} bytes"),
             ProtoError::Failed { message, .. } => message.clone(),
+            ProtoError::Unauthorized => "unauthorized".into(),
         }
     }
 }
@@ -438,6 +462,14 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response, String> {
 }
 
 pub fn decode_error(bytes: &[u8]) -> Result<ProtoError, String> {
+    postcard::from_bytes(bytes).map_err(|err| err.to_string())
+}
+
+pub fn decode_auth_request(bytes: &[u8]) -> Result<AuthRequest, String> {
+    postcard::from_bytes(bytes).map_err(|err| err.to_string())
+}
+
+pub fn decode_auth_ok(bytes: &[u8]) -> Result<AuthOk, String> {
     postcard::from_bytes(bytes).map_err(|err| err.to_string())
 }
 
@@ -473,6 +505,8 @@ pub fn request_name(request: &Request) -> &'static str {
         Request::CalendarLink { .. } => "CalendarLink",
         Request::CalendarUnlink { .. } => "CalendarUnlink",
         Request::RetryNeeds { .. } => "RetryNeeds",
+        Request::Reopen { .. } => "Reopen",
+        Request::RetryJob { .. } => "RetryJob",
     }
 }
 
@@ -542,7 +576,16 @@ pub fn write_message<W: Write, T: Serialize>(
 /// Read one header and its payload. `prefix` was already taken off the socket.
 pub fn read_raw<R: Read>(
     reader: &mut R,
+    prefix: Option<Vec<u8>>,
+) -> Result<(Header, Vec<u8>), ReadError> {
+    read_raw_capped(reader, prefix, FRAME_MAX)
+}
+
+/// Like `read_raw`, but a pre-auth frame also stops at `max_len`.
+pub fn read_raw_capped<R: Read>(
+    reader: &mut R,
     mut prefix: Option<Vec<u8>>,
+    max_len: usize,
 ) -> Result<(Header, Vec<u8>), ReadError> {
     let mut header_bytes = [0u8; HEADER_LEN];
     let mut filled = 0;
@@ -559,6 +602,9 @@ pub fn read_raw<R: Read>(
             .map_err(ReadError::Io)?;
     }
     let header = parse_header(&header_bytes)?;
+    if header.len as usize > max_len {
+        return Err(ReadError::TooLarge(header.len));
+    }
     let mut payload = vec![0u8; header.len as usize];
     if header.len > 0 {
         reader.read_exact(&mut payload).map_err(ReadError::Io)?;
@@ -715,6 +761,233 @@ mod tests {
             }),
             "Calendar"
         );
+    }
+
+    #[test]
+    fn v7_requests_auth_and_errors_have_stable_discriminants() {
+        let reopen = postcard::to_allocvec(&Request::Reopen { id: "k_1".into() }).unwrap();
+        assert_eq!(reopen[0], 30);
+        let retry = postcard::to_allocvec(&Request::RetryJob {
+            item_id: "k_1".into(),
+            job_id: "j_1".into(),
+        })
+        .unwrap();
+        assert_eq!(retry[0], 31);
+        assert_eq!(
+            request_name(&Request::Reopen { id: "k".into() }),
+            "Reopen"
+        );
+        assert_eq!(
+            request_name(&Request::RetryJob {
+                item_id: "k".into(),
+                job_id: "j".into()
+            }),
+            "RetryJob"
+        );
+        let unauthorized = postcard::to_allocvec(&ProtoError::Unauthorized).unwrap();
+        assert_eq!(unauthorized, [5]);
+        assert_eq!(ProtoError::Unauthorized.message(), "unauthorized");
+        assert_eq!(TAG_AUTH, 6);
+        assert_eq!(TAG_AUTH_OK, 7);
+    }
+
+    #[test]
+    fn auth_frames_round_trip_and_caps_reject_oversize_payloads() {
+        let mut buf = Vec::new();
+        write_message(
+            &mut buf,
+            TAG_AUTH,
+            9,
+            &AuthRequest {
+                token: "secret".into(),
+                client: "keel-android/0.1.0".into(),
+            },
+        )
+        .unwrap();
+        let (header, request): (Header, AuthRequest) =
+            read_message(&mut buf.as_slice(), None).unwrap();
+        assert_eq!(header.tag, TAG_AUTH);
+        assert_eq!(header.corr, 9);
+        assert_eq!(request.token, "secret");
+        assert_eq!(request.client, "keel-android/0.1.0");
+        let mut ok = Vec::new();
+        write_message(
+            &mut ok,
+            TAG_AUTH_OK,
+            9,
+            &AuthOk {
+                daemon_version: "0.1.0".into(),
+                wire_version: VERSION,
+                profile: "default".into(),
+            },
+        )
+        .unwrap();
+        let (_, decoded): (Header, AuthOk) = read_message(&mut ok.as_slice(), None).unwrap();
+        assert_eq!(decoded.wire_version, VERSION);
+        let mut small = Vec::new();
+        write_message(&mut small, TAG_AUTH, 1, &"x".repeat(5000)).unwrap();
+        assert_eq!(
+            read_raw_capped(&mut small.as_slice(), None, AUTH_FRAME_MAX).unwrap_err(),
+            ReadError::TooLarge(small.len() as u32 - HEADER_LEN as u32)
+        );
+    }
+
+    #[test]
+    fn golden_v7_vectors_match_pinned_bytes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/v7");
+        let cases: &[(&str, u8, u32, Vec<u8>)] = &[
+            (
+                "auth_request",
+                TAG_AUTH,
+                1,
+                postcard::to_allocvec(&AuthRequest {
+                    token: "token".into(),
+                    client: "keel-android/0.1.0".into(),
+                })
+                .unwrap(),
+            ),
+            (
+                "ping",
+                TAG_REQUEST,
+                2,
+                postcard::to_allocvec(&Request::Ping).unwrap(),
+            ),
+            (
+                "reopen",
+                TAG_REQUEST,
+                3,
+                postcard::to_allocvec(&Request::Reopen { id: "k_1".into() }).unwrap(),
+            ),
+            (
+                "retry_job",
+                TAG_REQUEST,
+                4,
+                postcard::to_allocvec(&Request::RetryJob {
+                    item_id: "k_1".into(),
+                    job_id: "j_1".into(),
+                })
+                .unwrap(),
+            ),
+            (
+                "calendar_add",
+                TAG_REQUEST,
+                5,
+                postcard::to_allocvec(&Request::CalendarAdd {
+                    draft: CalendarDraft {
+                        id: None,
+                        kind: "task".into(),
+                        title: "Dentist".into(),
+                        body: String::new(),
+                        date: "2026-12-18".into(),
+                        start_min: Some(600),
+                        end_min: None,
+                        done: false,
+                        meta: "{}".into(),
+                    },
+                })
+                .unwrap(),
+            ),
+            (
+                "response_pong",
+                TAG_RESPONSE,
+                6,
+                postcard::to_allocvec(&Response::Pong).unwrap(),
+            ),
+            (
+                "error_unauthorized",
+                TAG_ERROR,
+                7,
+                postcard::to_allocvec(&ProtoError::Unauthorized).unwrap(),
+            ),
+            (
+                "error_unknown_version",
+                TAG_ERROR,
+                8,
+                postcard::to_allocvec(&ProtoError::UnknownVersion(6)).unwrap(),
+            ),
+            (
+                "response_board",
+                TAG_RESPONSE,
+                9,
+                postcard::to_allocvec(&Response::Board(BoardSnap {
+                    items: vec![BoardRow {
+                        id: "k_1".into(),
+                        title: "Ship Android".into(),
+                        state: "awaiting_approval".into(),
+                        updated_at: "2026-12-18T12:00:00Z".into(),
+                        project: Some("aeos".into()),
+                        latest: Some("ready".into()),
+                        note: None,
+                        reason: None,
+                        pr_url: None,
+                        link: None,
+                        fixer_passes: Some(1),
+                        fixer_cap: Some(3),
+                        ops_ready: true,
+                        ops_note: Some("checks pass".into()),
+                        needs: vec![NeedsStep {
+                            label: "log in".into(),
+                            command: "cms auth".into(),
+                            check: String::new(),
+                        }],
+                        diff_excerpt: None,
+                        jobs: vec![JobRow {
+                            id: "j_1".into(),
+                            title: "Wire".into(),
+                            state: "awaiting_accept".into(),
+                            kind: "code".into(),
+                            parent_id: None,
+                            container: false,
+                            outcome: Some("ok".into()),
+                            failure: None,
+                            can_accept: true,
+                            can_fix: false,
+                            can_return: false,
+                            has_review: true,
+                        }],
+                        has_question: false,
+                        pane_wait: None,
+                        drop_word: Some("drop".into()),
+                        integrate_worktree: None,
+                    }],
+                    permits: vec![PermitMark {
+                        kind: TargetKind::Job,
+                        id: "j_1".into(),
+                        item_id: Some("k_1".into()),
+                        permit_kind: "permission".into(),
+                        text: "bash".into(),
+                        options: Vec::new(),
+                    }],
+                    plan_review: vec!["k_2".into()],
+                    feedback: vec![FeedbackRow {
+                        job_id: "j_1".into(),
+                        item_id: "k_1".into(),
+                    }],
+                }))
+                .unwrap(),
+            ),
+        ];
+        if std::env::var_os("UPDATE_VECTORS").is_some() {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        for (name, tag, corr, payload) in cases {
+            let mut expected = Vec::new();
+            expected.extend_from_slice(MAGIC);
+            expected.push(VERSION);
+            expected.push(*tag);
+            expected.extend_from_slice(&[0, 0]);
+            expected.extend_from_slice(&corr.to_le_bytes());
+            expected.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            expected.extend_from_slice(payload);
+            let path = dir.join(format!("{name}.bin"));
+            if std::env::var_os("UPDATE_VECTORS").is_some() {
+                std::fs::write(&path, &expected).unwrap();
+            }
+            let stored = std::fs::read(&path).unwrap_or_else(|err| {
+                panic!("missing golden vector {}: {err}", path.display())
+            });
+            assert_eq!(stored, expected, "vector {name}");
+        }
     }
 
     #[test]

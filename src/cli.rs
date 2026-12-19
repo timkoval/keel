@@ -144,6 +144,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("reject") => reject_cmd(config, &args[1..]),
         Some("retry") => retry_cmd(config, &args[1..]),
         Some("retry-needs") => retry_needs_cmd(config, &args[1..]),
+        Some("pair") => pair_cmd(config, &args[1..]),
         Some("merge") => merge_cmd(config, &args[1..]),
         Some("message") => message_cmd(config, &args[1..]),
         Some("send") => send_cmd(config, &args[1..]),
@@ -208,6 +209,7 @@ usage:
   keel reject ID TEXT
   keel retry ID
   keel retry-needs ID
+  keel pair [--json] [--rotate]
   keel merge ID [--continue|--abort]
   keel message ID --text TEXT [--to JSON] [--mention ID:NAME]... [--mention-id ID --mention-name NAME]
   keel send MSG
@@ -1770,6 +1772,40 @@ fn job_action_path(config: &Config, id: &str, action: &str) -> Result<String> {
         return Err(Error::NotFound(id.to_string()));
     }
     Ok(format!("/v1/jobs/{full_id}/{action}"))
+}
+
+fn pair_cmd(config: &Config, args: &[String]) -> Result<()> {
+    let mut json_only = false;
+    let mut rotate = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_only = true,
+            "--rotate" => rotate = true,
+            other => return Err(Error::Invalid(format!("unknown pair flag {other}"))),
+        }
+    }
+    if rotate {
+        let token = crate::remote::rotate_token(config)?;
+        eprintln!(
+            "wrote {}; restart keel serve to use the new token",
+            crate::remote::token_path(config).display()
+        );
+        let _ = token;
+    }
+    let token = crate::remote::load_or_create_token(config)?;
+    if !config.remote.enabled {
+        eprintln!("warning: [remote] enabled is false; the phone cannot connect yet");
+    }
+    let payload = crate::remote::pairing_json(config, &token);
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|err| Error::Invalid(err.to_string()))?;
+    if json_only {
+        println!("{json}");
+    } else {
+        println!("{}", crate::remote::pairing_qr(&payload)?);
+        println!("{json}");
+    }
+    Ok(())
 }
 
 fn reopen_cmd(config: &Config, args: &[String]) -> Result<()> {

@@ -54,7 +54,7 @@ v1 intent, but these areas no longer match the tree:
 | MCP | Eight worker/intake tools, no human verbs | Worker mode keeps those eight tools; orchestrator mode adds read-only board/card/review tools, opt-in calendar reads, and TUI-confirmed write proposals | 0007, 0014 |
 | Socket surface | CLI-only routes check `x-keel-surface: cli` | Admin frames carry `surface` (`cli`, `mcp`, `internal`); most routes guard on CLI; `note`, `message`, `answer`, `ask`, and `submit` remain socket-only exceptions | 0007, 0015 |
 | Config | `bind`, lease, adapter paths, Claude allow list | Adds `work_root`, `adapters`, `[intake.*]`, `project`, `[notify.teams]`, `pr_skill`/`[pr_skills]`, and `[orchestrator]` (`adapter`, `calendar_read`, `skills`) | 0005, 0012, 0014 |
-| Schema/wire | Slice-1 schema | 15 migrations; wire `VERSION = 6`; `keel --version` reports version/SHA/wire/schema | 0001, 0015 |
+| Schema/wire | Slice-1 schema | 15 migrations; wire `VERSION = 7`; `keel --version` reports version/SHA/wire/schema | 0001, 0015 |
 | Grok session | Per-run adapter session | One Grok session id per card, resumed across roles until merge | 0003 |
 | Worktrees | Under `$XDG_DATA_HOME/keel/worktrees` | Configurable `work_root`; integrate and pull-request worktree slots | 0004, 0008 |
 | Question hook | Grok user questions and permits | Also Claude `AskUserQuestion` via `src/ask.rs`; item/job question storage and TUI answers | 0003, 0008 |
@@ -68,3 +68,5 @@ v1 intent, but these areas no longer match the tree:
    references.
 3. Cite the commit, PR, or code path where the decision is visible.
 4. Link the ADR from the index.
+
+| [0016](0016-remote-postcard-tcp-and-ota.md) | Remote postcard TCP and phone OTA | Accepted |
