@@ -204,6 +204,8 @@ pub(crate) enum Key {
     Down,
     Left,
     Right,
+    ResizeLeft,
+    ResizeRight,
     PageUp,
     PageDown,
     HalfUp,
@@ -1531,7 +1533,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             "y allow  n deny  A always  enter card  ? help"
         }
         (Mode::Normal, Focus::List, _) => {
-            "j/k  < > width  enter card  / search  i file  f filter  a act  ? help  q quit"
+            "j/k  shift←→ width  enter card  / search  i file  f filter  a act  ? help  q quit"
         }
         (Mode::Normal, Focus::Card, Section::Jobs) => {
             "[ ] section  j/k job  ctrl-d/u scroll  a accept  A all  F fix  b return  esc list"
@@ -1580,7 +1582,8 @@ list
   y n A   permit
   1-9     one question
   r       refresh or reconnect
-  < >     list width, also left and right on the list
+  < >     list width (shift-left/right also works)
+  shift←→ list width in list or card
   tab     card
 
 card
@@ -2031,11 +2034,11 @@ impl App {
                 self.move_by(-10);
                 vec![]
             }
-            Key::Left | Key::Char('<') => {
+            Key::ResizeLeft | Key::Char('<') => {
                 self.resize_list(-4);
                 vec![]
             }
-            Key::Right | Key::Char('>') => {
+            Key::ResizeRight | Key::Char('>') => {
                 self.resize_list(4);
                 vec![]
             }
@@ -2092,11 +2095,11 @@ impl App {
                 self.help_scroll = 0;
                 vec![]
             }
-            Key::Char('<') => {
+            Key::ResizeLeft | Key::Char('<') => {
                 self.resize_list(-4);
                 vec![]
             }
-            Key::Char('>') => {
+            Key::ResizeRight | Key::Char('>') => {
                 self.resize_list(4);
                 vec![]
             }
@@ -3114,6 +3117,13 @@ fn map_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
     if mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::ALT) {
         return None;
     }
+    if mods.contains(KeyModifiers::SHIFT) {
+        match code {
+            KeyCode::Left => return Some(Key::ResizeLeft),
+            KeyCode::Right => return Some(Key::ResizeRight),
+            _ => {}
+        }
+    }
     match code {
         KeyCode::Char(ch) => Some(Key::Char(ch)),
         KeyCode::Enter => Some(Key::Enter),
@@ -3556,8 +3566,10 @@ mod tests {
             pr_skills: std::collections::BTreeMap::new(),
             chat_bridge: None,
             chat_adapter: "claude".into(),
+            chat_model: None,
             orchestrator_calendar: false,
             chat_skills: Vec::new(),
+            remote: Default::default(),
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
@@ -4135,11 +4147,26 @@ mod tests {
         assert_eq!(app.list_width, LIST_WIDTH);
         app.focus = Focus::List;
         app.list_width = LIST_MIN;
-        app.on_key(Key::Left);
+        app.on_key(Key::ResizeLeft);
         assert_eq!(app.list_width, LIST_MIN);
         app.list_width = LIST_MAX;
-        app.on_key(Key::Right);
+        app.on_key(Key::ResizeRight);
         assert_eq!(app.list_width, LIST_MAX);
+        assert_eq!(
+            map_key(KeyCode::Left, KeyModifiers::SHIFT),
+            Some(Key::ResizeLeft)
+        );
+        assert_eq!(
+            map_key(KeyCode::Right, KeyModifiers::SHIFT),
+            Some(Key::ResizeRight)
+        );
+        assert_eq!(map_key(KeyCode::Left, KeyModifiers::NONE), Some(Key::Left));
+        app.list_width = LIST_WIDTH;
+        app.on_key(Key::Left);
+        assert_eq!(app.list_width, LIST_WIDTH, "bare arrows must not resize");
+        app.focus = Focus::Card;
+        app.on_key(Key::ResizeLeft);
+        assert_eq!(app.list_width, LIST_WIDTH - 4);
         assert_eq!(list_pane_width(60, 80), 56);
         assert_eq!(list_pane_width(36, 120), 36);
     }

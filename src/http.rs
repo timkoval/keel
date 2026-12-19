@@ -188,15 +188,18 @@ pub fn read_request_prefixed<S: Read>(stream: &mut S, prefix: &[u8]) -> Result<R
     })
 }
 
-pub fn write_response<S: Write>(stream: &mut S, response: &Response) -> Result<()> {
-    let reason = reason(response.status);
+fn write_head<S: Write>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    len: u64,
+    extra: &[(String, String)],
+) -> Result<()> {
+    let reason = reason(status);
     let mut head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        response.status,
-        response.content_type,
-        response.body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\n"
     );
-    for (name, value) in &response.extra {
+    for (name, value) in extra {
         head.push_str(name);
         head.push_str(": ");
         head.push_str(value);
@@ -204,7 +207,46 @@ pub fn write_response<S: Write>(stream: &mut S, response: &Response) -> Result<(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
+    Ok(())
+}
+
+pub fn write_response<S: Write>(stream: &mut S, response: &Response) -> Result<()> {
+    write_head(
+        stream,
+        response.status,
+        response.content_type,
+        response.body.len() as u64,
+        &response.extra,
+    )?;
     stream.write_all(&response.body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Stream a file without buffering it in memory (APK OTA download).
+pub fn write_file_response<S: Write>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    extra: &[(String, String)],
+    path: &std::path::Path,
+    len: u64,
+) -> Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    write_head(stream, status, content_type, len, extra)?;
+    let mut buf = [0u8; 32 * 1024];
+    let mut wrote = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n])?;
+        wrote += n as u64;
+    }
+    if wrote != len {
+        return Err(Error::Invalid("apk changed while streaming".into()));
+    }
     stream.flush()?;
     Ok(())
 }
@@ -354,6 +396,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",

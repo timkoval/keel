@@ -1119,6 +1119,7 @@ mod tests {
         let bin = _rm.0.join("bin");
         let script = bin.join("herdr");
         write_script(&script);
+        write_exec(&bin.join("claude"), "#!/bin/sh\nexit 0\n");
         std::env::set_var("KEEL_HERDR_STATE", _rm.0.join("herdr-state"));
         prepend_path(&bin);
         // Prove the child does not inherit Herdr's gate even when the parent has it.
@@ -1442,6 +1443,7 @@ mod tests {
         crate::git::init_repo(&repo);
         let bin = _rm.0.join("bin");
         write_script(&bin.join("herdr"));
+        write_exec(&bin.join("claude"), "#!/bin/sh\nexit 0\n");
         prepend_path(&bin);
         std::env::set_var("KEEL_HERDR_STATE", _rm.0.join("herdr-state"));
         std::env::set_var("HERDR_ENV", "1");
@@ -1560,6 +1562,10 @@ mod tests {
     }
 
     fn write_script(path: &Path) {
+        write_exec(path, FAKE_HERDR);
+    }
+
+    fn write_exec(path: &Path, body: &str) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -1570,7 +1576,7 @@ mod tests {
             .mode(0o755)
             .open(path)
             .unwrap();
-        file.write_all(FAKE_HERDR.as_bytes()).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
     }
 
     struct Seen {

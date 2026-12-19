@@ -1383,6 +1383,9 @@ fn auto_merge_lands_a_clean_checkout_and_a_conflict_waits_for_review() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     });
     {
         let conn = open(&cfg.db_path).unwrap();
@@ -1694,6 +1697,9 @@ fn one_session_claims_the_ready_leaves_together() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     };
     let repo = _rm.0.join("repo");
     let base = crate::git::init_repo(&repo);
@@ -1859,6 +1865,9 @@ fn pull_request_resolver_accepts_the_feature_branch() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     };
     {
         let conn = open(&cfg.db_path).unwrap();
@@ -1915,6 +1924,9 @@ fn a_conflict_blocks_only_its_own_repo() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     });
     let blocked = _rm.0.join("blocked");
     let other = _rm.0.join("other");
@@ -1991,6 +2003,9 @@ fn auto_merge_uses_the_target_branch_when_the_checkout_is_elsewhere() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     });
     let repo = _rm.0.join("repo");
     let base = crate::git::init_repo(&repo);
@@ -2063,6 +2078,9 @@ fn finished_pr_worktree_releases_before_auto_merge() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     });
     let repo = _rm.0.join("repo");
     let base = crate::git::init_repo(&repo);
@@ -2225,6 +2243,9 @@ fn resolve_accepts_a_moved_primary_and_local_noise() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     };
     let repo = _rm.0.join("repo");
     let base = crate::git::init_repo(&repo);
@@ -2306,6 +2327,9 @@ fn comments_go_back_to_the_implementer_and_approve_stays_on_the_board() {
         pr_sweep: AtomicBool::new(false),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
+        remote_token: None,
+        apk_cache: Mutex::new(None),
+        wire_conns: std::sync::atomic::AtomicUsize::new(0),
     });
     settle_review(&shared, "j_fix");
     settle_review(&shared, "j_ok");
@@ -4120,4 +4144,205 @@ fn loopback_only(port: u16) -> bool {
         }
     }
     found
+}
+
+#[test]
+fn tcp_wire_auth_handshake_and_admin_rejection() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let cfg = crate::config::isolated(&root, free_port());
+    let mut cfg = cfg;
+    cfg.remote.enabled = true;
+    let wire_port = free_port();
+    cfg.remote.wire_bind = Some(format!("127.0.0.1:{wire_port}"));
+    cfg.remote.token = Some("test-token-0123456789".into());
+    let running = Running::start(cfg.clone()).unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", wire_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    keel_wire::write_message(
+        &mut stream,
+        keel_wire::TAG_AUTH,
+        7,
+        &keel_wire::AuthRequest {
+            token: "test-token-0123456789".into(),
+            client: "keel-test/0.1".into(),
+        },
+    )
+    .unwrap();
+    let (header, ok): (keel_wire::Header, keel_wire::AuthOk) =
+        keel_wire::read_message(&mut stream, None).unwrap();
+    assert_eq!(header.tag, keel_wire::TAG_AUTH_OK);
+    assert_eq!(header.corr, 7);
+    assert_eq!(ok.wire_version, keel_wire::VERSION);
+    assert_eq!(ok.profile, "default");
+    keel_wire::write_message(&mut stream, keel_wire::TAG_REQUEST, 8, &keel_wire::Request::Ping)
+        .unwrap();
+    let (_, pong): (keel_wire::Header, keel_wire::Response) =
+        keel_wire::read_message(&mut stream, None).unwrap();
+    assert_eq!(pong, keel_wire::Response::Pong);
+    keel_wire::write_message(&mut stream, keel_wire::TAG_ADMIN, 9, &keel_wire::AdminRequest::Status)
+        .unwrap();
+    let (_, err): (keel_wire::Header, keel_wire::ProtoError) =
+        keel_wire::read_message(&mut stream, None).unwrap();
+    assert_eq!(err, keel_wire::ProtoError::UnknownTag(keel_wire::TAG_ADMIN));
+    drop(stream);
+    drop(running);
+}
+
+#[test]
+fn tcp_wire_rejects_bad_token_old_version_and_oversize_auth() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    cfg.remote.enabled = true;
+    let wire_port = free_port();
+    cfg.remote.wire_bind = Some(format!("127.0.0.1:{wire_port}"));
+    cfg.remote.token = Some("test-token-0123456789".into());
+    let running = Running::start(cfg.clone()).unwrap();
+    // Bad token.
+    let mut stream = TcpStream::connect(("127.0.0.1", wire_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    keel_wire::write_message(
+        &mut stream,
+        keel_wire::TAG_AUTH,
+        1,
+        &keel_wire::AuthRequest {
+            token: "wrong".into(),
+            client: "test".into(),
+        },
+    )
+    .unwrap();
+    let (_, err): (keel_wire::Header, keel_wire::ProtoError) =
+        keel_wire::read_message(&mut stream, None).unwrap();
+    assert_eq!(err, keel_wire::ProtoError::Unauthorized);
+    drop(stream);
+    // Wrong version.
+    let mut stream = TcpStream::connect(("127.0.0.1", wire_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut header = [0u8; keel_wire::HEADER_LEN];
+    header[0..4].copy_from_slice(keel_wire::MAGIC);
+    header[4] = keel_wire::VERSION + 1;
+    header[5] = keel_wire::TAG_AUTH;
+    stream.write_all(&header).unwrap();
+    let (_, err): (keel_wire::Header, keel_wire::ProtoError) =
+        keel_wire::read_message(&mut stream, None).unwrap();
+    assert!(matches!(err, keel_wire::ProtoError::UnknownVersion(v) if v == keel_wire::VERSION + 1));
+    drop(stream);
+    // Oversize pre-auth payload.
+    let mut stream = TcpStream::connect(("127.0.0.1", wire_port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut header = [0u8; keel_wire::HEADER_LEN];
+    header[0..4].copy_from_slice(keel_wire::MAGIC);
+    header[4] = keel_wire::VERSION;
+    header[5] = keel_wire::TAG_AUTH;
+    header[12..16].copy_from_slice(&((keel_wire::AUTH_FRAME_MAX as u32) + 1).to_le_bytes());
+    stream.write_all(&header).unwrap();
+    let (_, err): (keel_wire::Header, keel_wire::ProtoError) =
+        keel_wire::read_message(&mut stream, None).unwrap();
+    assert_eq!(
+        err,
+        keel_wire::ProtoError::TooLarge((keel_wire::AUTH_FRAME_MAX as u32) + 1)
+    );
+    drop(stream);
+    drop(running);
+}
+
+#[test]
+fn ota_endpoints_require_bearer_stream_apk_and_cache_metadata() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    cfg.remote.enabled = true;
+    let wire_port = free_port();
+    cfg.remote.wire_bind = Some(format!("127.0.0.1:{wire_port}"));
+    let token = "test-token-0123456789";
+    cfg.remote.token = Some(token.into());
+    let apk = root.join("app-release.apk");
+    fs::write(&apk, b"first-apk-bytes").unwrap();
+    fs::write(
+        root.join("output-metadata.json"),
+        r#"{"elements":[{"versionCode":7,"versionName":"0.7.0","outputFile":"app-release.apk"}]}"#,
+    )
+    .unwrap();
+    cfg.remote.apk = Some(apk.clone());
+    let running = Running::start(cfg.clone()).unwrap();
+    let no_auth = tcp(&cfg, "GET", "/v1/app/latest", None);
+    assert_eq!(no_auth.status, 401);
+    let bad_auth = tcp_with(
+        &cfg,
+        "GET",
+        "/v1/app/latest",
+        None,
+        &[("Authorization", "Bearer wrong")],
+    );
+    assert_eq!(bad_auth.status, 401);
+    let auth = format!("Bearer {token}");
+    let latest = tcp_with(
+        &cfg,
+        "GET",
+        "/v1/app/latest",
+        None,
+        &[("Authorization", auth.as_str())],
+    );
+    assert_eq!(latest.status, 200);
+    let body: Value = serde_json::from_slice(&latest.body).unwrap();
+    assert_eq!(body["available"], true);
+    assert_eq!(body["versionCode"], 7);
+    assert_eq!(body["versionName"], "0.7.0");
+    assert_eq!(body["size"], 15);
+    let expected_sha = crate::remote::sha256_file(&apk).unwrap();
+    assert_eq!(body["sha256"], expected_sha);
+    let download = tcp_with(
+        &cfg,
+        "GET",
+        "/v1/app/apk",
+        None,
+        &[("Authorization", auth.as_str())],
+    );
+    assert_eq!(download.status, 200);
+    assert_eq!(download.body, b"first-apk-bytes");
+    // Rewrite with a newer file; cache must invalidate by mtime/size.
+    fs::write(&apk, b"second-apk-is-longer").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let latest2 = tcp_with(
+        &cfg,
+        "GET",
+        "/v1/app/latest",
+        None,
+        &[("Authorization", auth.as_str())],
+    );
+    let body2: Value = serde_json::from_slice(&latest2.body).unwrap();
+    assert_eq!(body2["size"], 20);
+    assert_ne!(body2["sha256"], expected_sha);
+    drop(running);
+}
+
+#[test]
+fn remote_token_is_created_private_and_pairing_payload_has_expected_shape() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    cfg.remote.enabled = true;
+    cfg.remote.host_name = Some("desk".into());
+    cfg.remote.pair_wire = Some("tls://desk.ts.net:7432".into());
+    cfg.remote.pair_ota = Some("https://desk.ts.net:8445".into());
+    let token = crate::remote::load_or_create_token(&cfg).unwrap();
+    assert_eq!(token.len(), 64);
+    let path = crate::remote::token_path(&cfg);
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(crate::remote::load_or_create_token(&cfg).unwrap(), token);
+    let payload = crate::remote::pairing_json(&cfg, &token);
+    assert_eq!(payload["keel"], 1);
+    assert_eq!(payload["name"], "desk");
+    assert_eq!(payload["wire"], "tls://desk.ts.net:7432");
+    assert_eq!(payload["ota"], "https://desk.ts.net:8445");
+    assert_eq!(payload["token"], token);
+    assert_eq!(crate::remote::ct_eq(b"abc", b"abc"), true);
+    assert_eq!(crate::remote::ct_eq(b"abc", b"abd"), false);
+    let mut bad = cfg.clone();
+    bad.remote.token = Some("short".into());
+    assert!(crate::remote::load_or_create_token(&bad).is_err());
+    bad.remote.token = Some("bad token with spaces".into());
+    assert!(crate::remote::load_or_create_token(&bad).is_err());
 }

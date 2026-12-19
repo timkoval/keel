@@ -23,6 +23,7 @@ pub(crate) mod pr;
 pub(crate) mod psinfo;
 pub(crate) mod render;
 pub mod state;
+pub mod remote;
 pub(crate) mod teams;
 pub(crate) mod tui;
 

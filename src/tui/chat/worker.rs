@@ -367,12 +367,70 @@ fn prepare_grok_home(config: &crate::config::Config) -> Result<()> {
             std::os::unix::fs::symlink(&source, &auth)?;
         }
     }
-    let body = format!(
+    let mut body = format!(
         "[mcp_servers.keel]\ncommand = {}\nargs = [\"mcp\", \"--mode\", \"orchestrator\"]\nenabled = true\n",
         toml_string(&std::env::current_exe()?.to_string_lossy())
     );
+    body.push_str(&grok_model_config(config.chat_model.as_deref()));
     write_private(&dir.join("config.toml"), body.as_bytes())?;
     Ok(())
+}
+
+fn grok_model_config(model: Option<&str>) -> String {
+    let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
+        return String::new();
+    };
+    let source = std::env::var_os("GROK_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".grok")))
+        .map(|dir| dir.join("config.toml"));
+    let Some(text) = source.and_then(|path| fs::read_to_string(path).ok()) else {
+        return format!("\\n[models]\\ndefault = {}\\n", toml_string(model));
+    };
+    let mut out = format!("\\n[models]\\ndefault = {}\\n", toml_string(model));
+    let mut current: Option<String> = None;
+    let mut current_body = String::new();
+    let flush = |out: &mut String, header: &Option<String>, body: &mut String| {
+        let Some(header) = header else {
+            body.clear();
+            return;
+        };
+        let keep = header.starts_with("[model_providers.")
+            || section_model_key(header)
+                .map(|key| key == model)
+                .unwrap_or(false);
+        if keep && !body.trim().is_empty() {
+            out.push('\n');
+            out.push_str(header);
+            out.push('\n');
+            out.push_str(body.trim_end());
+            out.push('\n');
+        }
+        body.clear();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            flush(&mut out, &current, &mut current_body);
+            current = Some(trimmed.to_string());
+        } else if current.is_some() {
+            current_body.push_str(line);
+            current_body.push('\n');
+        }
+    }
+    flush(&mut out, &current, &mut current_body);
+    out
+}
+
+fn section_model_key(header: &str) -> Option<&str> {
+    let rest = header.strip_prefix("[model.")?;
+    let rest = rest.strip_suffix(']')?;
+    let rest = rest.trim();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        return Some(&quoted[..end]);
+    }
+    Some(rest.split('.').next().unwrap_or(rest))
 }
 
 fn toml_string(value: &str) -> String {
@@ -428,6 +486,9 @@ fn grok_turn_stream(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(model) = config.chat_model.as_deref() {
+        cmd.arg("--model").arg(model);
+    }
     if let Some(session) = resume.as_deref() {
         cmd.arg("--resume").arg(session);
     }
@@ -905,6 +966,9 @@ fn spawn_claude(config: &crate::config::Config) -> Result<Child> {
     if let Some(session) = resume {
         cmd.arg("--resume").arg(session);
     }
+    if let Some(model) = config.chat_model.as_deref() {
+        cmd.arg("--model").arg(model);
+    }
     cmd.arg("-p")
         .arg("--input-format")
         .arg("stream-json")
@@ -1042,6 +1106,57 @@ mod tests {
             parse_grok_line(&json!({"type":"error","message":"nope"})),
             vec![ChatEvent::Error("nope".into())]
         );
+    }
+
+    #[test]
+    fn grok_model_sections_copy_only_the_selected_model_and_providers() {
+        let root = std::env::temp_dir().join(format!(
+            "keel-grok-model-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(
+            &path,
+            r#"[models]
+default = "grok-4.5"
+
+[model_providers.go]
+base_url = "https://example.test"
+api_key = "secret"
+
+[model."deepseek-v4.1-flash"]
+model = "deepseek-v4.1-flash"
+model_provider = "go"
+
+[model.other]
+model = "other"
+
+[mcp_servers.leak]
+command = "/bin/true"
+"#,
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        // Reuse the section walker by setting GROK_HOME to this fixture.
+        let old = std::env::var_os("GROK_HOME");
+        std::env::set_var("GROK_HOME", &root);
+        let generated = grok_model_config(Some("deepseek-v4.1-flash"));
+        match old {
+            Some(value) => std::env::set_var("GROK_HOME", value),
+            None => std::env::remove_var("GROK_HOME"),
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(text.contains("deepseek-v4.1-flash"));
+        assert!(generated.contains("[model_providers.go]"), "{generated}");
+        assert!(generated.contains("[model.\"deepseek-v4.1-flash\"]"), "{generated}");
+        assert!(generated.contains("default = \"deepseek-v4.1-flash\""), "{generated}");
+        assert!(!generated.contains("[model.other]"), "{generated}");
+        assert!(!generated.contains("[mcp_servers.leak]"), "{generated}");
     }
 
     #[test]

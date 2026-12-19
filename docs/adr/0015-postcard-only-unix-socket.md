@@ -22,7 +22,7 @@ form posts.
   rejected with a closed connection and a `frame rejected bad magic` log line.
 - `keel-wire` adds the `AdminRequest` enum (`Route { surface, method, path,
   body }` plus typed read variants) and `AdminResponse { status, body }` with
-  `TAG_ADMIN`/`TAG_ADMIN_RESPONSE`. Wire `VERSION` is 6.
+  `TAG_ADMIN`/`TAG_ADMIN_RESPONSE`. Wire `VERSION` is 6 (v7 adds remote auth frames in ADR 0016).
 - The CLI, MCP, `ask-hook`, fake heartbeat, and test helpers send admin frames
   with an explicit surface (`cli`, `mcp`, `internal`). The daemon synthesizes
   the internal route request from the frame; there is no `x-keel-surface` HTTP

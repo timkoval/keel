@@ -28,7 +28,7 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | Key | Action |
 |---|---|
 | `j` / `k` or arrows | Move in the list, or scroll the card |
-| `<` / `>` | Narrow or widen the list. On the list, left and right do the same |
+| `<` / `>` or Shift+Left / Shift+Right | Narrow or widen the list |
 | Enter, `o`, or Tab | Open the card in the right pane |
 | `f` | Cycle the list: all, needs you, plan review, feedback. Feedback also lists a card waiting for approval |
 | `/` | Search titles. The list narrows as you type. Enter keeps the search, Esc clears it |
@@ -51,6 +51,30 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `q` | Quit |
 
 Esc leaves the card for the list, or cancels the prompt. A confirmation asks before it acts; `y` or Enter confirms, and any other key cancels. `?` opens help, where `j` and `k` scroll.
+
+## Phone remote and OTA
+
+The phone companion is a sibling repo (`keel-android`) and talks postcard over TCP.
+Enable it opt-in in `~/.config/keel/config.toml`:
+
+```toml
+[remote]
+enabled = true
+wire_bind = "127.0.0.1:7432"
+host_name = "desk"
+pair_wire = "tls://desk.tailnet.ts.net:7432"
+pair_ota = "https://desk.tailnet.ts.net:8445"
+apk = "~/git-local/keel-android/app/build/outputs/apk/release"
+```
+
+Run `keel pair` to print a QR code and JSON payload for the phone (`--json` omits the QR, `--rotate` mints a new token file). The token lives in `<data_dir>/remote.token` (mode `0600`) unless `[remote] token` or `KEEL_REMOTE_TOKEN` is set. On the host, expose both ports through Tailscale Serve (never Funnel):
+
+```bash
+sudo tailscale serve --bg --tls-terminated-tcp=7432 tcp://127.0.0.1:7432
+sudo tailscale serve --bg --https=8445 http://127.0.0.1:7431
+```
+
+The HTTP port also serves Bearer-authenticated `GET /v1/app/latest` and `GET /v1/app/apk` for in-app APK updates. Build the app from `~/git-local/keel-android` with `./gradlew :app:assembleDebug` (or `assembleRelease` with a persistent signing keystore), then point `[remote] apk` at the output directory; `keel serve` picks up a new APK by mtime without a restart. The phone checks versionCode, downloads with progress, verifies SHA-256, and prompts Android's package installer. Wire v7 handles the `TAG_AUTH` handshake and rejects admin frames on TCP.
 
 ## Calendar
 
