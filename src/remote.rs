@@ -153,39 +153,33 @@ pub fn pairing_json(config: &Config, token: &str) -> serde_json::Value {
 }
 
 pub fn pairing_qr(payload: &serde_json::Value) -> Result<String> {
-
     let text = serde_json::to_string(payload).map_err(|err| Error::Invalid(err.to_string()))?;
     let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
         .map_err(|err| Error::Invalid(format!("qr: {err}")))?;
+    // Dark modules on a light quiet zone; terminal backgrounds are usually dark.
     let width = code.width();
-    let rows = code
+    let margin = 2usize;
+    let grid: Vec<Vec<bool>> = code
         .to_colors()
         .chunks(width)
-        .map(|row| row.to_vec())
-        .collect::<Vec<_>>();
-    let light = |on: bool| if on { ' ' } else { '█' };
+        .map(|row| row.iter().map(|c| matches!(c, qrcode::Color::Dark)).collect())
+        .collect();
+    let n = width + margin * 2;
+    let dark = |x: usize, y: usize| -> bool {
+        x >= margin && y >= margin && x < width + margin && y < width + margin
+            && grid[y - margin][x - margin]
+    };
     let mut out = String::new();
     let mut y = 0usize;
-    while y < rows.len() {
-        let top = &rows[y];
-        let bottom = if y + 1 < rows.len() {
-            Some(&rows[y + 1])
-        } else {
-            None
-        };
-        for x in 0..width {
-            let top_on = matches!(top[x], qrcode::Color::Dark);
-            let bottom_on = bottom.is_some_and(|row| matches!(row[x], qrcode::Color::Dark));
-            if bottom.is_none() {
-                out.push(light(top_on));
-                out.push(light(top_on));
-            } else {
-                match (top_on, bottom_on) {
-                    (true, true) => out.push(' '),
-                    (true, false) => out.push('▄'),
-                    (false, true) => out.push('▀'),
-                    (false, false) => out.push('█'),
-                }
+    while y < n {
+        for x in 0..n {
+            let top = dark(x, y);
+            let bottom = if y + 1 < n { dark(x, y + 1) } else { false };
+            match (top, bottom) {
+                (true, true) => out.push('█'),
+                (true, false) => out.push('▀'),
+                (false, true) => out.push('▄'),
+                (false, false) => out.push(' '),
             }
         }
         out.push('\n');
