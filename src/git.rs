@@ -2404,6 +2404,7 @@ mod branch_tests {
         super::git_ok(&origin, &["init", "--bare"]).unwrap();
         let repo = root.join("repo");
         init_repo(&repo);
+        super::git_ok(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
         super::git_ok(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
         super::git_ok(&repo, &["push", "origin", "main"]).unwrap();
         (repo, origin)
@@ -2413,11 +2414,12 @@ mod branch_tests {
         let writer = root.join("writer");
         git_ok(
             root,
-            &["clone", origin.to_str().unwrap(), writer.to_str().unwrap()],
+            &["clone", "-b", "main", origin.to_str().unwrap(), writer.to_str().unwrap()],
         )
         .unwrap();
         git_ok(&writer, &["config", "user.email", "keel@example.com"]).unwrap();
         git_ok(&writer, &["config", "user.name", "keel"]).unwrap();
+        git_ok(&writer, &["checkout", "-B", "main"]).unwrap();
         let sha = commit_file(&writer, "README", b"two\n");
         git_ok(&writer, &["push", "origin", "main"]).unwrap();
         sha
