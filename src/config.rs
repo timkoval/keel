@@ -83,6 +83,10 @@ pub struct Config {
     pub chat_skills: Vec<String>,
     /// Optional remote TCP/OTA settings (`[remote]`).
     pub remote: RemoteConfig,
+    /// `[ops] one_click_envs`: ops plans whose `env` is listed here are approved
+    /// by the daemon. The person approves the dry run once; apply, verify, and
+    /// the approved drafts follow. Empty keeps every ops card manual.
+    pub one_click_envs: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -224,6 +228,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut orchestrator_calendar = false;
     let mut chat_skills: Vec<String> = Vec::new();
     let mut remote = RemoteConfig::default();
+    let mut one_click_envs = BTreeSet::new();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -307,6 +312,12 @@ fn resolve(spec: Spec) -> Result<Config> {
                         .collect::<Result<Vec<_>>>()?;
                     chat_skills.sort();
                     chat_skills.dedup();
+                }
+                for (key, value) in &parsed.ops {
+                    if key != "one_click_envs" {
+                        return Err(Error::Invalid(format!("unknown ops.{key}")));
+                    }
+                    one_click_envs = parse_envs(value)?;
                 }
                 for key in parsed.remote.keys() {
                     if !matches!(
@@ -433,7 +444,21 @@ fn resolve(spec: Spec) -> Result<Config> {
         orchestrator_calendar,
         chat_skills,
         remote,
+        one_click_envs,
     })
+}
+
+/// `"uat, sim"` to a set. Each name is a short lowercase word.
+fn parse_envs(value: &str) -> Result<BTreeSet<String>> {
+    let mut envs = BTreeSet::new();
+    for name in value.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        let name = name.to_ascii_lowercase();
+        if name.len() > 16 || !name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-') {
+            return Err(Error::Invalid(format!("ops.one_click_envs {name:?} is not an env")));
+        }
+        envs.insert(name);
+    }
+    Ok(envs)
 }
 
 fn default_config_path(spec: &Spec) -> PathBuf {
@@ -554,6 +579,7 @@ struct ParsedConfig {
     pr_skills: BTreeMap<String, String>,
     orchestrator: BTreeMap<String, String>,
     remote: BTreeMap<String, String>,
+    ops: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -565,6 +591,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut pr_skills: BTreeMap<String, String> = BTreeMap::new();
     let mut orchestrator: BTreeMap<String, String> = BTreeMap::new();
     let mut remote: BTreeMap<String, String> = BTreeMap::new();
+    let mut ops: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -618,6 +645,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
             Section::Remote => {
                 remote.insert(key.to_string(), value);
+            }
+            Section::Ops => {
+                ops.insert(key.to_string(), value);
             }
         }
     }
@@ -724,6 +754,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         pr_skills,
         orchestrator,
         remote,
+        ops,
     })
 }
 
@@ -803,6 +834,7 @@ enum Section {
     PrSkills,
     Orchestrator,
     Remote,
+    Ops,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -827,6 +859,9 @@ fn parse_section(line: &str) -> Result<Section> {
     }
     if name == "remote" {
         return Ok(Section::Remote);
+    }
+    if name == "ops" {
+        return Ok(Section::Ops);
     }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
@@ -955,6 +990,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         orchestrator_calendar: false,
         chat_skills: Vec::new(),
         remote: RemoteConfig::default(),
+        one_click_envs: BTreeSet::new(),
     }
 }
 
@@ -1162,6 +1198,16 @@ mod tests {
         let err = resolve(bad).unwrap_err();
         assert!(err.to_string().contains("project"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ops_one_click_envs_parse_and_reject_unknown_keys() {
+        let parsed = parse_config("[ops]\none_click_envs = \"UAT, sim\"\n").unwrap();
+        assert_eq!(parsed.ops.get("one_click_envs").map(String::as_str), Some("UAT, sim"));
+        let envs = parse_envs("UAT, sim").unwrap();
+        assert!(envs.contains("uat") && envs.contains("sim") && envs.len() == 2);
+        assert!(parse_envs("").unwrap().is_empty());
+        assert!(parse_envs("prod;drop").is_err());
     }
 
     #[test]

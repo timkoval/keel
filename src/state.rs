@@ -1851,6 +1851,14 @@ pub fn approve_change(conn: &mut Connection, item_id: &str) -> Result<()> {
         }
         let now = sql_now(tx)?;
         set_item_state(tx, item_id, ItemState::Applying, &now)?;
+        // One click: the drafts on the card now are the messages this approval
+        // covers. They are sent only after a verified apply.
+        tx.execute(
+            "UPDATE messages SET approved_at = ?1
+             WHERE item_id = ?2 AND state = 'draft' AND file_name IS NULL
+               AND EXISTS (SELECT 1 FROM items WHERE id = ?2 AND one_click = 1)",
+            params![now, item_id],
+        )?;
         event(
             tx,
             &now,
@@ -1864,6 +1872,88 @@ pub fn approve_change(conn: &mut Connection, item_id: &str) -> Result<()> {
         )?;
         Ok(())
     })
+}
+
+/// `env` from an ops plan, lowercased. Absent or empty is `None`.
+pub fn plan_env(document: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(document).ok()?;
+    let env = value.get("env")?.as_str()?.trim().to_ascii_lowercase();
+    (!env.is_empty()).then_some(env)
+}
+
+/// Ops cards in plan review that the daemon may approve on its own: no claim,
+/// not already one click, no open point. Returns the id and the plan JSON.
+pub fn one_click_candidates(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, plan_json FROM items
+         WHERE kind = 'ops' AND state = 'awaiting_plan_review' AND one_click = 0
+           AND claim_token IS NULL AND plan_json IS NOT NULL
+         ORDER BY updated_at, id",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// The daemon approves an ops plan whose env is listed for one click. Prepare
+/// only shows the change, so the one person approval is the dry run that follows.
+pub fn approve_one_click(conn: &mut Connection, item_id: &str, env: &str) -> Result<()> {
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        if item.kind != "ops" || item.state != ItemState::AwaitingPlanReview {
+            return Err(conflict(item.state, "one click requires ops in awaiting_plan_review"));
+        }
+        if open_point_count(tx, item_id)? > 0 {
+            return Err(conflict(item.state, "one click blocked by an open point"));
+        }
+        let Some(plan_json) = item.plan_json.as_deref() else {
+            return Err(conflict(item.state, "plan_json is missing"));
+        };
+        if plan_tools(plan_json)?.is_empty() {
+            return Err(conflict(item.state, "ops plan must name tools"));
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET one_click = 1 WHERE id = ?1",
+            params![item_id],
+        )?;
+        set_item_state(tx, item_id, ItemState::Preparing, &now)?;
+        event(
+            tx,
+            &now,
+            DAEMON,
+            Some(item_id),
+            None,
+            "one_click",
+            Some(item.state.as_str()),
+            Some(ItemState::Preparing.as_str()),
+            Some(env),
+        )?;
+        Ok(())
+    })
+}
+
+pub fn is_one_click(conn: &Connection, item_id: &str) -> Result<bool> {
+    let flag: Option<i64> = conn
+        .query_row(
+            "SELECT one_click FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(flag.unwrap_or(0) != 0)
+}
+
+/// Drafts the person approved with the dry run, on one click cards whose apply
+/// was verified. The daemon sends these. Oldest first.
+pub fn approved_unsent(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.item_id FROM messages m JOIN items i ON i.id = m.item_id
+         WHERE i.one_click = 1 AND i.state = 'done'
+           AND m.state = 'draft' AND m.file_name IS NULL AND m.approved_at IS NOT NULL
+         ORDER BY m.created_at, m.id",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 /// Retry a blocked ops card after the person ran the requested command.
@@ -1981,18 +2071,40 @@ pub fn submit_apply(
             "applied true cannot carry needs steps".into(),
         ));
     }
-    let next = if applied && needs.is_empty() {
-        ItemState::Done
-    } else {
-        ItemState::AwaitingApproval
-    };
+    let verify = result_verify(&object)?;
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
         if item.kind != "ops" || item.state != ItemState::Applying {
             return Err(conflict(item.state, "apply submit requires applying"));
         }
         match_token(item.claim_token.as_deref(), claim_token, item.state)?;
-        let drafts = apply_drafts(tx, item_id, applied && needs.is_empty(), &object)?;
+        let one_click: i64 = tx.query_row(
+            "SELECT one_click FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        // A one click card is done only when apply read the change back and it
+        // matched the approved dry run. Its approved drafts are sent after that.
+        let mut summary = summary.clone();
+        let verified = match &verify {
+            Some((true, _)) => true,
+            Some((false, detail)) => {
+                summary = format!("verify failed: {detail}");
+                false
+            }
+            None if one_click != 0 && applied => {
+                summary = format!("apply did not verify the change: {summary}");
+                false
+            }
+            None => true,
+        };
+        let landed = applied && needs.is_empty() && verified;
+        let next = if landed {
+            ItemState::Done
+        } else {
+            ItemState::AwaitingApproval
+        };
+        let drafts = apply_drafts(tx, item_id, landed, &object)?;
         let now = sql_now(tx)?;
         tx.execute(
             "UPDATE items SET apply_json = ?1, updated_at = ?2 WHERE id = ?3",
@@ -2018,6 +2130,35 @@ pub fn submit_apply(
 
 /// `reply` or `messages` is required only when this apply landed and the item has a target.
 /// Both become drafts. Nothing is written to the outbox here.
+/// Optional `verify: {ok, detail}` on an apply result. `detail` is required when ok is false.
+fn result_verify(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<(bool, String)>> {
+    let Some(value) = object.get("verify") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(verify) = value.as_object() else {
+        return Err(Error::Invalid("result verify must be an object".into()));
+    };
+    let ok = verify
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| Error::Invalid("result verify.ok must be true or false".into()))?;
+    let detail = verify
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if !ok && detail.is_empty() {
+        return Err(Error::Invalid("result verify.detail is empty".into()));
+    }
+    Ok(Some((ok, detail)))
+}
+
 fn apply_drafts(
     tx: &Transaction,
     item_id: &str,
@@ -2034,7 +2175,13 @@ fn apply_drafts(
     )?;
     let reply = optional_result_str(object, "reply")?;
     let mut drafts = message_drafts_from(object)?;
-    if target.is_some() && reply.is_empty() && drafts.is_empty() {
+    let approved: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages
+         WHERE item_id = ?1 AND state = 'draft' AND approved_at IS NOT NULL",
+        params![item_id],
+        |row| row.get(0),
+    )?;
+    if target.is_some() && reply.is_empty() && drafts.is_empty() && approved == 0 {
         return Err(Error::Invalid("result reply is empty".into()));
     }
     if target.is_some() && !reply.is_empty() {
@@ -3071,6 +3218,22 @@ fn optional_result_str(
 /// The reason from an apply result that did not land. A missing flag is not a failure note.
 pub fn apply_failure_summary(document: Option<&str>) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(document?).ok()?;
+    if value.get("applied").and_then(serde_json::Value::as_bool) == Some(true) {
+        // Applied but held back: the read-back did not match the approved dry
+        // run, or a one click apply did not check it.
+        return match value.get("verify") {
+            Some(verify) if verify.get("ok").and_then(serde_json::Value::as_bool) == Some(false) => {
+                let detail = verify
+                    .get("detail")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                Some(format!("applied, but verify failed: {detail}"))
+            }
+            Some(verify) if verify.get("ok").and_then(serde_json::Value::as_bool) == Some(true) => None,
+            _ => Some("applied, but the change was not verified".into()),
+        };
+    }
     if value.get("applied").and_then(serde_json::Value::as_bool) != Some(false) {
         return None;
     }
@@ -6909,6 +7072,134 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("check must be a string"), "{err}");
+    }
+
+    #[test]
+    fn one_click_approves_once_verifies_and_releases_only_approved_drafts() {
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.kind = "ops".into();
+        raw.title = "Whitelist a member on UAT".into();
+        raw.reply_target = Some(CHAT_TARGET.into());
+        let id = create_item(&mut conn, raw).unwrap();
+        let claim = claim_item(&mut conn, &id, ClaimSpec::daemon("claude:plan", Role::Plan)).unwrap();
+        let plan = r#"{"summary":"Add the member.","jobs":[],"tools":["cmspp-cli"],"env":"UAT"}"#;
+        submit_plan(&mut conn, &id, &claim.token, plan, DetachedWorktree::unchanged()).unwrap();
+        assert_eq!(plan_env(plan).as_deref(), Some("uat"));
+        assert_eq!(plan_env(r#"{"env":" "}"#), None);
+        assert_eq!(
+            one_click_candidates(&conn).unwrap(),
+            vec![(id.clone(), plan.to_string())]
+        );
+
+        approve_one_click(&mut conn, &id, "uat").unwrap();
+        assert_eq!(item_state(&mut conn, &id), "preparing");
+        assert!(is_one_click(&conn, &id).unwrap());
+        assert!(one_click_candidates(&conn).unwrap().is_empty());
+        assert!(approve_one_click(&mut conn, &id, "uat").is_err());
+
+        let prepare =
+            claim_item(&mut conn, &id, ClaimSpec::daemon("claude:prepare", Role::Prepare)).unwrap();
+        submit_prepare(
+            &mut conn,
+            &id,
+            &prepare.token,
+            r#"{"diff":"orion.page.wallet.add_funds member_ids +100000000001","ready":true,"messages":[{"text":"Added 100000000001 on UAT."}]}"#,
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        // Nothing is sendable before the person approves.
+        assert!(approved_unsent(&conn).unwrap().is_empty());
+
+        approve_change(&mut conn, &id).unwrap();
+        let approved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE item_id = ?1 AND approved_at IS NOT NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(approved, 1);
+        // Approved, but apply has not landed: still nothing to send.
+        assert!(approved_unsent(&conn).unwrap().is_empty());
+
+        // Applied with no verify: held back, nothing sent.
+        let apply = claim_item(&mut conn, &id, ClaimSpec::daemon("claude:apply", Role::Apply)).unwrap();
+        submit_apply(&mut conn, &id, &apply.token, r#"{"summary":"added","applied":true}"#).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        assert!(approved_unsent(&conn).unwrap().is_empty());
+        assert_eq!(
+            apply_failure_summary(Some(r#"{"summary":"added","applied":true}"#)).as_deref(),
+            Some("applied, but the change was not verified")
+        );
+
+        // Verify failed: held back with the reason.
+        approve_change(&mut conn, &id).unwrap();
+        let apply = claim_item(&mut conn, &id, ClaimSpec::daemon("claude:apply", Role::Apply)).unwrap();
+        assert!(submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"summary":"added","applied":true,"verify":{"ok":false}}"#
+        )
+        .is_err());
+        let failed = r#"{"summary":"added","applied":true,"verify":{"ok":false,"detail":"list is empty"}}"#;
+        submit_apply(&mut conn, &id, &apply.token, failed).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "awaiting_approval");
+        assert_eq!(
+            apply_failure_summary(Some(failed)).as_deref(),
+            Some("applied, but verify failed: list is empty")
+        );
+        assert!(approved_unsent(&conn).unwrap().is_empty());
+
+        // Verified: done, and only the approved draft is released. No reply is required.
+        approve_change(&mut conn, &id).unwrap();
+        let apply = claim_item(&mut conn, &id, ClaimSpec::daemon("claude:apply", Role::Apply)).unwrap();
+        submit_apply(
+            &mut conn,
+            &id,
+            &apply.token,
+            r#"{"summary":"added","applied":true,"verify":{"ok":true,"detail":"read back"},"messages":[{"text":"extra"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(item_state(&mut conn, &id), "done");
+        let unsent = approved_unsent(&conn).unwrap();
+        assert_eq!(unsent.len(), 1);
+        let text: String = conn
+            .query_row("SELECT text FROM messages WHERE id = ?1", params![unsent[0].0], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(text, "Added 100000000001 on UAT.");
+        assert!(message_rows(&conn, &id)
+            .iter()
+            .any(|row| row.0 == "draft" && row.1 == "extra"));
+    }
+
+    #[test]
+    fn a_manual_ops_card_does_not_stamp_or_release_drafts() {
+        let mut conn = mem();
+        let mut raw = intake(false);
+        raw.kind = "ops".into();
+        raw.reply_target = Some(CHAT_TARGET.into());
+        let id = create_item(&mut conn, raw).unwrap();
+        let claim = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+        let plan = r#"{"summary":"s","jobs":[],"tools":["cms"],"env":"prod"}"#;
+        submit_plan(&mut conn, &id, &claim.token, plan, DetachedWorktree::unchanged()).unwrap();
+        approve(&mut conn, &id, "unused").unwrap();
+        let prepare = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:prepare", Role::Prepare)).unwrap();
+        submit_prepare(
+            &mut conn,
+            &id,
+            &prepare.token,
+            r#"{"diff":"a=1","ready":true,"messages":[{"text":"done"}]}"#,
+        )
+        .unwrap();
+        approve_change(&mut conn, &id).unwrap();
+        let apply = claim_item(&mut conn, &id, ClaimSpec::daemon("grok:apply", Role::Apply)).unwrap();
+        submit_apply(&mut conn, &id, &apply.token, r#"{"summary":"set","applied":true,"reply":"set"}"#).unwrap();
+        assert_eq!(item_state(&mut conn, &id), "done");
+        assert!(approved_unsent(&conn).unwrap().is_empty());
     }
 
     #[test]

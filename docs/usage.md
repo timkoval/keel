@@ -244,6 +244,15 @@ Use the id from `keel add`, or a unique prefix of it. If a prefix matches both a
 
 `keel reopen ID` returns a done ops item to `preparing`.
 
+### One click ops
+
+```
+[ops]
+one_click_envs = "uat, sim"
+```
+
+An ops plan names `env` (`uat`, `sim`, or `prod`). When that env is listed in `one_click_envs`, the daemon approves the plan itself and starts prepare, which only shows the change. The card sets `one_click`. The prepare result is the one review: `diff` lists each change with its live before value and its after value, and `messages` is the final reply. Approve applies it and stamps the drafts on the card at that moment as approved. Apply is given the approved dry run: it reads the before state again and changes nothing if it moved (`applied` false, summary `drift: …`), then reads the change back and reports `verify: {ok, detail}`. Only `applied` true with `verify.ok` true moves the card to `done`. A one click apply without `verify`, or with `verify.ok` false, returns to `awaiting_approval` with the reason. After `done`, the daemon sends each approved draft through the Teams outbox on its next tick. A draft written later, by apply or a person, stays a draft. An env that is not listed, or a plan with no `env`, keeps the manual flow. Removing an env from the list and restarting stops new one click cards; a card already marked keeps its flag. `prod` is opt-in like any other name.
+
 A prepare or apply result may carry `needs: [{label, command, check}]`. While the item is `awaiting_approval`, the card shows a `NEEDS YOU` block with the command and keeps approve hidden until the step is done. `R` on the card, `keel retry-needs ID`, the board `done, retry` button, or the chat proposal returns the card to `preparing` or `applying` with no typed note. The daemon starts a new prepare or apply run for that role; the next result decides whether the step is clear. A prepare result may include `messages`. When that field is set, it replaces the card's unsent agent drafts. Leaving it out keeps them. A person sends each draft.
 
 `keel release ID` drops a claim you no longer want. A plan or revise worktree is removed. An implement worktree stays, so the next implement run reuses it.

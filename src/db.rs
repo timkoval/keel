@@ -22,9 +22,10 @@ const MIGRATIONS: &[(i32, &str)] = &[
     (14, include_str!("../migrations/014_mentions.sql")),
     (15, include_str!("../migrations/015_calendar.sql")),
     (16, include_str!("../migrations/016_pr_state.sql")),
+    (17, include_str!("../migrations/017_one_click.sql")),
 ];
 
-pub(crate) const USER_VERSION: i32 = 16;
+pub(crate) const USER_VERSION: i32 = 17;
 
 const LATEST: i32 = USER_VERSION;
 

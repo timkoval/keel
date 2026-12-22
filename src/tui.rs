@@ -3570,6 +3570,7 @@ mod tests {
             orchestrator_calendar: false,
             chat_skills: Vec::new(),
             remote: Default::default(),
+            one_click_envs: Default::default(),
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
