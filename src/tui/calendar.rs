@@ -1345,7 +1345,7 @@ fn state_style(state: &str) -> Style {
         "awaiting_plan_review" | "awaiting_approval" | "feedback_pending" => {
             Style::default().fg(Color::Yellow)
         }
-        "merged" | "done" => Style::default().fg(Color::Green),
+        "merged" | "remote_merged" | "done" => Style::default().fg(Color::Green),
         "implementing" | "planning" | "revising" | "preparing" | "applying" => {
             Style::default().fg(Color::Cyan)
         }

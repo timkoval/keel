@@ -1,6 +1,6 @@
 # Keel
 
-Keel is the local pipeline from an inbox item to a local merge. This crate is the SQLite schema (`user_version` 15), the item and job transitions, and the local daemon.
+Keel is the local pipeline from an inbox item to a local merge. This crate is the SQLite schema (`user_version` 16), the item and job transitions, and the local daemon.
 
 `keel serve` listens on a Unix socket and on `127.0.0.1` for GET document routes. `keel add` is the intake path. `keel inbox`, `keel list`, `keel show`, `keel url`, `keel open`, `keel status`, `keel doctor`, `keel mcp`, and `keel tui` talk to the socket. `keel restore [--from PATH] --yes` is the offline exception: it opens the database file directly while the daemon is stopped. `keel --version` reports the build, wire, and schema versions. `keel mcp` is a stdio proxy and has no merge tool. `keel mcp --mode orchestrator` exposes read-only card and board tools plus confirmed write proposals for the TUI chat view.
 

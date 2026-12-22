@@ -307,7 +307,7 @@ fn repo_form(card: &CardView) -> String {
     if card.repo.as_deref().is_some_and(|path| !path.is_empty()) {
         return String::new();
     }
-    if matches!(card.state.as_str(), "merged" | "dropped" | "done") {
+    if finished(&card.state) {
         return String::new();
     }
     format!(
@@ -628,7 +628,7 @@ fn messages_html(card: &CardView) -> String {
 }
 
 fn drop_form(card: &CardView, error: Option<&str>) -> String {
-    if matches!(card.state.as_str(), "merged" | "dropped" | "done") {
+    if finished(&card.state) {
         return String::new();
     }
     let Some(word) = card.drop_word.as_deref().filter(|word| !word.is_empty()) else {
@@ -733,7 +733,7 @@ fn filed_body(card: &CardView) -> String {
 }
 
 fn comment_form(card: &CardView) -> String {
-    if card.state == "merged" || card.state == "dropped" || card.state == "done" {
+    if finished(&card.state) {
         return String::new();
     }
     format!(
@@ -1156,7 +1156,10 @@ pub(crate) fn attention_rank(facts: RankFacts<'_>) -> u8 {
     if facts.job_waiting_accept {
         return 4;
     }
-    if facts.state == "merged" || facts.state == "done" {
+    if facts.state == "pr_closed" {
+        return 4;
+    }
+    if landed(&facts.state) || facts.state == "done" {
         return 6;
     }
     if facts.state == "dropped" {
@@ -1168,13 +1171,24 @@ pub(crate) fn attention_rank(facts: RankFacts<'_>) -> u8 {
 fn row_class(item: &BoardItemView) -> &'static str {
     if item.state == "merge_conflict" {
         "card bad"
-    } else if item.state == "merged" || item.state == "done" || item.state == "dropped" {
+    } else if finished(&item.state) && item.state != "pr_closed" {
         "card dim"
     } else if attention_rank(item_facts(item)) < 5 {
         "card wait"
     } else {
         "card"
     }
+}
+
+/// `merged` is the local merge. The other three say what GitHub did with the
+/// pull request afterwards. They exist only in the views, not in the database.
+pub(crate) fn landed(state: &str) -> bool {
+    matches!(state, "merged" | "pr_open" | "remote_merged" | "pr_closed")
+}
+
+/// No more work on the card: landed, dropped, or done.
+pub(crate) fn finished(state: &str) -> bool {
+    landed(state) || state == "dropped" || state == "done"
 }
 
 /// One word for where the card is. Dropped has no stop. The exact state stays beside it.
@@ -1185,7 +1199,8 @@ pub(crate) fn stop_name(state: &str) -> Option<&'static str> {
         "awaiting_implementation" | "implementing" => Some("build"),
         "awaiting_merge" | "merge_conflict" | "merged" | "preparing" | "awaiting_approval"
         | "applying" => Some("merge"),
-        "done" => Some("done"),
+        "pr_open" | "pr_closed" => Some("pr"),
+        "done" | "remote_merged" => Some("done"),
         _ => None,
     }
 }
@@ -1229,7 +1244,9 @@ fn board_item_html(item: &BoardItemView) -> String {
     }
     // The current plan is on the card. The title already opens that page.
     out.push_str(&pr_link(&item.pr_url));
-    if item.state == "merged" && item.pr_url.as_deref().is_some_and(crate::state::https_url) {
+    if matches!(item.state.as_str(), "merged" | "pr_open")
+        && item.pr_url.as_deref().is_some_and(crate::state::https_url)
+    {
         out.push_str("<form class=\"act\" method=\"post\" action=\"/i/");
         out.push_str(&escape(&item.id));
         out.push_str(

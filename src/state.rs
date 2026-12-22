@@ -3824,7 +3824,8 @@ pub fn record_pr_url(conn: &mut Connection, repo: &str, branch: &str, url: &str)
             return Ok(());
         }
         tx.execute(
-            "UPDATE items SET pr_url = ?1 WHERE repo = ?2 AND target_branch = ?3",
+            "UPDATE items SET pr_url = ?1, pr_state = 'open', pr_merged_at = NULL, pr_merge_sha = NULL
+             WHERE repo = ?2 AND target_branch = ?3",
             params![url, repo, branch],
         )?;
         let now = sql_now(tx)?;
@@ -3862,6 +3863,97 @@ pub fn record_pr_url(conn: &mut Connection, repo: &str, branch: &str, url: &str)
             )?;
         }
         Ok(())
+    })
+}
+
+/// What `gh pr view` said about a feature pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrRemote {
+    Open,
+    Merged { at: String, sha: String },
+    Closed,
+}
+
+/// Merged cards whose pull request GitHub has not closed yet, one row per url.
+pub fn open_pull_requests(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT pr_url, MIN(repo) FROM items
+         WHERE state = 'merged' AND pr_url IS NOT NULL AND repo IS NOT NULL
+           AND COALESCE(pr_state, 'open') = 'open'
+         GROUP BY pr_url ORDER BY MIN(updated_at)",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Store what GitHub says about every merged card with this url.
+/// Open changes nothing. Merged or closed is stored once, with one event per card.
+/// A merged card with a reply target gets one more draft. Nothing is sent.
+pub fn record_pr_remote(
+    conn: &mut Connection,
+    url: &str,
+    remote: &PrRemote,
+) -> Result<Vec<String>> {
+    let (pr_state, merged_at, sha) = match remote {
+        PrRemote::Open => return Ok(Vec::new()),
+        PrRemote::Merged { at, sha } => ("merged", Some(at.as_str()), Some(sha.as_str())),
+        PrRemote::Closed => ("closed", None, None),
+    };
+    with_tx(conn, |tx| {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM items
+             WHERE pr_url = ?1 AND state = 'merged'
+               AND COALESCE(pr_state, 'open') = 'open'
+             ORDER BY id",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![url], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let now = sql_now(tx)?;
+        for id in &ids {
+            tx.execute(
+                "UPDATE items SET pr_state = ?1, pr_merged_at = ?2, pr_merge_sha = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![pr_state, merged_at, sha, now, id],
+            )?;
+            let target: Option<String> = tx.query_row(
+                "SELECT reply_target FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if pr_state == "merged" && target.is_some() {
+                let draft = MessageDraft {
+                    text: format!("Merged {url}"),
+                    target_json: None,
+                    mentions: Vec::new(),
+                };
+                store_drafts(tx, id, None, "daemon", &[draft], &now)?;
+            }
+            let detail = match remote {
+                PrRemote::Merged { sha, .. } if !sha.is_empty() => format!("{url} {sha}"),
+                _ => url.to_string(),
+            };
+            event(
+                tx,
+                &now,
+                DAEMON,
+                Some(id),
+                None,
+                if pr_state == "merged" {
+                    "pr_merged"
+                } else {
+                    "pr_closed"
+                },
+                None,
+                None,
+                Some(&detail),
+            )?;
+        }
+        Ok(ids)
     })
 }
 
@@ -7272,6 +7364,76 @@ mod tests {
         .unwrap();
         assert_eq!(message_rows(&conn, &sent_id).len(), 1);
         assert_eq!(message_rows(&conn, &id).len(), 1);
+    }
+
+    #[test]
+    fn github_merge_and_close_are_stored_once_and_only_draft_a_reply() {
+        let mut conn = mem();
+        let mut with_target = intake(true);
+        with_target.reply_target = Some(CHAT_TARGET.into());
+        let id = create_item(&mut conn, with_target).unwrap();
+        let mut without = intake(true);
+        without.title = "No target".into();
+        let other = create_item(&mut conn, without).unwrap();
+        let url = "https://github.com/example/repo/pull/9";
+        record_pr_url(&mut conn, "/tmp/repo", "main", url).unwrap();
+        // Not merged locally yet: GitHub is not asked about it.
+        assert!(open_pull_requests(&conn).unwrap().is_empty());
+        conn.execute("UPDATE items SET state = 'merged'", [])
+            .unwrap();
+        assert_eq!(
+            open_pull_requests(&conn).unwrap(),
+            vec![(url.to_string(), "/tmp/repo".to_string())]
+        );
+
+        assert!(record_pr_remote(&mut conn, url, &PrRemote::Open)
+            .unwrap()
+            .is_empty());
+        let merged = PrRemote::Merged {
+            at: "2026-12-22T10:00:00Z".into(),
+            sha: "abc123".into(),
+        };
+        let mut ids = record_pr_remote(&mut conn, url, &merged).unwrap();
+        ids.sort();
+        let mut both = vec![id.clone(), other.clone()];
+        both.sort();
+        assert_eq!(ids, both);
+        let (pr_state, at, sha, state): (String, String, String, String) = conn
+            .query_row(
+                "SELECT pr_state, pr_merged_at, pr_merge_sha, state FROM items WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(pr_state, "merged");
+        assert_eq!(at, "2026-12-22T10:00:00Z");
+        assert_eq!(sha, "abc123");
+        assert_eq!(state, "merged");
+        let rows = message_rows(&conn, &id);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.0 == "draft"), "{rows:?}");
+        assert!(rows.iter().any(|row| row.1 == format!("Merged {url}")));
+        assert!(message_rows(&conn, &other).is_empty());
+        assert!(open_pull_requests(&conn).unwrap().is_empty());
+        // A second answer changes nothing and drafts nothing.
+        assert!(record_pr_remote(&mut conn, url, &merged)
+            .unwrap()
+            .is_empty());
+        assert_eq!(message_rows(&conn, &id).len(), 2);
+
+        let closed_url = "https://github.com/example/repo/pull/12";
+        record_pr_url(&mut conn, "/tmp/repo", "main", closed_url).unwrap();
+        assert_eq!(open_pull_requests(&conn).unwrap().len(), 1);
+        record_pr_remote(&mut conn, closed_url, &PrRemote::Closed).unwrap();
+        let pr_state: String = conn
+            .query_row(
+                "SELECT pr_state FROM items WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pr_state, "closed");
+        assert_eq!(message_rows(&conn, &id).len(), 2);
     }
 
     #[test]

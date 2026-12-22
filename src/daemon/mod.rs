@@ -65,6 +65,9 @@ pub(crate) const ITEM_STATES: &[&str] = &[
     "awaiting_merge",
     "merge_conflict",
     "merged",
+    "pr_open",
+    "remote_merged",
+    "pr_closed",
     "preparing",
     "awaiting_approval",
     "applying",
@@ -85,6 +88,8 @@ struct Shared {
     /// Feature-branch publish talks to the network. The next tick skips it
     /// while one sweep is still pushing.
     pr_sweep: AtomicBool,
+    /// When `sweep_pr_remote` last asked GitHub. It asks at most every five minutes.
+    pr_remote_at: Mutex<Option<Instant>>,
     /// Intake source names whose triage run has not returned.
     intake_busy: Mutex<std::collections::BTreeSet<String>>,
     /// `repo` + NUL + branch, while that pull-request skill run has not returned.
@@ -209,6 +214,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
         config: config.clone(),
         auto_revise,
         pr_sweep: AtomicBool::new(false),
+        pr_remote_at: Mutex::new(None),
         intake_busy: Mutex::new(std::collections::BTreeSet::new()),
         pr_busy: Mutex::new(std::collections::BTreeSet::new()),
         remote_token,
@@ -303,6 +309,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_feedback(&shared);
                 sweep_auto_merge(&shared);
                 sweep_feature_prs(&shared);
+                sweep_pr_remote(&shared);
                 sweep_pane_wait(&shared);
                 sweep_messages(&shared);
                 spawn_intake(&shared);
@@ -1777,7 +1784,7 @@ fn card_snap(
         ops_note: card.ops_note.clone(),
         needs: needs_wire(&card.needs),
         repo_open: repo_form_open(card),
-        comment_open: !matches!(card.state.as_str(), "merged" | "dropped" | "done"),
+        comment_open: !render::finished(&card.state),
     }
 }
 
@@ -1835,7 +1842,7 @@ fn ask_snap(question: &Value) -> keel_wire::Ask {
 fn repo_form_open(card: &render::CardView) -> bool {
     card.kind != "ops"
         && !card.repo.as_deref().is_some_and(|path| !path.is_empty())
-        && !matches!(card.state.as_str(), "merged" | "dropped" | "done")
+        && !render::finished(&card.state)
 }
 
 fn plan_frame(
@@ -4178,6 +4185,59 @@ fn sweep_feature_prs(shared: &Arc<Shared>) {
         };
         let published = crate::git::publish_feature_pr(repo, &row.branch, &copy.title, &copy.body);
         note_pr_result(shared, &row, published);
+    }
+}
+
+const PR_REMOTE_EVERY: Duration = Duration::from_secs(300);
+
+/// Ask GitHub whether each open feature pull request was merged or closed.
+/// At most every five minutes, and the first tick after a start. Nothing is sent:
+/// a merged card with a reply target gets one more draft.
+fn sweep_pr_remote(shared: &Arc<Shared>) {
+    {
+        let Ok(mut at) = shared.pr_remote_at.lock() else {
+            return;
+        };
+        if at.is_some_and(|last| last.elapsed() < PR_REMOTE_EVERY) {
+            return;
+        }
+        *at = Some(Instant::now());
+    }
+    let rows = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match state::open_pull_requests(&conn) {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("keel: pull request state: {err}");
+                return;
+            }
+        }
+    };
+    for (url, repo) in rows {
+        let remote = match crate::git::pr_remote(Path::new(&repo), &url) {
+            Ok(remote) => remote,
+            Err(err) => {
+                eprintln!("keel: pull request state {url}: {err}");
+                continue;
+            }
+        };
+        let Ok(mut conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match state::record_pr_remote(&mut conn, &url, &remote) {
+            Ok(ids) => {
+                for id in ids {
+                    note_log(
+                        &shared.config.data_dir,
+                        &id,
+                        &format!("pull request {remote:?} {url}"),
+                    );
+                }
+            }
+            Err(err) => eprintln!("keel: pull request state {url}: {err}"),
+        }
     }
 }
 
@@ -6870,7 +6930,7 @@ fn board_response(shared: &Shared) -> Response {
 
 fn load_board(conn: &Connection, config: &Config) -> Result<BoardView> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, state, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason,
+        "SELECT id, title, CASE WHEN state = 'merged' AND pr_state = 'merged' THEN 'remote_merged' WHEN state = 'merged' AND pr_state = 'closed' THEN 'pr_closed' WHEN state = 'merged' AND pr_state = 'open' THEN 'pr_open' ELSE state END, plan_rev, pr_url, prepare_json, apply_json, link, drop_reason,
                 summary, conflict_kind, project, updated_at
              FROM items ORDER BY updated_at DESC, id",
     )?;
@@ -7310,7 +7370,7 @@ fn publish_card(shared: &Shared, id: &str) -> Result<()> {
 fn load_card(conn: &Connection, id: &str, config: &Config) -> Result<CardView> {
     let row = conn
         .query_row(
-            "SELECT id, title, body, source, repo, target_branch, state, summary,
+            "SELECT id, title, body, source, repo, target_branch, CASE WHEN state = 'merged' AND pr_state = 'merged' THEN 'remote_merged' WHEN state = 'merged' AND pr_state = 'closed' THEN 'pr_closed' WHEN state = 'merged' AND pr_state = 'open' THEN 'pr_open' ELSE state END, summary,
                     plan_rev, created_at, updated_at, pr_url, kind, prepare_json,
                     link, drop_reason, apply_json, project, reply_target
              FROM items WHERE id = ?1",

@@ -722,7 +722,7 @@ fn state_style(state: &str) -> Style {
         "merge_conflict" | "failed" | "fail_clean" | "cancelled" | "stuck" => {
             Style::default().fg(Color::Red)
         }
-        "done" | "accepted" | "delivered" | "applied" | "merged" => {
+        "done" | "accepted" | "delivered" | "applied" | "merged" | "remote_merged" => {
             Style::default().fg(Color::Green)
         }
         "dropped" | "discarded" | "skipped" | "waived" => Style::default().fg(Color::DarkGray),
@@ -2733,7 +2733,7 @@ impl App {
         let Some(card) = self.card.as_ref() else {
             return vec![];
         };
-        if card.state != "merged" || card.pr_url.is_none() {
+        if !matches!(card.state.as_str(), "merged" | "pr_open") || card.pr_url.is_none() {
             self.message = "resolve is for a merged card with a pull request".into();
             return vec![];
         }
