@@ -3571,6 +3571,7 @@ mod tests {
             chat_skills: Vec::new(),
             remote: Default::default(),
             one_click_envs: Default::default(),
+            artifacts: Default::default(),
         };
         let err = run(&config).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");

@@ -21,7 +21,7 @@ pub struct Request {
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
-    pub content_type: &'static str,
+    pub content_type: String,
     pub extra: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
@@ -30,7 +30,7 @@ impl Response {
     pub fn bytes(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
         Self {
             status,
-            content_type,
+            content_type: content_type.to_string(),
             extra: Vec::new(),
             body,
         }
@@ -188,7 +188,7 @@ pub fn read_request_prefixed<S: Read>(stream: &mut S, prefix: &[u8]) -> Result<R
     })
 }
 
-fn write_head<S: Write>(
+pub(crate) fn write_head<S: Write>(
     stream: &mut S,
     status: u16,
     content_type: &str,
@@ -214,7 +214,7 @@ pub fn write_response<S: Write>(stream: &mut S, response: &Response) -> Result<(
     write_head(
         stream,
         response.status,
-        response.content_type,
+        &response.content_type,
         response.body.len() as u64,
         &response.extra,
     )?;
@@ -265,6 +265,8 @@ pub fn read_response<S: Read>(stream: &mut S) -> Result<Response> {
         .parse()
         .map_err(|_| Error::Invalid("bad status code".into()))?;
     let mut content_length = None;
+    let mut content_type = "application/octet-stream".to_string();
+    let mut extra = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
@@ -272,13 +274,20 @@ pub fn read_response<S: Read>(stream: &mut S) -> Result<Response> {
         let Some((name, value)) = line.split_once(':') else {
             return Err(Error::Invalid("bad header".into()));
         };
+        let name = name.trim();
+        let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
             content_length = Some(
                 value
-                    .trim()
                     .parse()
                     .map_err(|_| Error::Invalid("bad content-length".into()))?,
             );
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = value.to_string();
+        } else if name.eq_ignore_ascii_case("connection") {
+            // The client keeps reading only one response.
+        } else {
+            extra.push((name.to_string(), value.to_string()));
         }
     }
     let len =
@@ -289,8 +298,8 @@ pub fn read_response<S: Read>(stream: &mut S) -> Result<Response> {
     let body = read_exact_body(stream, prefetched, len)?;
     Ok(Response {
         status,
-        content_type: "application/octet-stream",
-        extra: Vec::new(),
+        content_type,
+        extra,
         body,
     })
 }
@@ -358,7 +367,7 @@ pub(crate) fn split_target(target: &str) -> (String, Vec<(String, String)>) {
     (path.to_string(), query)
 }
 
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -395,11 +404,19 @@ pub fn header<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        303 => "See Other",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         _ => "Error",
     }

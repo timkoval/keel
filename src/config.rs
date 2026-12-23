@@ -87,6 +87,33 @@ pub struct Config {
     /// by the daemon. The person approves the dry run once; apply, verify, and
     /// the approved drafts follow. Empty keeps every ops card manual.
     pub one_click_envs: BTreeSet<String>,
+    /// Hosted artifact bundles and the dedicated artifact HTTP listener.
+    pub artifacts: ArtifactsConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactsConfig {
+    pub enabled: bool,
+    pub dir: Option<PathBuf>,
+    pub bind: Option<String>,
+    pub public_base: Option<String>,
+    pub max_file_bytes: u64,
+    pub max_artifact_bytes: u64,
+    pub max_files: usize,
+}
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: None,
+            bind: None,
+            public_base: None,
+            max_file_bytes: 25 * 1024 * 1024,
+            max_artifact_bytes: 50 * 1024 * 1024,
+            max_files: 500,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -229,6 +256,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut chat_skills: Vec<String> = Vec::new();
     let mut remote = RemoteConfig::default();
     let mut one_click_envs = BTreeSet::new();
+    let mut artifacts = ArtifactsConfig::default();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -319,6 +347,71 @@ fn resolve(spec: Spec) -> Result<Config> {
                     }
                     one_click_envs = parse_envs(value)?;
                 }
+                for key in parsed.artifacts.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "enabled"
+                            | "dir"
+                            | "bind"
+                            | "public_base"
+                            | "max_file_mb"
+                            | "max_artifact_mb"
+                            | "max_files"
+                    ) {
+                        return Err(Error::Invalid(format!("unknown artifacts.{key}")));
+                    }
+                }
+                if let Some(value) = parsed.artifacts.get("enabled") {
+                    artifacts.enabled = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(Error::Invalid("artifacts.enabled must be true or false".into())),
+                    };
+                }
+                if let Some(value) = parsed.artifacts.get("dir") {
+                    artifacts.dir = Some(PathBuf::from(value));
+                }
+                if let Some(value) = parsed.artifacts.get("bind") {
+                    artifacts.bind = if value.trim().is_empty() {
+                        None
+                    } else {
+                        Some(value.trim().to_string())
+                    };
+                }
+                if let Some(value) = parsed.artifacts.get("public_base") {
+                    let base = value.trim().trim_end_matches('/').to_string();
+                    if !(base.starts_with("http://") || base.starts_with("https://")) {
+                        return Err(Error::Invalid("artifacts.public_base must be an http(s) URL".into()));
+                    }
+                    artifacts.public_base = Some(base);
+                }
+                if let Some(value) = parsed.artifacts.get("max_file_mb") {
+                    let mb: u64 = value
+                        .parse()
+                        .map_err(|_| Error::Invalid("artifacts.max_file_mb is not a number".into()))?;
+                    if !(1..=2048).contains(&mb) {
+                        return Err(Error::Invalid("artifacts.max_file_mb must be 1..2048".into()));
+                    }
+                    artifacts.max_file_bytes = mb * 1024 * 1024;
+                }
+                if let Some(value) = parsed.artifacts.get("max_artifact_mb") {
+                    let mb: u64 = value
+                        .parse()
+                        .map_err(|_| Error::Invalid("artifacts.max_artifact_mb is not a number".into()))?;
+                    if !(1..=4096).contains(&mb) {
+                        return Err(Error::Invalid("artifacts.max_artifact_mb must be 1..4096".into()));
+                    }
+                    artifacts.max_artifact_bytes = mb * 1024 * 1024;
+                }
+                if let Some(value) = parsed.artifacts.get("max_files") {
+                    let count: usize = value
+                        .parse()
+                        .map_err(|_| Error::Invalid("artifacts.max_files is not a number".into()))?;
+                    if !(1..=10000).contains(&count) {
+                        return Err(Error::Invalid("artifacts.max_files must be 1..10000".into()));
+                    }
+                    artifacts.max_files = count;
+                }
                 for key in parsed.remote.keys() {
                     if !matches!(
                         key.as_str(),
@@ -407,12 +500,31 @@ fn resolve(spec: Spec) -> Result<Config> {
     if let Some(apk) = remote.apk.take() {
         remote.apk = Some(expand_home(&apk.to_string_lossy(), &spec.home, "remote.apk")?);
     }
+    if let Some(dir) = artifacts.dir.take() {
+        artifacts.dir = Some(expand_home(&dir.to_string_lossy(), &spec.home, "artifacts.dir")?);
+    }
+    if let Some(bind) = &artifacts.bind {
+        validate_bind(bind, "artifacts.bind")?;
+        let arts_port = bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+        if arts_port == Some(port) {
+            return Err(Error::Invalid(
+                "artifacts.bind must not use the document port".into(),
+            ));
+        }
+    }
     if let Some(bind) = &remote.wire_bind {
         validate_wire_bind(bind)?;
         let wire_port = bind.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
         if remote.enabled && wire_port == Some(port) {
             return Err(Error::Invalid(
                 "remote.wire_bind must not use the document port".into(),
+            ));
+        }
+    }
+    if let (Some(arts), Some(wire)) = (&artifacts.bind, &remote.wire_bind) {
+        if remote.enabled && arts == wire {
+            return Err(Error::Invalid(
+                "artifacts.bind must not use remote.wire_bind".into(),
             ));
         }
     }
@@ -445,6 +557,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         chat_skills,
         remote,
         one_click_envs,
+        artifacts,
     })
 }
 
@@ -545,13 +658,15 @@ pub(crate) fn scratch_dir(work_root: &Path) -> PathBuf {
 }
 
 fn validate_wire_bind(value: &str) -> Result<()> {
+    validate_bind(value, "remote.wire_bind")
+}
+
+fn validate_bind(value: &str, label: &str) -> Result<()> {
     let addr: std::net::SocketAddr = value
         .parse()
-        .map_err(|_| Error::Invalid(format!("remote.wire_bind {value:?} is not host:port")))?;
+        .map_err(|_| Error::Invalid(format!("{label} {value:?} is not host:port")))?;
     if addr.port() == 0 {
-        return Err(Error::Invalid(
-            "remote.wire_bind port must be fixed".into(),
-        ));
+        return Err(Error::Invalid(format!("{label} port must be fixed")));
     }
     Ok(())
 }
@@ -580,6 +695,7 @@ struct ParsedConfig {
     orchestrator: BTreeMap<String, String>,
     remote: BTreeMap<String, String>,
     ops: BTreeMap<String, String>,
+    artifacts: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -592,6 +708,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut orchestrator: BTreeMap<String, String> = BTreeMap::new();
     let mut remote: BTreeMap<String, String> = BTreeMap::new();
     let mut ops: BTreeMap<String, String> = BTreeMap::new();
+    let mut artifacts: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -648,6 +765,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
             Section::Ops => {
                 ops.insert(key.to_string(), value);
+            }
+            Section::Artifacts => {
+                artifacts.insert(key.to_string(), value);
             }
         }
     }
@@ -755,6 +875,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         orchestrator,
         remote,
         ops,
+        artifacts,
     })
 }
 
@@ -835,6 +956,7 @@ enum Section {
     Orchestrator,
     Remote,
     Ops,
+    Artifacts,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -862,6 +984,9 @@ fn parse_section(line: &str) -> Result<Section> {
     }
     if name == "ops" {
         return Ok(Section::Ops);
+    }
+    if name == "artifacts" {
+        return Ok(Section::Artifacts);
     }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
@@ -991,6 +1116,10 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         chat_skills: Vec::new(),
         remote: RemoteConfig::default(),
         one_click_envs: BTreeSet::new(),
+        artifacts: ArtifactsConfig {
+            bind: None,
+            ..ArtifactsConfig::default()
+        },
     }
 }
 
@@ -1049,6 +1178,49 @@ mod tests {
         let mut bad = spec("/home/op");
         bad.xdg_config_home = Some(dir.join("cfg"));
         assert!(resolve(bad).unwrap_err().to_string().contains("unknown remote.bogus"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artifacts_config_parses_limits_and_validates_binds() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-cfg-artifacts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "publish_root = \"\"\n[artifacts]\nenabled = true\nbind = \"127.0.0.1:7443\"\npublic_base = \"https://ai.example/\"\nmax_file_mb = 10\nmax_artifact_mb = 30\nmax_files = 50\n",
+        )
+        .unwrap();
+        let mut good = spec("/home/op");
+        good.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(good).unwrap();
+        assert!(cfg.artifacts.enabled);
+        assert_eq!(cfg.artifacts.bind.as_deref(), Some("127.0.0.1:7443"));
+        assert_eq!(cfg.artifacts.public_base.as_deref(), Some("https://ai.example"));
+        assert_eq!(cfg.artifacts.max_file_bytes, 10 * 1024 * 1024);
+        assert_eq!(cfg.artifacts.max_artifact_bytes, 30 * 1024 * 1024);
+        assert_eq!(cfg.artifacts.max_files, 50);
+        assert!(cfg.publish_root.as_os_str().is_empty());
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[artifacts]\nbind = \"127.0.0.1:7431\"\n",
+        )
+        .unwrap();
+        let mut collide = spec("/home/op");
+        collide.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(collide).unwrap_err().to_string().contains("document port"));
+
+        fs::write(dir.join("cfg/keel/config.toml"), "[artifacts]\nbogus = 1\n").unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(bad).unwrap_err().to_string().contains("unknown artifacts.bogus"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -35,6 +35,7 @@ use crate::state::{self, RawIntake};
 
 mod admin;
 use admin::admin_response;
+mod artifacts_http;
 
 mod calendar_http;
 use calendar_http::{
@@ -188,6 +189,28 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
     } else {
         None
     };
+    let artifacts_listener = if config.artifacts.enabled {
+        match config.artifacts.bind.as_deref() {
+            Some(bind) => {
+                let listener = match TcpListener::bind(bind) {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        drop(unix);
+                        let _ = fs::remove_file(&config.socket_path);
+                        return Err(Error::Io(std::io::Error::new(
+                            err.kind(),
+                            format!("bind artifacts {bind}: {err}"),
+                        )));
+                    }
+                };
+                listener.set_nonblocking(true)?;
+                Some(listener)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     // Migration runs inside open. A failure must not leave the socket: the
     // process is not listening, and the pre-migration bak stays put.
     let db = match open(&config.db_path) {
@@ -265,6 +288,20 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                         let _guard = WireConnGuard(&counter.wire_conns);
                         handle_wire_tcp(stream, shared);
                     });
+                }
+                Err(err) if is_idle(&err) => {}
+                Err(err) => {
+                    let _ = fs::remove_file(&config.socket_path);
+                    return Err(err.into());
+                }
+            }
+        }
+        if let Some(arts) = artifacts_listener.as_ref() {
+            match arts.accept() {
+                Ok((stream, _)) => {
+                    idle = false;
+                    let shared = Arc::clone(&shared);
+                    thread::spawn(move || handle_artifacts_tcp(stream, shared));
                 }
                 Err(err) if is_idle(&err) => {}
                 Err(err) => {
@@ -1020,8 +1057,30 @@ fn handle_tcp(mut stream: TcpStream, shared: Arc<Shared>) {
         let _ = ota_http(&mut stream, &req, &shared);
         return;
     }
+    if shared.config.artifacts.enabled
+        && (req.method == "GET" || req.method == "HEAD")
+        && artifacts_http::is_artifact_path(&req.path)
+    {
+        artifacts_http::serve(&mut stream, &req, &shared, false);
+        return;
+    }
     let response = route_tcp(&req, &shared);
     let _ = http::write_response(&mut stream, &response);
+}
+
+fn handle_artifacts_tcp(mut stream: TcpStream, shared: Arc<Shared>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let req = match http::read_request(&mut stream) {
+        Ok(req) => req,
+        Err(err) if quiet(&err) => return,
+        Err(err) => {
+            let _ = http::write_response(&mut stream, &http::error_response(400, &err));
+            return;
+        }
+    };
+    artifacts_http::serve(&mut stream, &req, &shared, true);
 }
 
 fn ota_authorized(req: &Request, shared: &Shared) -> bool {
@@ -4310,10 +4369,13 @@ fn sweep_pr_remote(shared: &Arc<Shared>) {
                 continue;
             }
         };
-        let Ok(mut conn) = lock_db(&shared.db) else {
-            return;
+        let changed = {
+            let Ok(mut conn) = lock_db(&shared.db) else {
+                return;
+            };
+            state::record_pr_remote(&mut conn, &url, &remote)
         };
-        match state::record_pr_remote(&mut conn, &url, &remote) {
+        match changed {
             Ok(ids) => {
                 for id in ids {
                     note_log(
@@ -7442,15 +7504,17 @@ fn publish_card(shared: &Shared, id: &str) -> Result<()> {
     if let Err(err) = set_card_relpath(shared, &card.id) {
         eprintln!("keel: card {} relpath not recorded: {err}", card.id);
     }
-    let published = shared
-        .config
-        .publish_root
-        .join("keel")
-        .join(&card.id)
-        .join("card.html");
-    // The artifact copy is best-effort. The canonical file is the record.
-    if let Err(err) = write_atomic(&published, html.as_bytes()) {
-        eprintln!("keel: publish {} failed: {err}", card.id);
+    if !shared.config.publish_root.as_os_str().is_empty() {
+        let published = shared
+            .config
+            .publish_root
+            .join("keel")
+            .join(&card.id)
+            .join("card.html");
+        // The artifact copy is best-effort. The canonical file is the record.
+        if let Err(err) = write_atomic(&published, html.as_bytes()) {
+            eprintln!("keel: publish {} failed: {err}", card.id);
+        }
     }
     Ok(())
 }
@@ -8561,14 +8625,16 @@ fn publish_review(shared: &Shared, item_id: &str, job_id: &str) -> Result<()> {
     if let Err(err) = set_review_relpath(shared, job_id, item_id, review.rev) {
         eprintln!("keel: review {job_id} relpath not recorded: {err}");
     }
-    let published = shared
-        .config
-        .publish_root
-        .join("keel")
-        .join(item_id)
-        .join(format!("review-{job_id}.html"));
-    if let Err(err) = write_atomic(&published, html.as_bytes()) {
-        eprintln!("keel: publish review {job_id} failed: {err}");
+    if !shared.config.publish_root.as_os_str().is_empty() {
+        let published = shared
+            .config
+            .publish_root
+            .join("keel")
+            .join(item_id)
+            .join(format!("review-{job_id}.html"));
+        if let Err(err) = write_atomic(&published, html.as_bytes()) {
+            eprintln!("keel: publish review {job_id} failed: {err}");
+        }
     }
     Ok(())
 }
@@ -8679,15 +8745,17 @@ fn publish_plan(shared: &Shared, id: &str) -> Result<()> {
     if let Err(err) = set_plan_relpath(shared, &plan.id, plan.plan_rev) {
         eprintln!("keel: plan {} relpath not recorded: {err}", plan.id);
     }
-    let published = shared
-        .config
-        .publish_root
-        .join("keel")
-        .join(&plan.id)
-        .join("plan.html");
-    // The artifact copy is best-effort. The canonical file is the record.
-    if let Err(err) = write_atomic(&published, html.as_bytes()) {
-        eprintln!("keel: publish plan {} failed: {err}", plan.id);
+    if !shared.config.publish_root.as_os_str().is_empty() {
+        let published = shared
+            .config
+            .publish_root
+            .join("keel")
+            .join(&plan.id)
+            .join("plan.html");
+        // The artifact copy is best-effort. The canonical file is the record.
+        if let Err(err) = write_atomic(&published, html.as_bytes()) {
+            eprintln!("keel: publish plan {} failed: {err}", plan.id);
+        }
     }
     Ok(())
 }

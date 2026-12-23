@@ -127,6 +127,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
             crate::tui::run(config)
         }
         Some("cal") => cal_cmd(config, &args[1..]),
+        Some("artifact") => artifact_cmd(config, &args[1..]),
         Some("claim") => claim_cmd(config, &args[1..]),
         Some("run") => run_cmd(config, &args[1..]),
         Some("permit") => permit_cmd(config, &args[1..]),
@@ -185,6 +186,15 @@ usage:
   keel cal rm ID
   keel cal link ENTRY_ID ITEM_ID
   keel cal unlink ENTRY_ID ITEM_ID
+  keel artifact put SLUG PATH|- [--title T] [--entry FILE] [--item ID] [--sandbox strict|interactive] [--note TEXT]
+  keel artifact list [--item ID] [--json]
+  keel artifact show ID_OR_SLUG
+  keel artifact url ID_OR_SLUG [--rev N]
+  keel artifact open ID_OR_SLUG
+  keel artifact link ID_OR_SLUG ITEM_ID
+  keel artifact unlink ID_OR_SLUG ITEM_ID
+  keel artifact rm ID_OR_SLUG
+  keel artifact import DIR [--sandbox strict|interactive] [--skip NAME]... [--prefix P]
   keel inbox
   keel list [--state STATE]
   keel show ID
@@ -653,6 +663,380 @@ fn cal_link(config: &Config, args: &[String], link: bool) -> Result<()> {
         Some(json!({ "item_id": args[1] }).to_string().into_bytes()),
     )?;
     println!("{}", args[0]);
+    Ok(())
+}
+
+fn artifact_cmd(config: &Config, args: &[String]) -> Result<()> {
+    let Some(command) = args.first().map(String::as_str) else {
+        return Err(Error::Invalid(
+            "usage: keel artifact put|list|show|url|open|link|unlink|rm|import".into(),
+        ));
+    };
+    match command {
+        "put" => artifact_put(config, &args[1..]),
+        "list" => artifact_list(config, &args[1..]),
+        "show" => artifact_show(config, &args[1..]),
+        "url" => artifact_url(config, &args[1..]),
+        "open" => artifact_open(config, &args[1..]),
+        "link" => artifact_link(config, &args[1..], true),
+        "unlink" => artifact_link(config, &args[1..], false),
+        "rm" => artifact_rm(config, &args[1..]),
+        "import" => artifact_import(config, &args[1..]),
+        other => Err(Error::Invalid(format!("unknown artifact command {other}"))),
+    }
+}
+
+fn artifact_value(args: &[String], index: &mut usize, flag: &str) -> Result<String> {
+    *index += 1;
+    args.get(*index)
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("missing value for {flag}")))
+}
+
+fn artifact_put(config: &Config, args: &[String]) -> Result<()> {
+    let mut positional = Vec::new();
+    let mut title = None;
+    let mut entry = None;
+    let mut sandbox = None;
+    let mut note = None;
+    let mut filename = None;
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--title" => title = Some(artifact_value(args, &mut index, "--title")?),
+            "--entry" => entry = Some(artifact_value(args, &mut index, "--entry")?),
+            "--sandbox" => sandbox = Some(artifact_value(args, &mut index, "--sandbox")?),
+            "--note" => note = Some(artifact_value(args, &mut index, "--note")?),
+            "--filename" => filename = Some(artifact_value(args, &mut index, "--filename")?),
+            "--item" => items.push(artifact_value(args, &mut index, "--item")?),
+            flag if flag.starts_with('-') && flag != "-" => {
+                return Err(Error::Invalid(format!("unknown flag {flag}")));
+            }
+            value => positional.push(value.to_string()),
+        }
+        index += 1;
+    }
+    if positional.len() != 2 {
+        return Err(Error::Invalid(
+            "usage: keel artifact put SLUG PATH|- [--title T] [--entry FILE] [--item ID] [--sandbox strict|interactive]".into(),
+        ));
+    }
+    let slug = positional[0].clone();
+    let source = positional[1].clone();
+    let mut body = json!({ "slug": slug });
+    if let Some(value) = title { body["title"] = json!(value); }
+    if let Some(value) = entry { body["entry"] = json!(value); }
+    if let Some(value) = sandbox { body["sandbox"] = json!(value); }
+    if let Some(value) = note { body["note"] = json!(value); }
+    if !items.is_empty() { body["items"] = json!(items); }
+    let mut temp: Option<std::path::PathBuf> = None;
+    if source == "-" {
+        let mut bytes = Vec::new();
+        io::stdin().read_to_end(&mut bytes)?;
+        let inline = bytes.len() <= 200 * 1024 && std::str::from_utf8(&bytes).is_ok();
+        if inline {
+            body["content"] = json!(String::from_utf8(bytes).unwrap_or_default());
+            body["filename"] = json!(filename.unwrap_or_else(|| "index.html".into()));
+        } else {
+            fs::create_dir_all(&config.runtime_dir)?;
+            let path = config.runtime_dir.join(format!(
+                "artifact-upload-{}-{}.tmp",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            fs::write(&path, &bytes)?;
+            body["source_path"] = json!(path.to_string_lossy());
+            body["filename"] = json!(filename.unwrap_or_else(|| "index.html".into()));
+            temp = Some(path);
+        }
+    } else {
+        let path = fs::canonicalize(&source)
+            .map_err(|err| Error::Invalid(format!("artifact source {source}: {err}")))?;
+        body["source_path"] = json!(path.to_string_lossy());
+    }
+    let result = daemon_json_timeout(
+        config,
+        "POST",
+        "/v1/artifacts",
+        Some(body.to_string().into_bytes()),
+        Duration::from_secs(120),
+    );
+    if let Some(path) = temp {
+        let _ = fs::remove_file(path);
+    }
+    let value = result?;
+    println!(
+        "{} r{} {}",
+        value["slug"].as_str().unwrap_or(&slug),
+        value["rev"].as_i64().unwrap_or(1),
+        value["url"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+fn artifact_list(config: &Config, args: &[String]) -> Result<()> {
+    let mut item = None;
+    let mut json_out = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--item" => item = Some(artifact_value(args, &mut index, "--item")?),
+            "--json" => json_out = true,
+            flag => return Err(Error::Invalid(format!("unknown flag {flag}"))),
+        }
+        index += 1;
+    }
+    let path = match item {
+        Some(item) => format!("/v1/artifacts?item_id={}", url_encode(&item)),
+        None => "/v1/artifacts".into(),
+    };
+    let body = daemon_json(config, "GET", &path, None)?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+        return Ok(());
+    }
+    let items = body["artifacts"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        println!("no artifacts");
+        return Ok(());
+    }
+    for art in items {
+        println!(
+            "{}  r{}  {:>10}  {}  {}",
+            art["slug"].as_str().unwrap_or(""),
+            art["rev"].as_i64().unwrap_or(0),
+            art["size_bytes"].as_u64().unwrap_or(0),
+            art["title"].as_str().unwrap_or(""),
+            art["url"].as_str().unwrap_or(""),
+        );
+    }
+    Ok(())
+}
+
+fn artifact_show(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel artifact show ID_OR_SLUG".into()));
+    }
+    let path = format!("/v1/artifacts/{}", url_encode(&args[0]));
+    let body = daemon_json(config, "GET", &path, None)?;
+    println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+    Ok(())
+}
+
+fn artifact_url_for(config: &Config, value: &Value, rev: Option<i64>) -> String {
+    if let Some(rev) = rev {
+        let current = value["rev"].as_i64().unwrap_or(1);
+        if rev != current {
+            let base = config
+                .artifacts
+                .public_base
+                .clone()
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", config.port));
+            let slug = value["slug"].as_str().unwrap_or("");
+            return format!(
+                "{}/artifacts/{}/v/{}/",
+                base.trim_end_matches('/'),
+                slug,
+                rev
+            );
+        }
+    }
+    value["url"].as_str().unwrap_or("").to_string()
+}
+
+fn artifact_url(config: &Config, args: &[String]) -> Result<()> {
+    let mut key = None;
+    let mut rev = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--rev" => {
+                let value = artifact_value(args, &mut index, "--rev")?;
+                let n: i64 = value
+                    .parse()
+                    .map_err(|_| Error::Invalid("--rev must be a number".into()))?;
+                if n < 1 {
+                    return Err(Error::Invalid("--rev must be at least 1".into()));
+                }
+                rev = Some(n);
+            }
+            flag if flag.starts_with('-') => return Err(Error::Invalid(format!("unknown flag {flag}"))),
+            value => {
+                if key.is_some() {
+                    return Err(Error::Invalid("usage: keel artifact url ID_OR_SLUG [--rev N]".into()));
+                }
+                key = Some(value.to_string());
+            }
+        }
+        index += 1;
+    }
+    let key = key.ok_or_else(|| Error::Invalid("usage: keel artifact url ID_OR_SLUG [--rev N]".into()))?;
+    let value = daemon_json(
+        config,
+        "GET",
+        &format!("/v1/artifacts/{}", url_encode(&key)),
+        None,
+    )?;
+    println!("{}", artifact_url_for(config, &value, rev));
+    Ok(())
+}
+
+fn artifact_open(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel artifact open ID_OR_SLUG".into()));
+    }
+    let value = daemon_json(
+        config,
+        "GET",
+        &format!("/v1/artifacts/{}", url_encode(&args[0])),
+        None,
+    )?;
+    let url = artifact_url_for(config, &value, None);
+    launch(&url)
+}
+
+fn artifact_link(config: &Config, args: &[String], link: bool) -> Result<()> {
+    if args.len() != 2 {
+        return Err(Error::Invalid(if link {
+            "usage: keel artifact link ID_OR_SLUG ITEM_ID".into()
+        } else {
+            "usage: keel artifact unlink ID_OR_SLUG ITEM_ID".into()
+        }));
+    }
+    let path = format!(
+        "/v1/artifacts/{}/{}",
+        url_encode(&args[0]),
+        if link { "link" } else { "unlink" }
+    );
+    daemon_json(
+        config,
+        "POST",
+        &path,
+        Some(json!({"item_id": args[1]}).to_string().into_bytes()),
+    )?;
+    println!("{}", args[0]);
+    Ok(())
+}
+
+fn artifact_rm(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel artifact rm ID_OR_SLUG".into()));
+    }
+    let path = format!("/v1/artifacts/{}", url_encode(&args[0]));
+    daemon_json(config, "DELETE", &path, None)?;
+    println!("{}", args[0]);
+    Ok(())
+}
+
+fn artifact_import(config: &Config, args: &[String]) -> Result<()> {
+    let mut dir = None;
+    let mut sandbox = "interactive".to_string();
+    let mut skip = std::collections::BTreeSet::new();
+    let mut prefix = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--sandbox" => sandbox = artifact_value(args, &mut index, "--sandbox")?,
+            "--skip" => {
+                skip.insert(artifact_value(args, &mut index, "--skip")?);
+            }
+            "--prefix" => prefix = Some(artifact_value(args, &mut index, "--prefix")?),
+            flag if flag.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown flag {flag}")))
+            }
+            value => {
+                if dir.is_some() {
+                    return Err(Error::Invalid("usage: keel artifact import DIR [--sandbox strict|interactive] [--skip NAME]... [--prefix P]".into()));
+                }
+                dir = Some(value.to_string());
+            }
+        }
+        index += 1;
+    }
+    let dir = dir.ok_or_else(|| {
+        Error::Invalid(
+            "usage: keel artifact import DIR [--sandbox strict|interactive] [--skip NAME]... [--prefix P]"
+                .into(),
+        )
+    })?;
+    if sandbox != "strict" && sandbox != "interactive" {
+        return Err(Error::Invalid("--sandbox must be strict or interactive".into()));
+    }
+    let root = fs::canonicalize(&dir)
+        .map_err(|err| Error::Invalid(format!("artifact import dir {dir}: {err}")))?;
+    if !root.is_dir() {
+        return Err(Error::Invalid(format!("{} is not a directory", root.display())));
+    }
+    let mut entries = fs::read_dir(&root)?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    let mut imported = 0usize;
+    let mut failed = 0usize;
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || skip.contains(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let slug = match &prefix {
+            Some(prefix) => format!("{prefix}-{name}"),
+            None => name.clone(),
+        };
+        if !crate::artifacts::valid_slug(&slug) {
+            eprintln!("skip {name}: not a valid artifact slug");
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        let has_files = fs::read_dir(&path).map(|entries| {
+            entries.flatten().any(|entry| {
+                let p = entry.path();
+                p.is_file() || (p.is_dir() && fs::read_dir(&p).map(|mut d| d.next().is_some()).unwrap_or(false))
+            })
+        }).unwrap_or(false);
+        if !has_files {
+            println!("skip {name}: empty directory");
+            continue;
+        }
+        let body = json!({
+            "slug": slug,
+            "sandbox": sandbox,
+            "source_path": path.to_string_lossy(),
+        });
+        match daemon_json_timeout(
+            config,
+            "POST",
+            "/v1/artifacts",
+            Some(body.to_string().into_bytes()),
+            Duration::from_secs(120),
+        ) {
+            Ok(value) => {
+                imported += 1;
+                println!(
+                    "{} r{} {}",
+                    value["slug"].as_str().unwrap_or(&slug),
+                    value["rev"].as_i64().unwrap_or(1),
+                    value["url"].as_str().unwrap_or("")
+                );
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!("failed {name}: {err}");
+            }
+        }
+    }
+    println!("imported {imported}, failed {failed}");
+    if failed > 0 {
+        return Err(Error::Invalid(format!("{failed} artifact directories failed to import")));
+    }
     Ok(())
 }
 
