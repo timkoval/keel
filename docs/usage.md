@@ -83,7 +83,7 @@ Keel hosts versioned artifact bundles itself: HTML/JS bundles, PDFs, images, Mar
 ```toml
 [artifacts]
 enabled = true                         # default true
-bind = "127.0.0.1:7433"                # dedicated GET/HEAD-only listener ("" disables it)
+bind = "127.0.0.1:7433"                # optional dedicated GET/HEAD-only listener (omitted/"" disables it)
 public_base = "https://ai.tail6629e.ts.net" # origin used for printed/public URLs
 max_file_mb = 25
 max_artifact_mb = 50
@@ -109,11 +109,11 @@ A directory becomes one bundle revision; a single file becomes a one-file artifa
 Routes: `/artifacts/` (index), `/artifacts/<slug>/` (entry file or directory listing), `/artifacts/<slug>/<path>`, `/artifacts/<slug>/v/<rev>/...` (immutable pinned revision), `/artifacts/id/<artifact_id>/...` (stable permalink), and `/api/artifacts` (JSON). The document port and the dedicated listener both serve GET/HEAD; the dedicated listener has no board routes and is intended to be mapped to `/artifacts` and `/api/artifacts` on the tailnet hostname while Neurogate keeps the root site:
 
 ```bash
-sudo tailscale serve --bg --https=443 --set-path=/artifacts http://127.0.0.1:7433
-sudo tailscale serve --bg --https=443 --set-path=/api/artifacts http://127.0.0.1:7433
+sudo tailscale serve --bg --https=443 --set-path=/artifacts http://127.0.0.1:7433/artifacts
+sudo tailscale serve --bg --https=443 --set-path=/api/artifacts http://127.0.0.1:7433/api/artifacts
 ```
 
-On the board origin, interactive HTML receives a sandbox CSP without `allow-same-origin`; the dedicated origin is isolated from board POST forms. `strict` artifacts get `script-src 'none'`. Files support HEAD, single byte ranges, ETag/304, `no-store` for mutable aliases, and immutable caching for `/v/<rev>/` paths. `keel doctor` checks artifact files against their manifests and reports stale staging or orphan directories.
+On the board origin, interactive HTML receives a sandbox CSP without `allow-same-origin`; the dedicated origin is isolated from board POST forms. `strict` artifacts get `script-src 'none'`. Tailscale Serve strips the mounted path before forwarding, so the proxy targets include `/artifacts` and `/api/artifacts` as shown above. Files support HEAD, single byte ranges, ETag/304, `no-store` for mutable aliases, and immutable caching for `/v/<rev>/` paths. `keel doctor` checks artifact files against their manifests and reports stale staging or orphan directories.
 
 Worker MCP tools `keel_artifact_put`, `keel_artifact_list`, and `keel_artifact_show` write/read artifacts; orchestrator MCP exposes read-only `keel_artifacts` and `keel_artifact_show`. Grokback's artifact bridge still reads the old `publish_root` tree until updated to call Keel.
 

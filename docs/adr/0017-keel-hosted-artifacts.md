@@ -28,8 +28,8 @@ race.
   hash files, rename into the immutable revision directory, and update SQLite
   atomically. Existing slugs create the next revision; identical content is
   idempotent.
-- By default the daemon also listens on `127.0.0.1:7433`
-  (`[artifacts] bind`) serving GET/HEAD only: `/artifacts/`, `/api/artifacts`,
+- When `[artifacts] bind` is set (for example `127.0.0.1:7433`), the daemon
+  also listens there serving GET/HEAD only: `/artifacts/`, `/api/artifacts`,
   `/artifacts/<slug>/...`, `/artifacts/<slug>/v/<rev>/...`,
   `/artifacts/id/<id>/...`, and `/health`. The document port also serves the
   same routes when artifacts are enabled. On the dedicated listener interactive
@@ -47,7 +47,9 @@ race.
   canonical in `<data_dir>/docs/` and are no longer required for hosting.
 - The dedicated route is intended to be exposed as `/artifacts` and
   `/api/artifacts` through Tailscale Serve behind the tailnet hostname, while
-  Neurogate keeps the rest of the root site. Tailnet-only; no Funnel.
+  Neurogate keeps the rest of the root site. Tailscale Serve strips the mount
+  prefix, so the proxy targets include `/artifacts` and `/api/artifacts`.
+  Tailnet-only; no Funnel.
 
 ## Consequences
 
