@@ -20,6 +20,7 @@ use super::Key;
 use worker::{ChatCmd, ChatEvent, ChatWorker};
 
 use crate::db::Result;
+use crate::md;
 use crate::orchestrator_bridge::{BridgeReply, PendingBridge};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -689,23 +690,8 @@ impl ChatState {
         self.worker.send(ChatCmd::Turn(text));
     }
 
-    pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect) {
-        let split = Layout::vertical([
-            Constraint::Min(4),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
-        let block = Block::default()
-            .title(Span::styled(
-                " chat · orchestrator ",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray));
-        let inner = block.inner(split[0]);
-        frame.render_widget(block, split[0]);
+    /// Transcript, streaming answer, and pending proposal wrapped to `width`.
+    fn display_lines(&self, width: usize) -> Vec<Line<'static>> {
         let mut lines = self.transcript.clone();
         if !self.streaming.is_empty() {
             for line in self.streaming.lines() {
@@ -739,7 +725,60 @@ impl ChatState {
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        let max = lines.len().saturating_sub(inner.height as usize) as u16;
+        if width == 0 {
+            return lines;
+        }
+        lines
+            .into_iter()
+            .flat_map(|line| md::wrap_line(line, width))
+            .collect()
+    }
+
+    fn prompt_now(&self) -> String {
+        if self.strong_typing {
+            format!("CONFIRM> {}", self.confirm_text)
+        } else if self.typing {
+            format!("> {}", self.input)
+        } else {
+            "i to type a prompt".to_string()
+        }
+    }
+
+    pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        let prompt = self.prompt_now();
+        let prompt_style = Style::default().fg(if self.typing {
+            Color::White
+        } else {
+            Color::DarkGray
+        });
+        let prompt_width = area.width.saturating_sub(2).max(1) as usize;
+        let prompt_lines = md::wrap_line(
+            Line::from(Span::styled(prompt.clone(), prompt_style)),
+            prompt_width,
+        );
+        let max_input = area.height.saturating_sub(5).max(3).min(7);
+        let input_height = ((prompt_lines.len() as u16) + 2).clamp(3, max_input);
+        let split = Layout::vertical([
+            Constraint::Min(4),
+            Constraint::Length(input_height),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        let block = Block::default()
+            .title(Span::styled(
+                " chat · orchestrator ",
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray));
+        let inner = block.inner(split[0]);
+        frame.render_widget(block, split[0]);
+        let lines = self.display_lines(inner.width as usize);
+        let max = lines
+            .len()
+            .saturating_sub(inner.height as usize)
+            .min(u16::MAX as usize) as u16;
         if self.follow_tail || self.scroll > max {
             self.scroll = max;
         }
@@ -755,24 +794,12 @@ impl ChatState {
             }));
         let inner_input = input_block.inner(split[1]);
         frame.render_widget(input_block, split[1]);
-        let prompt = if self.strong_typing {
-            format!("CONFIRM> {}", self.confirm_text)
-        } else if self.typing {
-            format!("> {}", self.input)
+        let visible_prompt = if prompt_lines.len() > inner_input.height as usize {
+            prompt_lines[prompt_lines.len() - inner_input.height as usize..].to_vec()
         } else {
-            "i to type a prompt".to_string()
+            prompt_lines
         };
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                prompt,
-                Style::default().fg(if self.typing {
-                    Color::White
-                } else {
-                    Color::DarkGray
-                }),
-            )),
-            inner_input,
-        );
+        frame.render_widget(Paragraph::new(visible_prompt), inner_input);
         if self.typing && !self.suggestions.is_empty() {
             let width = area.width.min(72);
             let height = (self.suggestions.len() as u16 + 2).min(10);
@@ -1176,6 +1203,67 @@ mod tests {
         let (_, effect) = app.take_decision().unwrap();
         assert!(matches!(effect, Effect::Inbox { text } if text == "first"));
         assert_eq!(app.proposal, Some(second));
+    }
+
+    #[test]
+    fn long_chat_lines_wrap_in_the_transcript_and_keep_tail_visible() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = state();
+        let long = (1..=40)
+            .map(|n| format!("word{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        app.transcript.push(Line::from(Span::raw(long.clone())));
+        app.transcript.push(Line::from("TAIL-MARK"));
+        let wrapped = app.display_lines(24);
+        assert!(wrapped.len() >= 10, "wrapped rows: {}", wrapped.len());
+        for row in &wrapped {
+            let text: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
+            assert!(text.chars().count() <= 24, "row too wide: {text:?}");
+        }
+        let joined: String = wrapped
+            .iter()
+            .flat_map(|row| row.spans.iter().map(|span| span.content.as_ref()))
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(joined.contains("word1") && joined.contains("word40"), "{joined}");
+
+        let mut terminal = Terminal::new(TestBackend::new(32, 14)).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, frame.area()))
+            .unwrap();
+        let mut screen = String::new();
+        for y in 0..14u16 {
+            for x in 0..32u16 {
+                screen.push_str(terminal.backend().buffer()[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("TAIL-MARK"), "{screen}");
+        assert!(screen.contains("word40"), "{screen}");
+    }
+
+    #[test]
+    fn long_prompt_wraps_and_shows_its_end_in_the_input_box() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = state();
+        app.typing = true;
+        app.input = format!("{}END-PROMPT", "prefix ".repeat(10));
+        let mut terminal = Terminal::new(TestBackend::new(30, 16)).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, frame.area()))
+            .unwrap();
+        let mut screen = String::new();
+        for y in 0..16u16 {
+            for x in 0..30u16 {
+                screen.push_str(terminal.backend().buffer()[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("END-PROMPT"), "{screen}");
+        assert!(screen.contains("prefix"), "{screen}");
     }
 
     #[test]
