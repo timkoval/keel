@@ -34,8 +34,14 @@ views.
   `keel_wire::Request` effects over the TUI session, so the daemon guards,
   events, and audit log remain authoritative. Declined or closed proposals
   send nothing.
-- Queued proposals are shown one at a time. `@k_<id>` references expand a
-  clipped card snapshot into the prompt once per distinct card.
+- Queued proposals are shown one at a time. `@` opens a multi-word fuzzy card
+  picker; `a` toggles the selected board card as active context and `p` pins
+  it. Explicit `@k_<id>` references, pinned cards, and the active card attach
+  compact card projections in untrusted `<keel_card_data>` blocks (16 KiB turn
+  budget, unchanged markers by `updated_at`, missing notices). A compact
+  `<keel_board_index>` (up to 25 cards) is sent when the board changes so
+  natural-language references resolve; `keel_find` is tokenized/fuzzy and
+  compact by default with `full: true` for complete rows.
 - The orchestrator stays separate from worker sessions; if work is needed, it
   files an inbox card or proposes an existing card action.
 - The board is the memory, not the transcript. Chat transcripts are appended to
