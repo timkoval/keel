@@ -8,7 +8,7 @@ mod calendar;
 mod chat;
 
 use calendar::CalendarState;
-use chat::ChatState;
+use chat::{CardChoice as ChatCardChoice, ChatState};
 
 use std::io::{self, IsTerminal};
 use std::os::unix::net::UnixStream;
@@ -463,14 +463,28 @@ fn draw(frame: &mut Frame, app: &mut App) {
                 None => app.chat_error = Some("chat needs the TUI config".into()),
             }
         }
+        let choices: Vec<ChatCardChoice> = app
+            .cache
+            .items
+            .iter()
+            .map(|item| ChatCardChoice {
+                id: item.id.clone(),
+                title: item.title.clone(),
+                project: item.project.clone(),
+                state: item.state.clone(),
+                updated_at: item.updated_at.clone(),
+                rank: render::attention_rank(row_facts(item)).min(9) as u8,
+            })
+            .collect();
+        let active_id = match app.focus {
+            Focus::Card => app.card_id(),
+            Focus::List => app
+                .selected_item()
+                .map(|row| row.id.clone())
+                .or_else(|| app.rows.get(app.selected).and_then(|row| row.card_id.clone())),
+        };
         if let Some(chat) = app.chat.as_mut() {
-            chat.set_card_choices(
-                app.cache
-                    .items
-                    .iter()
-                    .map(|item| (item.id.clone(), item.title.clone()))
-                    .collect(),
-            );
+            chat.set_card_choices(choices, active_id.as_deref());
             chat.poll();
             if let Some((label, effect)) = chat.take_decision() {
                 app.pending_effect = Some(effect);
@@ -1970,7 +1984,9 @@ impl App {
     }
 
     fn on_chat_key(&mut self, key: Key) -> Vec<Effect> {
-        if key == Key::Char('V') {
+        if key == Key::Char('V')
+            && !self.chat.as_ref().is_some_and(|chat| chat.is_typing())
+        {
             self.view = View::Board;
             return vec![Effect::Refresh];
         }
@@ -3549,6 +3565,22 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_keeps_v_available_for_typing_and_leaves_only_when_not_typing() {
+        let mut view = app(Vec::new());
+        view.view = View::Chat;
+        view.chat = Some(chat::ChatState::test_state());
+        view.chat.as_mut().unwrap().on_key(Key::Char('i'));
+        let effects = view.on_chat_key(Key::Char('V'));
+        assert!(effects.is_empty());
+        assert_eq!(view.view, View::Chat);
+        assert_eq!(view.chat.as_ref().unwrap().input_text(), "V");
+        view.on_chat_key(Key::Esc);
+        let effects = view.on_chat_key(Key::Char('V'));
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::Refresh)));
+        assert_eq!(view.view, View::Board);
+    }
 
     #[test]
     fn a_chat_reply_carries_what_keel_did() {

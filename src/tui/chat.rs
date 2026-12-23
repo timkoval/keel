@@ -286,6 +286,16 @@ enum ChatMode {
     Help,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CardChoice {
+    pub id: String,
+    pub title: String,
+    pub project: Option<String>,
+    pub state: String,
+    pub updated_at: String,
+    pub rank: u8,
+}
+
 pub(crate) struct ChatState {
     worker: ChatWorker,
     mode: ChatMode,
@@ -306,13 +316,51 @@ pub(crate) struct ChatState {
     confirm_text: String,
     transcript_path: PathBuf,
     stats: String,
-    card_choices: Vec<(String, String)>,
-    suggestions: Vec<(String, String)>,
+    card_choices: Vec<CardChoice>,
+    suggestions: Vec<CardChoice>,
     suggestion_cursor: usize,
+    mention_start: Option<usize>,
+    active_card: Option<CardChoice>,
+    active_enabled: bool,
+    pinned: Vec<CardChoice>,
+    recent_ids: Vec<String>,
     follow_tail: bool,
 }
 
 impl ChatState {
+    #[cfg(test)]
+    pub(crate) fn test_state() -> Self {
+        Self {
+            worker: ChatWorker::spawn_offscreen(),
+            mode: ChatMode::Normal,
+            input: String::new(),
+            typing: false,
+            transcript: Vec::new(),
+            streaming: String::new(),
+            status: "ready".into(),
+            help_scroll: 0,
+            scroll: 0,
+            pending: None,
+            awaiting: None,
+            queued: VecDeque::new(),
+            proposal: None,
+            decision: None,
+            strong_typing: false,
+            confirm_text: String::new(),
+            transcript_path: PathBuf::new(),
+            stats: String::new(),
+            card_choices: Vec::new(),
+            suggestions: Vec::new(),
+            suggestion_cursor: 0,
+            mention_start: None,
+            active_card: None,
+            active_enabled: true,
+            pinned: Vec::new(),
+            recent_ids: Vec::new(),
+            follow_tail: true,
+        }
+    }
+
     pub(crate) fn new(config: &crate::config::Config) -> Result<Self> {
         worker::ensure_chat_dir(config)?;
         let worker = ChatWorker::spawn(config)?;
@@ -347,53 +395,172 @@ impl ChatState {
             card_choices: Vec::new(),
             suggestions: Vec::new(),
             suggestion_cursor: 0,
+            mention_start: None,
+            active_card: None,
+            active_enabled: true,
+            pinned: Vec::new(),
+            recent_ids: Vec::new(),
             follow_tail: true,
         })
     }
 
-    pub(crate) fn set_card_choices(&mut self, choices: Vec<(String, String)>) {
+    pub(crate) fn set_card_choices(
+        &mut self,
+        choices: Vec<CardChoice>,
+        active_id: Option<&str>,
+    ) {
         self.card_choices = choices;
+        self.active_card = active_id
+            .and_then(|id| self.card_choices.iter().find(|card| card.id == id).cloned());
+        let choices = &self.card_choices;
+        self.pinned.retain_mut(|pin| {
+            if let Some(fresh) = choices.iter().find(|card| card.id == pin.id) {
+                *pin = fresh.clone();
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) fn is_typing(&self) -> bool {
+        self.typing || self.strong_typing
+    }
+
+    pub(crate) fn input_text(&self) -> &str {
+        &self.input
+    }
+
+    fn context_chips(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.pinned.is_empty() {
+            let pins: Vec<String> = self
+                .pinned
+                .iter()
+                .map(|card| format!("@{}", clip(&card.id, 10)))
+                .collect();
+            parts.push(format!("pinned {}", pins.join(" ")));
+        }
+        if let Some(active) = &self.active_card {
+            if self.active_enabled {
+                parts.push(format!(
+                    "active @{} {}",
+                    clip(&active.id, 10),
+                    clip(&active.title, 28)
+                ));
+            }
+        }
+        parts.join(" · ")
+    }
+
+    fn remember_card(&mut self, id: &str) {
+        self.recent_ids.retain(|seen| seen != id);
+        self.recent_ids.insert(0, id.to_string());
+        self.recent_ids.truncate(8);
     }
 
     fn refresh_suggestions(&mut self) {
-        let token = self
-            .input
-            .rsplit(|ch: char| ch.is_whitespace())
-            .next()
-            .unwrap_or("");
         self.suggestions.clear();
         self.suggestion_cursor = 0;
-        let Some(query) = token.strip_prefix('@') else {
+        let Some(start) = self.mention_start else {
             return;
         };
-        let query = query.to_lowercase();
-        let mut out: Vec<(String, String)> = self
+        if start >= self.input.len() || !self.input[start..].starts_with('@') {
+            self.mention_start = None;
+            return;
+        }
+        let query = self.input[start + 1..].trim().to_lowercase();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let mut scored: Vec<(i32, CardChoice)> = self
             .card_choices
             .iter()
-            .filter(|(id, title)| {
-                id.to_lowercase().contains(&query) || title.to_lowercase().contains(&query)
+            .filter_map(|card| {
+                if tokens.is_empty() {
+                    let mut score = 0;
+                    if self
+                        .active_card
+                        .as_ref()
+                        .is_some_and(|active| active.id == card.id)
+                    {
+                        score += 100;
+                    }
+                    if self.pinned.iter().any(|pin| pin.id == card.id) {
+                        score += 90;
+                    }
+                    if let Some(pos) = self.recent_ids.iter().position(|id| id == &card.id) {
+                        score += 60 - pos as i32 * 4;
+                    }
+                    score += 20 - card.rank as i32;
+                    return Some((score, card.clone()));
+                }
+                let hay_id = card.id.to_lowercase();
+                let hay_title = card.title.to_lowercase();
+                let hay_project = card.project.as_deref().unwrap_or("").to_lowercase();
+                let hay_state = card.state.to_lowercase();
+                let mut total = 0;
+                for token in &tokens {
+                    let best = fuzzy_score(token, &hay_id, 4)
+                        .max(fuzzy_score(token, &hay_title, 3))
+                        .max(fuzzy_score(token, &hay_project, 1))
+                        .max(fuzzy_score(token, &hay_state, 1));
+                    if best == 0 {
+                        return None;
+                    }
+                    total += best;
+                }
+                let joined = format!("{hay_id} {hay_title}");
+                if joined.starts_with(&query) {
+                    total += 40;
+                }
+                if self
+                    .active_card
+                    .as_ref()
+                    .is_some_and(|active| active.id == card.id)
+                {
+                    total += 12;
+                }
+                if self.pinned.iter().any(|pin| pin.id == card.id) {
+                    total += 10;
+                }
+                Some((total, card.clone()))
             })
-            .cloned()
             .collect();
-        out.sort_by(|left, right| left.0.cmp(&right.0));
-        out.truncate(8);
-        self.suggestions = out;
+        scored.sort_by(|(left_score, left), (right_score, right)| {
+            right_score
+                .cmp(left_score)
+                .then(left.rank.cmp(&right.rank))
+                .then(right.updated_at.cmp(&left.updated_at))
+                .then(left.id.cmp(&right.id))
+        });
+        self.suggestions = scored.into_iter().take(8).map(|(_, card)| card).collect();
     }
 
     fn complete_suggestion(&mut self) -> bool {
-        let Some((id, _)) = self.suggestions.get(self.suggestion_cursor).cloned() else {
+        let Some(card) = self.suggestions.get(self.suggestion_cursor).cloned() else {
             return false;
         };
-        let head = match self
-            .input
-            .char_indices()
-            .rev()
-            .find(|(_, ch)| ch.is_whitespace())
-        {
-            Some((index, ch)) => self.input[..index + ch.len_utf8()].to_string(),
-            None => String::new(),
-        };
-        self.input = format!("{head}@{id} ");
+        let start = self
+            .mention_start
+            .or_else(|| {
+                self.input
+                    .char_indices()
+                    .rev()
+                    .find(|(_, ch)| ch.is_whitespace())
+                    .map(|(index, ch)| index + ch.len_utf8())
+            })
+            .unwrap_or(0);
+        if start > self.input.len() {
+            return false;
+        }
+        self.input.truncate(start);
+        self.input.push('@');
+        self.input.push_str(&card.id);
+        self.input.push(' ');
+        self.remember_card(&card.id);
+        self.mention_start = None;
         self.suggestions.clear();
         self.suggestion_cursor = 0;
         true
@@ -601,17 +768,32 @@ impl ChatState {
                     self.input.clear();
                     self.suggestions.clear();
                     self.suggestion_cursor = 0;
+                    self.mention_start = None;
                     self.status = "ready".into();
                 }
                 Key::Submit => self.submit_input(),
                 Key::Backspace => {
                     self.input.pop();
-                    self.refresh_suggestions();
+                    if self
+                        .mention_start
+                        .is_some_and(|start| self.input.len() <= start)
+                    {
+                        self.mention_start = None;
+                        self.suggestions.clear();
+                        self.suggestion_cursor = 0;
+                    } else if self.mention_start.is_some() {
+                        self.refresh_suggestions();
+                    }
                 }
                 Key::Char(ch) => {
                     if !ch.is_control() {
                         self.input.push(ch);
-                        self.refresh_suggestions();
+                        if ch == '@' {
+                            self.mention_start = Some(self.input.len() - 1);
+                        }
+                        if self.mention_start.is_some() {
+                            self.refresh_suggestions();
+                        }
                     }
                 }
                 Key::Down if !self.suggestions.is_empty() => {
@@ -641,7 +823,35 @@ impl ChatState {
                 self.typing = true;
                 self.suggestions.clear();
                 self.suggestion_cursor = 0;
+                self.mention_start = None;
                 self.status = "i type  ctrl-s send  esc cancel".into();
+            }
+            Key::Char('a') => {
+                if self.active_card.is_some() {
+                    self.active_enabled = !self.active_enabled;
+                    self.status = if self.active_enabled {
+                        "active card context on".into()
+                    } else {
+                        "active card context off".into()
+                    };
+                } else {
+                    self.status = "no active card; select one on the board".into();
+                }
+            }
+            Key::Char('p') => {
+                if let Some(active) = self.active_card.clone() {
+                    if let Some(pos) = self.pinned.iter().position(|pin| pin.id == active.id) {
+                        self.pinned.remove(pos);
+                        self.status = format!("unpinned @{}", clip(&active.id, 10));
+                    } else if self.pinned.len() >= 8 {
+                        self.status = "at most 8 pinned cards".into();
+                    } else {
+                        self.pinned.push(active.clone());
+                        self.status = format!("pinned @{}", clip(&active.id, 10));
+                    }
+                } else {
+                    self.status = "no active card; select one on the board".into();
+                }
             }
             Key::Up | Key::Char('k') => {
                 self.follow_tail = false;
@@ -669,9 +879,13 @@ impl ChatState {
         self.typing = false;
         self.suggestions.clear();
         self.suggestion_cursor = 0;
+        self.mention_start = None;
         if text.is_empty() {
             self.status = "ready".into();
             return;
+        }
+        for id in worker::card_refs(&text) {
+            self.remember_card(&id);
         }
         self.flush_stream();
         if let Err(err) = append_transcript(&self.transcript_path, "user", &text) {
@@ -687,7 +901,15 @@ impl ChatState {
         self.input.clear();
         self.follow_tail = true;
         self.status = "thinking".into();
-        self.worker.send(ChatCmd::Turn(text));
+        self.worker.send(ChatCmd::Turn(worker::TurnRequest {
+            text,
+            active_id: if self.active_enabled {
+                self.active_card.as_ref().map(|card| card.id.clone())
+            } else {
+                None
+            },
+            pinned_ids: self.pinned.iter().map(|card| card.id.clone()).collect(),
+        }));
     }
 
     /// Transcript, streaming answer, and pending proposal wrapped to `width`.
@@ -764,9 +986,18 @@ impl ChatState {
             Constraint::Length(1),
         ])
         .split(area);
+        let chips = self.context_chips();
+        let title = if chips.is_empty() {
+            " chat · orchestrator ".to_string()
+        } else {
+            format!(
+                " chat · orchestrator · {} ",
+                clip(&chips, area.width.saturating_sub(28) as usize)
+            )
+        };
         let block = Block::default()
             .title(Span::styled(
-                " chat · orchestrator ",
+                title,
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
@@ -801,7 +1032,7 @@ impl ChatState {
         };
         frame.render_widget(Paragraph::new(visible_prompt), inner_input);
         if self.typing && !self.suggestions.is_empty() {
-            let width = area.width.min(72);
+            let width = area.width.min(76);
             let height = (self.suggestions.len() as u16 + 2).min(10);
             let x = area.x + area.width.saturating_sub(width) / 2;
             let y = area.y + split[1].y.saturating_sub(height);
@@ -812,12 +1043,25 @@ impl ChatState {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::Cyan));
+            let row_width = width.saturating_sub(4) as usize;
             let lines: Vec<Line> = self
                 .suggestions
                 .iter()
                 .enumerate()
-                .map(|(index, (id, title))| {
-                    let line = Line::from(format!("@{id}  {title}"));
+                .map(|(index, card)| {
+                    let project = card
+                        .project
+                        .as_deref()
+                        .map(|project| format!(" [{project}]"))
+                        .unwrap_or_default();
+                    let text = format!(
+                        "@{} · {}·{} {}",
+                        card.id,
+                        card.state.replace('_', " "),
+                        project,
+                        card.title
+                    );
+                    let line = Line::from(clip(&text, row_width));
                     if index == self.suggestion_cursor {
                         line.style(Style::default().add_modifier(Modifier::REVERSED))
                     } else {
@@ -857,7 +1101,9 @@ impl ChatState {
             Line::from("  ctrl-s  send"),
             Line::from("  esc     cancel typing"),
             Line::from("  j k     scroll"),
-            Line::from("  @       card suggestions (up/down, tab/enter)"),
+            Line::from("  @       card suggestions, multi-word (up/down, tab/enter)"),
+            Line::from("  a       toggle selected board card context"),
+            Line::from("  p       pin/unpin the active card"),
             Line::from("  V       back to board"),
             Line::from("  ?       this help"),
             Line::from("  q       quit"),
@@ -891,6 +1137,60 @@ impl Drop for ChatState {
     fn drop(&mut self) {
         self.worker.send(ChatCmd::Shutdown);
     }
+}
+
+fn fuzzy_score(token: &str, haystack: &str, weight: i32) -> i32 {
+    if token.is_empty() || haystack.is_empty() {
+        return 0;
+    }
+    let base = if haystack == token {
+        50
+    } else if haystack.starts_with(token) {
+        36
+    } else if haystack
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
+        .any(|word| !word.is_empty() && word.starts_with(token))
+    {
+        26
+    } else if haystack.contains(token) {
+        18
+    } else if token.chars().count() >= 3
+        && haystack
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
+            .any(|word| !word.is_empty() && edit_distance_at_most(word, token, 1))
+    {
+        12
+    } else if token.chars().count() >= 3 && is_subsequence(token, haystack) {
+        6
+    } else {
+        0
+    };
+    base * weight
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut chars = haystack.chars();
+    needle
+        .chars()
+        .all(|want| chars.any(|have| have == want))
+}
+
+fn edit_distance_at_most(left: &str, right: &str, max: usize) -> bool {
+    let a: Vec<char> = left.chars().collect();
+    let b: Vec<char> = right.chars().collect();
+    if a.len().abs_diff(b.len()) > max {
+        return false;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur.push((prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost));
+        }
+        prev = cur;
+    }
+    prev[b.len()] <= max
 }
 
 fn append_transcript(path: &Path, role: &str, text: &str) -> std::io::Result<()> {
@@ -1000,6 +1300,11 @@ mod tests {
             card_choices: Vec::new(),
             suggestions: Vec::new(),
             suggestion_cursor: 0,
+            mention_start: None,
+            active_card: None,
+            active_enabled: true,
+            pinned: Vec::new(),
+            recent_ids: Vec::new(),
             follow_tail: true,
         }
     }
@@ -1309,7 +1614,17 @@ mod tests {
     #[test]
     fn autocomplete_clears_on_submit_cancel_and_handles_multibyte_space() {
         let mut app = state();
-        app.set_card_choices(vec![("k_abc".into(), "Pin".into())]);
+        app.set_card_choices(
+            vec![CardChoice {
+                id: "k_abc".into(),
+                title: "Pin".into(),
+                project: None,
+                state: "inbox".into(),
+                updated_at: "2026-12-18T00:00:00Z".into(),
+                rank: 5,
+            }],
+            None,
+        );
         app.on_key(Key::Char('i'));
         for ch in "ask @k_a".chars() {
             app.on_key(Key::Char(ch));
@@ -1374,19 +1689,142 @@ mod tests {
     #[test]
     fn at_autocomplete_filters_cards_and_completes() {
         let mut app = state();
-        app.set_card_choices(vec![
-            ("k_abc".into(), "Pin the walk".into()),
-            ("k_other".into(), "Other card".into()),
-        ]);
+        app.set_card_choices(
+            vec![
+                CardChoice {
+                    id: "k_abc".into(),
+                    title: "Pin the walk".into(),
+                    project: None,
+                    state: "inbox".into(),
+                    updated_at: "2026-12-18T00:00:00Z".into(),
+                    rank: 5,
+                },
+                CardChoice {
+                    id: "k_other".into(),
+                    title: "Other card".into(),
+                    project: None,
+                    state: "inbox".into(),
+                    updated_at: "2026-12-18T00:00:00Z".into(),
+                    rank: 5,
+                },
+            ],
+            Some("k_abc"),
+        );
         app.on_key(Key::Char('i'));
         for ch in "summarize @k_ab".chars() {
             app.on_key(Key::Char(ch));
         }
         assert_eq!(app.suggestions.len(), 1);
-        assert_eq!(app.suggestions[0].0, "k_abc");
+        assert_eq!(app.suggestions[0].id, "k_abc");
         app.on_key(Key::Tab);
         assert_eq!(app.input, "summarize @k_abc ");
         assert!(app.suggestions.is_empty());
+    }
+
+    #[test]
+    fn multi_word_at_autocomplete_ranks_fuzzy_matches_and_replaces_the_whole_query() {
+        let mut app = state();
+        app.set_card_choices(
+            vec![
+                CardChoice {
+                    id: "k_1".into(),
+                    title: "Fix CMS image upload".into(),
+                    project: Some("aeos".into()),
+                    state: "awaiting_plan_review".into(),
+                    updated_at: "2026-12-18T02:00:00Z".into(),
+                    rank: 2,
+                },
+                CardChoice {
+                    id: "k_2".into(),
+                    title: "Other card".into(),
+                    project: None,
+                    state: "inbox".into(),
+                    updated_at: "2026-12-18T03:00:00Z".into(),
+                    rank: 5,
+                },
+                CardChoice {
+                    id: "k_3".into(),
+                    title: "CMS cleanup".into(),
+                    project: None,
+                    state: "implementing".into(),
+                    updated_at: "2026-12-18T01:00:00Z".into(),
+                    rank: 5,
+                },
+            ],
+            Some("k_3"),
+        );
+        app.on_key(Key::Char('i'));
+        for ch in "check @cms upload".chars() {
+            app.on_key(Key::Char(ch));
+        }
+        assert_eq!(app.suggestions.len(), 1);
+        assert_eq!(app.suggestions[0].id, "k_1");
+        app.on_key(Key::Tab);
+        assert_eq!(app.input, "check @k_1 ");
+        assert!(app.suggestions.is_empty());
+
+        // Empty query ranks the active card first, then pinned cards.
+        app.input.clear();
+        app.mention_start = None;
+        app.on_key(Key::Char('@'));
+        assert_eq!(app.suggestions[0].id, "k_3");
+
+        // Typo tolerance and project matching.
+        app.input = "look at @aeos uplod".into();
+        app.mention_start = Some(8);
+        app.refresh_suggestions();
+        assert_eq!(app.suggestions[0].id, "k_1", "{:?}", app.suggestions);
+    }
+
+    #[test]
+    fn active_card_and_pin_toggles_are_explicit() {
+        let choices = vec![
+            CardChoice {
+                id: "k_1".into(),
+                title: "First".into(),
+                project: None,
+                state: "inbox".into(),
+                updated_at: "2026-12-18T00:00:00Z".into(),
+                rank: 5,
+            },
+            CardChoice {
+                id: "k_2".into(),
+                title: "Second".into(),
+                project: None,
+                state: "implementing".into(),
+                updated_at: "2026-12-18T00:00:00Z".into(),
+                rank: 5,
+            },
+        ];
+        let mut app = state();
+        app.set_card_choices(choices, Some("k_1"));
+        assert_eq!(app.active_card.as_ref().unwrap().id, "k_1");
+        assert!(app.context_chips().contains("active @k_1"));
+        app.on_key(Key::Char('a'));
+        assert!(!app.active_enabled);
+        assert!(!app.context_chips().contains("active"));
+        app.on_key(Key::Char('a'));
+        assert!(app.active_enabled);
+        app.on_key(Key::Char('p'));
+        assert_eq!(app.pinned.len(), 1);
+        assert!(app.context_chips().contains("pinned @k_1"));
+        app.on_key(Key::Char('p'));
+        assert!(app.pinned.is_empty());
+
+        let mut app = state();
+        app.set_card_choices(
+            vec![CardChoice {
+                id: "k_1".into(),
+                title: "First".into(),
+                project: None,
+                state: "inbox".into(),
+                updated_at: "2026-12-18T00:00:00Z".into(),
+                rank: 5,
+            }],
+            None,
+        );
+        app.on_key(Key::Char('a'));
+        assert!(app.status.contains("no active card"), "{}", app.status);
     }
 
     #[test]

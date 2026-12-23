@@ -403,10 +403,14 @@ fn orchestrator_tool_defs(config: &Config) -> Vec<Value> {
         ),
         tool(
             "keel_find",
-            "Find cards by id, title, state, project or other visible text.",
+            "Find cards with tokenized fuzzy matching across id, title, project, state and recent text. Returns compact ranked rows; pass full=true for full board rows.",
             json!({
                 "type": "object",
-                "properties": { "query": { "type": "string" } },
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "full": { "type": "boolean" }
+                },
                 "required": ["query"]
             }),
         ),
@@ -1004,34 +1008,168 @@ fn tool_card(config: &Config, args: &Map<String, Value>) -> Result<Value> {
     socket(config, "GET", &format!("/v1/cards/{id}"), None)
 }
 
+fn find_tokens(query: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "a", "an", "the", "card", "cards", "ticket", "please", "about", "for", "on",
+        "of", "to", "my", "with", "this", "that", "and", "or", "in", "is",
+    ];
+    let tokens: Vec<String> = query
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    let filtered: Vec<String> = tokens
+        .iter()
+        .filter(|token| !STOP.contains(&token.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        tokens
+    } else {
+        filtered
+    }
+}
+
+fn find_field_score(token: &str, text: &str) -> i32 {
+    if token.is_empty() || text.is_empty() {
+        return 0;
+    }
+    if text == token {
+        return 60;
+    }
+    if text.starts_with(token) {
+        return 40;
+    }
+    let words: Vec<&str> = text
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.iter().any(|word| word.starts_with(token)) {
+        return 28;
+    }
+    if text.contains(token) {
+        return 18;
+    }
+    if token.chars().count() >= 3
+        && words.iter().any(|word| {
+            let distance = edit_distance_capped(word, token, 1);
+            distance <= 1
+        })
+    {
+        return 12;
+    }
+    if token.chars().count() >= 3 {
+        let mut chars = text.chars();
+        if token.chars().all(|want| chars.any(|have| have == want)) {
+            return 5;
+        }
+    }
+    0
+}
+
+fn edit_distance_capped(left: &str, right: &str, cap: usize) -> usize {
+    let a: Vec<char> = left.chars().collect();
+    let b: Vec<char> = right.chars().collect();
+    if a.len().abs_diff(b.len()) > cap {
+        return cap + 1;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur.push((prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+fn score_find_row(row: &Value, tokens: &[String]) -> Option<i32> {
+    let fields = [
+        ("id", 4),
+        ("title", 4),
+        ("project", 1),
+        ("state", 1),
+        ("latest", 2),
+        ("note", 2),
+        ("reason", 2),
+    ];
+    let mut total = 0;
+    for token in tokens {
+        let mut best = 0;
+        for (field, weight) in fields {
+            if let Some(text) = row.get(field).and_then(Value::as_str) {
+                best = best.max(find_field_score(token, &text.to_lowercase()) * weight);
+            }
+        }
+        if best == 0 {
+            return None;
+        }
+        total += best;
+    }
+    Some(total)
+}
+
+fn find_rows(rows: &[Value], query: &str, limit: usize, full: bool) -> Vec<Value> {
+    let tokens = find_tokens(query);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(i32, &Value)> = rows
+        .iter()
+        .filter_map(|row| score_find_row(row, &tokens).map(|score| (score, row)))
+        .collect();
+    scored.sort_by(|(left_score, left), (right_score, right)| {
+        right_score.cmp(left_score).then_with(|| {
+            right
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .cmp(left.get("updated_at").and_then(Value::as_str).unwrap_or(""))
+        })
+    });
+    scored.truncate(limit);
+    scored
+        .into_iter()
+        .map(|(score, row)| {
+            if full {
+                let mut full = row.clone();
+                if let Some(obj) = full.as_object_mut() {
+                    obj.insert("score".into(), json!(score));
+                }
+                full
+            } else {
+                json!({
+                    "id": row.get("id"),
+                    "title": row.get("title"),
+                    "state": row.get("state"),
+                    "project": row.get("project"),
+                    "updated_at": row.get("updated_at"),
+                    "score": score,
+                })
+            }
+        })
+        .collect()
+}
+
 fn tool_find(config: &Config, args: &Map<String, Value>) -> Result<Value> {
-    let query = required_str(args, "query")?.to_lowercase();
+    let query = required_str(args, "query")?;
+    let limit = match args.get("limit").and_then(Value::as_u64) {
+        Some(limit) => limit.clamp(1, 50) as usize,
+        None => 10,
+    };
+    let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
     let board = socket(config, "GET", "/v1/board", None)?;
     let rows = board
         .get("items")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            row.get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| id.to_lowercase().contains(&query))
-                || row
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .is_some_and(|title| title.to_lowercase().contains(&query))
-                || row
-                    .get("project")
-                    .and_then(Value::as_str)
-                    .is_some_and(|project| project.to_lowercase().contains(&query))
-                || row
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .is_some_and(|state| state.to_lowercase().contains(&query))
-        })
         .cloned()
-        .collect::<Vec<_>>();
-    Ok(json!({ "items": rows }))
+        .unwrap_or_default();
+    let found = find_rows(&rows, &query, limit, full);
+    Ok(json!({ "items": found, "query": query, "count": found.len() }))
 }
 
 fn tool_review(config: &Config, args: &Map<String, Value>) -> Result<Value> {
@@ -2007,4 +2145,27 @@ mod tests {
         drive(cfg, WORKER, &mut Cursor::new(input), &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
+
+    #[test]
+    fn find_rows_tokenizes_fuzzy_queries_and_returns_compact_rows_by_default() {
+        let rows = vec![
+            json!({"id": "k_1", "title": "Fix CMS image upload", "state": "implementing", "project": "aeos", "updated_at": "2026-12-18T02:00:00Z", "body": "secret"}),
+            json!({"id": "k_2", "title": "UAT release", "state": "awaiting_plan_review", "project": "aeos", "updated_at": "2026-12-18T01:00:00Z", "body": "uat"}),
+            json!({"id": "k_3", "title": "Other card", "state": "inbox", "updated_at": "2026-12-18T03:00:00Z"}),
+        ];
+        let found = find_rows(&rows, "the CMS upload card", 10, false);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["id"], "k_1");
+        assert!(found[0].get("body").is_none());
+        assert!(found[0]["score"].as_i64().unwrap() > 0);
+
+        let typo = find_rows(&rows, "UAT relase", 10, false);
+        assert_eq!(typo[0]["id"], "k_2", "{typo:?}");
+
+        let full = find_rows(&rows, "CMS", 10, true);
+        assert_eq!(full[0]["id"], "k_1");
+        assert_eq!(full[0]["body"], "secret");
+        assert_eq!(find_rows(&rows, "nothing matches this", 10, false).len(), 0);
+    }
+
 }
