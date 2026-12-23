@@ -1194,6 +1194,7 @@ mod tests {
             orchestrator_calendar: false,
             chat_skills: vec!["missing-skill".into()],
             remote: Default::default(),
+            one_click_envs: Default::default(),
         };
         let err = worker::system_prompt(&config).unwrap_err();
         assert!(err.to_string().contains("missing-skill"), "{err}");
@@ -1257,6 +1258,7 @@ mod tests {
             orchestrator_calendar: false,
             chat_skills: vec!["ops-systems".into()],
             remote: Default::default(),
+            one_click_envs: Default::default(),
         };
         let prompt = worker::system_prompt(&config).unwrap();
         assert!(prompt.contains("# Skill: ops-systems"), "{prompt}");

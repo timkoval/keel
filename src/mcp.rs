@@ -1883,6 +1883,7 @@ mod tests {
             orchestrator_calendar: false,
             chat_skills: Vec::new(),
             remote: Default::default(),
+            one_click_envs: Default::default(),
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

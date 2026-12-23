@@ -785,6 +785,11 @@ struct Facts {
     plan_json: Option<String>,
     /// The item has a Teams reply target, so an applied result must name `reply`.
     teams_reply: bool,
+    /// Ops card the daemon approved for one click. The person approves the dry
+    /// run once and the approved drafts are sent after a verified apply.
+    one_click: bool,
+    /// The dry run the person approved, for apply to check drift against.
+    approved_diff: Option<String>,
     /// Claude does the work in its own Herdr session. Grok keeps one session
     /// and spawns a subagent per job.
     claude: bool,
@@ -806,11 +811,13 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 kind,
                 plan_json,
                 teams_reply,
+                one_click,
+                prepare_json,
             ) = conn
                 .query_row(
                     "SELECT repo, target_branch, body, plan_relpath, base_sha, integrate_sha,
                             conflict_kind, merge_review_json, kind, plan_json,
-                            reply_target IS NOT NULL
+                            reply_target IS NOT NULL, one_click != 0, prepare_json
                      FROM items WHERE id = ?1",
                     params![id],
                     |row| {
@@ -826,12 +833,23 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                             row.get::<_, String>(8)?,
                             row.get::<_, Option<String>>(9)?,
                             row.get::<_, bool>(10)?,
+                            row.get::<_, bool>(11)?,
+                            row.get::<_, Option<String>>(12)?,
                         ))
                     },
                 )
                 .optional()?
                 .ok_or_else(|| Error::NotFound(id.to_string()))?;
             let open_points = load_open_points(conn, id)?;
+            let approved_diff = if role == Role::Apply {
+                prepare_json
+                    .as_deref()
+                    .and_then(|doc| serde_json::from_str::<serde_json::Value>(doc).ok())
+                    .and_then(|value| value.get("diff")?.as_str().map(str::to_string))
+                    .filter(|diff| !diff.trim().is_empty())
+            } else {
+                None
+            };
             let latest_note = if matches!(role, Role::Prepare | Role::Apply) {
                 reject_note(conn, id)?
             } else {
@@ -859,6 +877,8 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 job_kind: "code".into(),
                 plan_json,
                 teams_reply,
+                one_click,
+                approved_diff,
                 claude: false,
             })
         }
@@ -914,6 +934,8 @@ fn load_facts(conn: &Connection, target: Target, id: &str, claim: Claim) -> Resu
                 },
                 plan_json: None,
                 teams_reply: false,
+                one_click: false,
+                approved_diff: None,
                 claude: false,
             })
         }
@@ -1724,7 +1746,7 @@ fn build_prompt(
             out.push('\n');
             if facts.kind == "ops" {
                 out.push_str(
-                    "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash.\n\n",
+                    "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash. Add env, one word for where the change lands: uat, sim, or prod. Leave env out when the change touches more than one environment or none.\n\n",
                 );
             }
             push_schema(&mut out, output_path);
@@ -1747,7 +1769,7 @@ fn build_prompt(
             out.push('\n');
             if facts.kind == "ops" {
                 out.push_str(
-                    "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash.\n\n",
+                    "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash. Add env, one word for where the change lands: uat, sim, or prod. Leave env out when the change touches more than one environment or none.\n\n",
                 );
             }
             out.push_str(&format!(
@@ -2026,7 +2048,10 @@ fn build_prompt(
             out.push_str(
                 "Result schema (JSON object):\n{\"diff\":\"\",\"ready\":false,\"summary\":\"\",\"needs\":[{\"label\":\"\",\"command\":\"\",\"check\":\"\"}],\"messages\":[{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]}\n",
             );
-            out.push_str("diff is the dry-run output. It must not be empty.\n");
+            out.push_str("diff is the dry-run output. It must not be empty. Write it for the person who approves it: for each thing that changes, the system, environment, and key or id, then before and after (the live value read now, and the value after the change). Attach the tool's own dry-run output below that.\n");
+            if facts.one_click {
+                out.push_str("One click: the person approves this dry run and these messages together, once. Apply then runs without another review, and after a verified apply the messages are sent exactly as written. So messages is required when the card has a reply target: write the final reply, as if the change is done, plain text. Set ready to true only when the diff is complete and exact.\n");
+            }
             out.push_str(
                 "ready is true only when this dry run can be applied. false keeps approve hidden. summary is required then, and it is the note on the board.\n",
             );
@@ -2049,7 +2074,18 @@ fn build_prompt(
                 out.push_str(plan);
                 out.push('\n');
             }
-            if facts.teams_reply {
+            if let Some(diff) = facts.approved_diff.as_deref() {
+                out.push_str("Approved dry run:\n");
+                out.push_str(diff);
+                out.push('\n');
+                out.push_str("Before you change anything, read the live before state again. If it differs from the approved dry run, change nothing: applied false, summary starts with drift: and says what moved. After the change, read it back and compare it with the after state in the dry run. Report that in verify: {\"ok\":true,\"detail\":\"\"}, or ok false with what differs.\n");
+            }
+            if facts.one_click {
+                out.push_str("One click: the person already approved the messages with the dry run. They are sent after a verified apply. Do not write reply or messages. verify is required.\n");
+                out.push_str(
+                    "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"verify\":{\"ok\":false,\"detail\":\"\"},\"needs\":[{\"label\":\"\",\"command\":\"\",\"check\":\"\"}]}\n",
+                );
+            } else if facts.teams_reply {
                 out.push_str(
                     "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"reply\":\"\",\"needs\":[{\"label\":\"\",\"command\":\"\",\"check\":\"\"}],\"messages\":[{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]}\n",
                 );
@@ -2377,6 +2413,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&implement).unwrap(), "impl");
         assert_eq!(fs::read_to_string(&shared).unwrap(), "shared");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_click_prompts_ask_for_final_messages_and_a_verified_apply() {
+        let root = scratch_dir();
+        let db = Mutex::new(open_in_memory().unwrap());
+        let mut raw = intake();
+        raw.kind = "ops".into();
+        let id = {
+            let mut conn = db.lock().unwrap();
+            state::create_item(&mut conn, raw).unwrap()
+        };
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE items SET state = 'preparing', one_click = 1, plan_json = ?1 WHERE id = ?2",
+                params![r#"{"summary":"s","jobs":[],"tools":["cms"],"env":"uat"}"#, id],
+            )
+            .unwrap();
+        let input = |role| ClaimInput {
+            role,
+            adapter: Some("cli".into()),
+            worker_id: None,
+            pid: None,
+        };
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &input(Role::Prepare), &root).unwrap();
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains("before and after"), "{prompt}");
+        assert!(prompt.contains("One click: the person approves this dry run"), "{prompt}");
+        release(&db, Target::Item, &id, Release::human(), &root).unwrap();
+
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE items SET state = 'applying', prepare_json = ?1 WHERE id = ?2",
+                params![r#"{"diff":"flag 0 -> 1","ready":true}"#, id],
+            )
+            .unwrap();
+        let prepared = claim_and_prepare(&db, Target::Item, &id, &input(Role::Apply), &root).unwrap();
+        let prompt = fs::read_to_string(&prepared.prompt_path).unwrap();
+        assert!(prompt.contains("Approved dry run:\nflag 0 -> 1"), "{prompt}");
+        assert!(prompt.contains("drift:"), "{prompt}");
+        assert!(prompt.contains("Do not write reply or messages. verify is required."), "{prompt}");
+        assert!(prompt.contains("\"verify\""), "{prompt}");
     }
 
     #[test]

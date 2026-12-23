@@ -302,6 +302,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_auto_plan(&shared);
                 sweep_auto_revise(&shared);
                 sweep_auto_implement(&shared);
+                sweep_one_click_plans(&shared);
                 sweep_auto_prepare(&shared);
                 sweep_auto_apply(&shared);
                 sweep_dirty_local(&shared);
@@ -312,6 +313,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
                 sweep_pr_remote(&shared);
                 sweep_pane_wait(&shared);
                 sweep_messages(&shared);
+                sweep_one_click_send(&shared);
                 spawn_intake(&shared);
                 spawn_board_file(&shared);
             });
@@ -3086,6 +3088,91 @@ fn maybe_auto_apply(shared: &Arc<Shared>, id: &str) {
         return;
     }
     start_auto(shared, Target::Item, id, state::Role::Apply);
+}
+
+/// Ops plans whose `env` is in `[ops] one_click_envs` go straight to prepare.
+/// Prepare only shows the change; the person approves that dry run once.
+fn sweep_one_click_plans(shared: &Arc<Shared>) {
+    if shared.config.one_click_envs.is_empty() {
+        return;
+    }
+    let rows = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match state::one_click_candidates(&conn) {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("keel: one click: {err}");
+                return;
+            }
+        }
+    };
+    for (id, plan_json) in rows {
+        let Some(env) = state::plan_env(&plan_json) else {
+            continue;
+        };
+        if !shared.config.one_click_envs.contains(&env) {
+            continue;
+        }
+        match state::plan_tools(&plan_json) {
+            Ok(tools) if !tools.is_empty() => {}
+            _ => continue,
+        }
+        let approved = {
+            let Ok(mut conn) = lock_db(&shared.db) else {
+                return;
+            };
+            state::approve_one_click(&mut conn, &id, &env)
+        };
+        match approved {
+            Ok(()) => {
+                let _ = publish_card(shared, &id);
+                maybe_auto_prepare(shared, &id);
+            }
+            Err(err) => note_log(&shared.config.data_dir, &id, &format!("one click: {err}")),
+        }
+    }
+}
+
+/// After a verified apply, send the drafts the person approved with the dry run.
+/// A send that fails stays a draft with the reason in the item log.
+fn sweep_one_click_send(shared: &Shared) {
+    if !shared.config.teams.as_ref().is_some_and(|teams| teams.enabled) {
+        return;
+    }
+    let rows = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        match state::approved_unsent(&conn) {
+            Ok(rows) => rows,
+            Err(err) => {
+                eprintln!("keel: one click send: {err}");
+                return;
+            }
+        }
+    };
+    for (message_id, item_id) in rows {
+        match perform_send(shared, &message_id, None) {
+            Ok(_) => {
+                note_log(
+                    &shared.config.data_dir,
+                    &item_id,
+                    &format!("one click: sent {message_id}"),
+                );
+                let _ = publish_card(shared, &item_id);
+            }
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    &item_id,
+                    &format!("one click: send {message_id}: {err}"),
+                );
+                let _ = publish_card(shared, &item_id);
+            }
+        }
+    }
 }
 
 fn sweep_auto_prepare(shared: &Arc<Shared>) {
