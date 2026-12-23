@@ -4234,6 +4234,7 @@ fn sweep_pr_remote(shared: &Arc<Shared>) {
                         &id,
                         &format!("pull request {remote:?} {url}"),
                     );
+                    let _ = publish_card(shared, &id);
                 }
             }
             Err(err) => eprintln!("keel: pull request state {url}: {err}"),
