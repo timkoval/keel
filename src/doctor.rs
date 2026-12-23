@@ -2295,7 +2295,10 @@ mod tests {
             .unwrap();
         }
         let summary = restore_from_backup(&cfg, Some(&source)).unwrap();
-        assert!(summary.contains("schema v15"), "{summary}");
+        assert!(
+            summary.contains(&format!("schema v{}", db::USER_VERSION)),
+            "{summary}"
+        );
         let conn = Connection::open(&cfg.db_path).unwrap();
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -2322,9 +2325,10 @@ mod tests {
         private_dir(&cfg.data_dir).unwrap();
         let source = root.join("partial.db");
         let conn = Connection::open(&source).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT); PRAGMA user_version = 15;",
-        )
+        conn.execute_batch(&format!(
+            "CREATE TABLE items (id TEXT PRIMARY KEY, title TEXT); PRAGMA user_version = {};",
+            db::USER_VERSION
+        ))
         .unwrap();
         drop(conn);
         let err = restore_from_backup(&cfg, Some(&source)).unwrap_err();

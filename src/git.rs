@@ -1305,6 +1305,44 @@ pub(crate) fn pr_mergeable(repo: &Path, url: &str) -> Result<PrMergeable> {
     classify_pr_view(&text)
 }
 
+/// `gh pr view --json state,mergedAt,mergeCommit`. Anything but `MERGED` or
+/// `CLOSED` counts as open, so an unknown answer never closes a card.
+pub(crate) fn classify_pr_remote(text: &str) -> Result<crate::state::PrRemote> {
+    let value: serde_json::Value = serde_json::from_str(text.trim())
+        .map_err(|err| Error::Invalid(format!("gh pr view is not JSON: {err}")))?;
+    let state = value.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if state.eq_ignore_ascii_case("MERGED") {
+        let at = value
+            .get("mergedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let sha = value
+            .get("mergeCommit")
+            .and_then(|v| v.get("oid"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Ok(crate::state::PrRemote::Merged { at, sha });
+    }
+    if state.eq_ignore_ascii_case("CLOSED") {
+        return Ok(crate::state::PrRemote::Closed);
+    }
+    Ok(crate::state::PrRemote::Open)
+}
+
+pub(crate) fn pr_remote(repo: &Path, url: &str) -> Result<crate::state::PrRemote> {
+    if !crate::state::https_url(url) || url.starts_with('-') {
+        return Err(Error::Invalid("pull request url is not https".into()));
+    }
+    let args = pr_args(
+        repo,
+        &["pr", "view", url, "--json", "state,mergedAt,mergeCommit"],
+    )?;
+    let text = gh_text(repo, Path::new("gh"), &args)?;
+    classify_pr_remote(&text)
+}
+
 /// Fetch `origin/main` and merge it into `branch` in the `pr` worktree.
 /// The primary checkout is not moved. A clean merge is not pushed here.
 pub(crate) fn begin_pr_merge(
@@ -2176,8 +2214,8 @@ mod replay_tests {
 #[cfg(test)]
 mod pr_merge_tests {
     use super::{
-        abort_pr_worktree, begin_pr_merge, classify_pr_view, commit_file, init_repo, snapshot,
-        PrMergeStart, PrMergeable,
+        abort_pr_worktree, begin_pr_merge, classify_pr_remote, classify_pr_view, commit_file,
+        init_repo, snapshot, PrMergeStart, PrMergeable,
     };
     use std::path::PathBuf;
 
@@ -2229,6 +2267,31 @@ mod pr_merge_tests {
             PrMergeable::Closed
         ));
         assert!(classify_pr_view("nope").is_err());
+    }
+
+    #[test]
+    fn classify_pr_remote_reads_merged_closed_and_open() {
+        use crate::state::PrRemote;
+        assert_eq!(
+            classify_pr_remote(
+                r#"{"state":"MERGED","mergedAt":"2026-12-22T10:00:00Z","mergeCommit":{"oid":"abc123"}}"#
+            )
+            .unwrap(),
+            PrRemote::Merged {
+                at: "2026-12-22T10:00:00Z".into(),
+                sha: "abc123".into()
+            }
+        );
+        assert_eq!(
+            classify_pr_remote(r#"{"state":"CLOSED","mergedAt":null,"mergeCommit":null}"#).unwrap(),
+            PrRemote::Closed
+        );
+        assert_eq!(
+            classify_pr_remote(r#"{"state":"OPEN","mergedAt":null,"mergeCommit":null}"#).unwrap(),
+            PrRemote::Open
+        );
+        assert_eq!(classify_pr_remote(r#"{}"#).unwrap(), PrRemote::Open);
+        assert!(classify_pr_remote("nope").is_err());
     }
 
     #[test]
