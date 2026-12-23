@@ -352,6 +352,36 @@ fn tcp_with(
     http::exchange_with(&mut stream, method, path, body, headers).unwrap()
 }
 
+fn raw_head(cfg: &Config, path: &str) -> (u16, Vec<(String, String)>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", cfg.port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(stream, "HEAD {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    (status, headers)
+}
+
 fn post_item(cfg: &Config, title: &str, body: &str) -> Value {
     let payload = json!({
         "source": "cli",
@@ -4353,4 +4383,235 @@ fn remote_token_is_created_private_and_pairing_payload_has_expected_shape() {
     assert!(crate::remote::load_or_create_token(&bad).is_err());
     bad.remote.token = Some("bad token with spaces".into());
     assert!(crate::remote::load_or_create_token(&bad).is_err());
+}
+
+#[test]
+fn artifacts_put_versions_serve_range_headers_and_link_cleanup() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    cfg.artifacts.enabled = true;
+    cfg.artifacts.bind = None;
+    cfg.artifacts.public_base = Some("https://art.example".into());
+    let running = Running::start(cfg.clone()).unwrap();
+
+    // Seed an item so links can be exercised.
+    let created = post_item(&cfg, "Artifact card", "body");
+    let item_id = created["id"].as_str().unwrap().to_string();
+
+    let src = root.join("page-src");
+    fs::create_dir_all(src.join("assets")).unwrap();
+    fs::write(
+        src.join("index.html"),
+        "<!doctype html><html><head><title>Demo Page</title></head><body><h1>one</h1></body></html>",
+    )
+    .unwrap();
+    fs::write(src.join("style.css"), "body{color:red}").unwrap();
+    fs::write(src.join("assets/data.txt"), "0123456789abcdef").unwrap();
+
+    let put = |body: Value| -> Value {
+        crate::cli::daemon_json(&cfg, "POST", "/v1/artifacts", Some(body.to_string().into_bytes()))
+            .unwrap()
+    };
+    let first = put(json!({
+        "slug": "demo-page",
+        "source_path": src.to_string_lossy(),
+        "sandbox": "interactive",
+        "item_id": item_id,
+    }));
+    assert_eq!(first["slug"], "demo-page");
+    assert_eq!(first["rev"], 1);
+    assert_eq!(first["title"], "Demo Page");
+    assert_eq!(first["entry"], "index.html");
+    assert_eq!(first["sandbox"], "interactive");
+    assert_eq!(first["url"], "https://art.example/artifacts/demo-page/");
+    assert_eq!(first["item_ids"][0], item_id);
+    assert_eq!(first["files"].as_array().unwrap().len(), 3);
+
+    // Listing and API.
+    let index = tcp(&cfg, "GET", "/artifacts/", None);
+    assert_eq!(index.status, 200);
+    let index_text = String::from_utf8_lossy(&index.body);
+    assert!(index_text.contains("Demo Page"), "{index_text}");
+    let api = tcp(&cfg, "GET", "/api/artifacts", None);
+    assert_eq!(api.status, 200);
+    let api_body: Value = serde_json::from_slice(&api.body).unwrap();
+    assert_eq!(api_body["count"], 1);
+    assert_eq!(api_body["artifacts"][0]["slug"], "demo-page");
+    let linked = crate::cli::daemon_json(
+        &cfg,
+        "GET",
+        &format!("/v1/artifacts?item_id={item_id}"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(linked["count"], 1);
+
+    // Redirect, entry page, CSP sandbox on document origin, and HEAD.
+    let redirect = tcp(&cfg, "GET", "/artifacts/demo-page", None);
+    assert_eq!(redirect.status, 303);
+    assert_eq!(
+        redirect.extra.iter().find(|(k, _)| k == "Location").map(|(_, v)| v.as_str()),
+        Some("/artifacts/demo-page/")
+    );
+    let page = tcp(&cfg, "GET", "/artifacts/demo-page/", None);
+    assert_eq!(page.status, 200);
+    assert!(page.content_type.starts_with("text/html"));
+    let csp = page.extra.iter().find(|(k, _)| k == "Content-Security-Policy").unwrap().1.clone();
+    assert!(csp.contains("sandbox"), "{csp}");
+    assert!(!csp.contains("allow-same-origin"), "{csp}");
+    assert!(String::from_utf8_lossy(&page.body).contains("<h1>one</h1>"));
+    let (head_status, head_headers) = raw_head(&cfg, "/artifacts/demo-page/");
+    assert_eq!(head_status, 200);
+    assert!(head_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Cache-Control")));
+    assert!(head_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("Content-Length") && v == &page.body.len().to_string()));
+    let css = tcp(&cfg, "GET", "/artifacts/demo-page/style.css", None);
+    assert_eq!(css.status, 200);
+    assert!(css.content_type.starts_with("text/css"));
+    let bad_path = tcp(&cfg, "GET", "/artifacts/demo-page/../secret", None);
+    assert_eq!(bad_path.status, 404);
+
+    // Range + immutable revision caching.
+    let range = tcp_with(
+        &cfg,
+        "GET",
+        "/artifacts/demo-page/assets/data.txt",
+        None,
+        &[("Range", "bytes=4-7")],
+    );
+    assert_eq!(range.status, 206);
+    assert_eq!(range.body, b"4567");
+    assert_eq!(
+        range.extra.iter().find(|(k, _)| k == "Content-Range").map(|(_, v)| v.as_str()),
+        Some("bytes 4-7/16")
+    );
+    let bad_range = tcp_with(&cfg, "GET", "/artifacts/demo-page/assets/data.txt", None, &[("Range", "bytes=999-1000")]);
+    assert_eq!(bad_range.status, 416);
+
+    // Second revision keeps the old one pinned, and omitting sandbox preserves it.
+    fs::write(
+        src.join("index.html"),
+        "<!doctype html><html><head><title>Demo Page</title></head><body><h1>two</h1></body></html>",
+    )
+    .unwrap();
+    let second = put(json!({ "slug": "demo-page", "source_path": src.to_string_lossy() }));
+    assert_eq!(second["rev"], 2);
+    assert_eq!(second["sandbox"], "interactive");
+    let current = tcp(&cfg, "GET", "/artifacts/demo-page/", None);
+    assert!(String::from_utf8_lossy(&current.body).contains("<h1>two</h1>"));
+    let old = tcp(&cfg, "GET", "/artifacts/demo-page/v/1/", None);
+    assert_eq!(old.status, 200);
+    assert!(String::from_utf8_lossy(&old.body).contains("<h1>one</h1>"));
+    let cache = old.extra.iter().find(|(k, _)| k == "Cache-Control").unwrap().1.clone();
+    assert!(cache.contains("immutable"), "{cache}");
+
+    // Directory listing for a bundle without index.html, and /id alias.
+    let files = root.join("files-src");
+    fs::create_dir_all(files.join("sub")).unwrap();
+    fs::write(files.join("a.txt"), "a").unwrap();
+    fs::write(files.join("sub/b.md"), "# b").unwrap();
+    let no_index = put(json!({ "slug": "plain-files", "source_path": files.to_string_lossy(), "sandbox": "strict" }));
+    assert_eq!(no_index["entry"], "");
+    let list = tcp(&cfg, "GET", "/artifacts/plain-files/", None);
+    assert_eq!(list.status, 200);
+    assert!(String::from_utf8_lossy(&list.body).contains("sub/"));
+    let id_url = format!("/artifacts/id/{}/a.txt", no_index["id"].as_str().unwrap());
+    let by_id = tcp(&cfg, "GET", &id_url, None);
+    assert_eq!(by_id.status, 200);
+    assert_eq!(by_id.body, b"a");
+
+    // Link/unlink.
+    let unlink = crate::cli::daemon_json(
+        &cfg,
+        "POST",
+        "/v1/artifacts/demo-page/unlink",
+        Some(json!({"item_id": item_id}).to_string().into_bytes()),
+    )
+    .unwrap();
+    assert!(unlink["item_ids"].as_array().unwrap().is_empty());
+
+    // Delete via CLI surface and confirm disk removal.
+    let deleted = crate::cli::daemon_json(&cfg, "DELETE", "/v1/artifacts/plain-files", None).unwrap();
+    assert_eq!(deleted["slug"], "plain-files");
+    let gone = tcp(&cfg, "GET", "/artifacts/plain-files/", None);
+    assert_eq!(gone.status, 404);
+    assert!(!crate::artifacts::root(&cfg).join(no_index["id"].as_str().unwrap()).exists());
+    drop(running);
+}
+
+#[test]
+fn artifacts_dedicated_listener_is_isolated_and_read_only() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    let art_port = free_port();
+    cfg.artifacts.enabled = true;
+    cfg.artifacts.bind = Some(format!("127.0.0.1:{art_port}"));
+    let running = Running::start(cfg.clone()).unwrap();
+    let put = crate::cli::daemon_json(
+        &cfg,
+        "POST",
+        "/v1/artifacts",
+        Some(json!({
+            "slug": "iso",
+            "sandbox": "interactive",
+            "filename": "index.html",
+            "content": "<h1>isolated</h1>"
+        }).to_string().into_bytes()),
+    )
+    .unwrap();
+    assert_eq!(put["rev"], 1);
+    let exchange = |method: &str, path: &str, body: Option<&[u8]>| -> http::Response {
+        let mut stream = TcpStream::connect(("127.0.0.1", art_port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        http::exchange(&mut stream, method, path, body).unwrap()
+    };
+    let page = exchange("GET", "/artifacts/iso/", None);
+    assert_eq!(page.status, 200);
+    assert!(String::from_utf8_lossy(&page.body).contains("isolated"));
+    let csp = page.extra.iter().find(|(k, _)| k == "Content-Security-Policy").unwrap().1.clone();
+    assert!(!csp.contains("sandbox"), "dedicated interactive origin is isolated: {csp}");
+    assert_eq!(exchange("GET", "/board", None).status, 404);
+    assert_eq!(exchange("POST", "/board/inbox", Some(b"title=x")).status, 405);
+    assert_eq!(exchange("GET", "/health", None).status, 200);
+    assert_eq!(exchange("GET", "/api/artifacts", None).status, 200);
+    drop(running);
+    // After shutdown the port is released.
+    assert!(TcpStream::connect(("127.0.0.1", art_port)).is_err());
+}
+
+#[test]
+fn artifact_validation_rejects_bad_inputs() {
+    assert!(crate::artifacts::valid_slug("good-slug-2"));
+    assert!(!crate::artifacts::valid_slug("Bad"));
+    assert!(!crate::artifacts::valid_slug("id"));
+    assert!(!crate::artifacts::valid_slug("a--b"));
+    assert!(crate::artifacts::validate_relpath("a/b.txt").is_ok());
+    for bad in ["../x", "/abs", "a//b", "a/./b", "a\\b", ""] {
+        assert!(crate::artifacts::validate_relpath(bad).is_err(), "{bad}");
+    }
+
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    cfg.artifacts.enabled = true;
+    cfg.artifacts.bind = None;
+    let running = Running::start(cfg.clone()).unwrap();
+    let put = |body: Value| {
+        crate::cli::daemon_json(&cfg, "POST", "/v1/artifacts", Some(body.to_string().into_bytes()))
+    };
+    assert!(put(json!({"slug":"Bad Slug","source_path":root.join("nope").to_string_lossy()})).is_err());
+    // A symlink inside the source is refused.
+    let dir = root.join("symsrc");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("ok.txt"), "ok").unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", dir.join("leak")).unwrap();
+    let err = put(json!({"slug":"sym-src","source_path":dir.to_string_lossy()})).unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err}");
+    // Path traversal and oversized inline content are rejected.
+    let err = put(json!({"slug":"trav","filename":"../x","content":"x"})).unwrap_err();
+    assert!(err.to_string().contains("bad segment") || err.to_string().contains("relative"), "{err}");
+    let err = put(json!({"slug":"big","filename":"x.txt","content":"x".repeat(26*1024*1024)})).unwrap_err();
+    assert!(err.to_string().contains("409") || err.to_string().contains("too large") || err.to_string().contains("413"), "{err}");
+    drop(running);
 }

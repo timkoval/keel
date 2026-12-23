@@ -54,6 +54,9 @@ pub(super) fn admin_response(shared: &Arc<Shared>, request: &keel_wire::AdminReq
 }
 
 fn route_unix(req: &Request, shared: &Arc<Shared>) -> Response {
+    if let Some(response) = super::artifacts_http::route_unix(req, shared) {
+        return response;
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/items") => create_response(shared, &req.body),
         ("GET", "/v1/items") => list_response(shared, http::query(&req.query, "state")),

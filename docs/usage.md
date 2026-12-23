@@ -76,6 +76,47 @@ sudo tailscale serve --bg --https=8445 http://127.0.0.1:7431
 
 The HTTP port also serves Bearer-authenticated `GET /v1/app/latest` and `GET /v1/app/apk` for in-app APK updates. Build the app from `~/git-local/keel-android` with `./gradlew :app:assembleDebug` (or `assembleRelease` with a persistent signing keystore), then point `[remote] apk` at the output directory; `keel serve` picks up a new APK by mtime without a restart. The phone checks versionCode, downloads with progress, verifies SHA-256, and prompts Android's package installer. Wire v7 handles the `TAG_AUTH` handshake and rejects admin frames on TCP.
 
+## Hosted artifacts
+
+Keel hosts versioned artifact bundles itself: HTML/JS bundles, PDFs, images, Markdown, CSV, and other files from a local directory or small inline text.
+
+```toml
+[artifacts]
+enabled = true                         # default true
+bind = "127.0.0.1:7433"                # optional dedicated GET/HEAD-only listener (omitted/"" disables it)
+public_base = "https://ai.tail6629e.ts.net" # origin used for printed/public URLs
+max_file_mb = 25
+max_artifact_mb = 50
+max_files = 500
+```
+
+`publish_root = ""` disables the legacy copy of generated card/plan/review HTML into `~/agent-artifacts/local/artifacts/keel/`.
+
+```
+keel artifact put SLUG PATH|- [--title T] [--entry FILE] [--item ID] [--sandbox strict|interactive] [--note TEXT]
+keel artifact list [--item ID] [--json]
+keel artifact show ID_OR_SLUG
+keel artifact url ID_OR_SLUG [--rev N]
+keel artifact open ID_OR_SLUG
+keel artifact link ID_OR_SLUG ITEM_ID
+keel artifact unlink ID_OR_SLUG ITEM_ID
+keel artifact rm ID_OR_SLUG
+keel artifact import DIR [--sandbox strict|interactive] [--skip NAME]... [--prefix P]
+```
+
+A directory becomes one bundle revision; a single file becomes a one-file artifact. `put` on an existing slug creates the next immutable revision; unchanged content is a no-op. Slugs are lowercase words joined by single hyphens; reserved slugs are `id`, `api`, `login`, `logout`, and `v`.
+
+Routes: `/artifacts/` (index), `/artifacts/<slug>/` (entry file or directory listing), `/artifacts/<slug>/<path>`, `/artifacts/<slug>/v/<rev>/...` (immutable pinned revision), `/artifacts/id/<artifact_id>/...` (stable permalink), and `/api/artifacts` (JSON). The document port and the dedicated listener both serve GET/HEAD; the dedicated listener has no board routes and is intended to be mapped to `/artifacts` and `/api/artifacts` on the tailnet hostname while Neurogate keeps the root site:
+
+```bash
+sudo tailscale serve --bg --https=443 --set-path=/artifacts http://127.0.0.1:7433/artifacts
+sudo tailscale serve --bg --https=443 --set-path=/api/artifacts http://127.0.0.1:7433/api/artifacts
+```
+
+On the board origin, interactive HTML receives a sandbox CSP without `allow-same-origin`; the dedicated origin is isolated from board POST forms. `strict` artifacts get `script-src 'none'`. Tailscale Serve strips the mounted path before forwarding, so the proxy targets include `/artifacts` and `/api/artifacts` as shown above. Files support HEAD, single byte ranges, ETag/304, `no-store` for mutable aliases, and immutable caching for `/v/<rev>/` paths. `keel doctor` checks artifact files against their manifests and reports stale staging or orphan directories.
+
+Worker MCP tools `keel_artifact_put`, `keel_artifact_list`, and `keel_artifact_show` write/read artifacts; orchestrator MCP exposes read-only `keel_artifacts` and `keel_artifact_show`. Grokback's artifact bridge still reads the old `publish_root` tree until updated to call Keel.
+
 ## Calendar
 
 `v` in `keel tui` switches between the board and the calendar. The calendar is local: personal entries live in their own tables and never enter the Keel item state machine. A Keel card appears only through an explicit link.

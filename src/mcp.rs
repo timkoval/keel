@@ -23,6 +23,9 @@ const TOOLS: &[&str] = &[
     "keel_heartbeat",
     "keel_submit",
     "keel_release",
+    "keel_artifact_put",
+    "keel_artifact_list",
+    "keel_artifact_show",
 ];
 
 const ORCHESTRATOR_CALENDAR_TOOLS: &[&str] = &["keel_calendar_list", "keel_calendar_show"];
@@ -32,6 +35,8 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "keel_card",
     "keel_find",
     "keel_review",
+    "keel_artifacts",
+    "keel_artifact_show",
     "propose_inbox",
     "propose_note",
     "propose_approve",
@@ -415,6 +420,20 @@ fn orchestrator_tool_defs(config: &Config) -> Vec<Value> {
                     "job_id": { "type": "string" }
                 },
                 "required": ["item_id", "job_id"]
+            }),
+        ),
+        tool(
+            "keel_artifacts",
+            "List hosted Keel artifacts (slug, title, revision, URL, linked card ids).",
+            json!({ "type": "object", "properties": { "item_id": { "type": "string" } } }),
+        ),
+        tool(
+            "keel_artifact_show",
+            "Show one hosted artifact by id or slug, including its files and revision.",
+            json!({
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"]
             }),
         ),
         tool(
@@ -808,6 +827,42 @@ fn tool_defs() -> Vec<Value> {
             "Release the held claim. A live external pid is refused and is not signaled.",
             id_kind_token_schema(),
         ),
+        tool(
+            "keel_artifact_put",
+            "Publish an artifact bundle to Keel. Provide source_path (absolute local file or directory) or inline filename+content; slug is a lowercase path segment.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string" },
+                    "title": { "type": "string" },
+                    "entry": { "type": "string" },
+                    "sandbox": { "type": "string", "enum": ["strict", "interactive"] },
+                    "note": { "type": "string" },
+                    "item_id": { "type": "string" },
+                    "source_path": { "type": "string" },
+                    "filename": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["slug"]
+            }),
+        ),
+        tool(
+            "keel_artifact_list",
+            "List hosted artifacts, optionally filtered by linked item id.",
+            json!({
+                "type": "object",
+                "properties": { "item_id": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "keel_artifact_show",
+            "Show one hosted artifact by id or slug.",
+            json!({
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"]
+            }),
+        ),
     ]
 }
 
@@ -917,6 +972,8 @@ fn dispatch_tool_mode(
             "keel_card" => tool_card(config, args),
             "keel_find" => tool_find(config, args),
             "keel_review" => tool_review(config, args),
+            "keel_artifacts" => tool_artifact_list(config, args),
+            "keel_artifact_show" => tool_artifact_show(config, args),
             "keel_calendar_list" if config.orchestrator_calendar => tool_calendar_list(config, args),
             "keel_calendar_show" if config.orchestrator_calendar => tool_calendar_show(config, args),
             _ => Err(Error::Invalid(format!("unknown tool {name}"))),
@@ -931,6 +988,9 @@ fn dispatch_tool_mode(
         "keel_heartbeat" => tool_heartbeat(config, args),
         "keel_submit" => tool_submit(config, args),
         "keel_release" => tool_release(config, args),
+        "keel_artifact_put" => tool_artifact_put(config, args),
+        "keel_artifact_list" => tool_artifact_list(config, args),
+        "keel_artifact_show" => tool_artifact_show(config, args),
         _ => Err(Error::Invalid(format!("unknown tool {name}"))),
     }
 }
@@ -997,6 +1057,41 @@ fn tool_calendar_list(config: &Config, args: &Map<String, Value>) -> Result<Valu
 fn tool_calendar_show(config: &Config, args: &Map<String, Value>) -> Result<Value> {
     let id = require_id(args)?;
     socket(config, "GET", &format!("/v1/calendar/{id}"), None)
+}
+
+fn tool_artifact_put(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let slug = required_str(args, "slug")?;
+    let mut body = json!({ "slug": slug });
+    for key in ["title", "entry", "sandbox", "note", "source_path", "filename", "content", "item_id"] {
+        if let Some(value) = optional_str(args, key)? {
+            body[key] = json!(value);
+        }
+    }
+    if optional_str(args, "source_path")?.is_none() && optional_str(args, "content")?.is_none() {
+        return Err(Error::Invalid("source_path or content is required".into()));
+    }
+    socket(config, "POST", "/v1/artifacts", Some(body))
+}
+
+fn tool_artifact_list(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let path = match optional_str(args, "item_id")? {
+        Some(item) => format!("/v1/artifacts?item_id={}", crate::cli::url_encode(&item)),
+        None => "/v1/artifacts".into(),
+    };
+    socket(config, "GET", &path, None)
+}
+
+fn tool_artifact_show(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    let key = required_str(args, "key")?;
+    if key.is_empty() || key.contains('/') || key.len() > 128 {
+        return Err(Error::Invalid("key is not an artifact id or slug".into()));
+    }
+    socket(
+        config,
+        "GET",
+        &format!("/v1/artifacts/{}", crate::cli::url_encode(&key)),
+        None,
+    )
 }
 
 fn tool_add(config: &Config, args: &Map<String, Value>) -> Result<Value> {
@@ -1884,6 +1979,7 @@ mod tests {
             chat_skills: Vec::new(),
             remote: Default::default(),
             one_click_envs: Default::default(),
+            artifacts: Default::default(),
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

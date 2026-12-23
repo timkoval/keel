@@ -295,6 +295,9 @@ const REQUIRED_TABLES: &[&str] = &[
     "messages",
     "calendar_entries",
     "calendar_links",
+    "artifacts",
+    "artifact_revs",
+    "artifact_links",
 ];
 
 fn validate_restored_schema(conn: &Connection) -> Result<()> {
@@ -341,7 +344,9 @@ pub(crate) fn run(db: &Mutex<Connection>, config: &Config) -> Result<Vec<String>
     } else {
         lines.extend(html);
     }
-    if published.is_empty() {
+    if config.publish_root.as_os_str().is_empty() {
+        lines.push("published: disabled".into());
+    } else if published.is_empty() {
         lines.push("published: ok".into());
     } else {
         lines.extend(published);
@@ -365,11 +370,17 @@ pub(crate) fn run(db: &Mutex<Connection>, config: &Config) -> Result<Vec<String>
         lines.extend(leases);
     }
 
-    let (files, keel) = walk_previewable(&config.publish_root);
-    let marker = if files >= WALK_LIMIT { "warn " } else { "" };
-    lines.push(format!(
-        "{marker}artifacts: {files} files, {keel} under keel/, limit {WALK_LIMIT}"
-    ));
+    if !config.publish_root.as_os_str().is_empty() {
+        let (files, keel) = walk_previewable(&config.publish_root);
+        let marker = if files >= WALK_LIMIT { "warn " } else { "" };
+        lines.push(format!(
+            "{marker}artifacts: {files} files, {keel} under keel/, limit {WALK_LIMIT}"
+        ));
+    }
+    {
+        let conn = lock_db(db)?;
+        lines.extend(crate::artifacts::check(&conn, config)?);
+    }
 
     let git_notes = git_lines(&snap.items);
     if git_notes.is_empty() {
@@ -913,6 +924,9 @@ fn embedded_doc(html: &str) -> Option<Value> {
 }
 
 fn published_line(kind: &str, id: &str, canonical: &Path, published: &Path) -> Option<String> {
+    if !published.is_absolute() {
+        return None;
+    }
     if !published.is_file() {
         return None;
     }
