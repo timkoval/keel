@@ -56,6 +56,12 @@ pub(crate) fn serve(
 }
 
 fn handle(mut stream: UnixStream, pending: &Sender<PendingBridge>, shutdown: &AtomicBool) {
+    // On macOS an accepted socket inherits O_NONBLOCK from the listener, and a
+    // read before the request line arrives fails with WouldBlock. The caller
+    // then sees a broken pipe. Block, so the timeouts below apply.
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Ok(mut reader) = stream.try_clone().map(BufReader::new) else {
@@ -196,6 +202,47 @@ mod tests {
         assert_eq!(reply["accepted"], true);
         shutdown.store(true, Ordering::Relaxed);
         let _ = std::fs::remove_file(&socket);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_request_that_arrives_after_the_accept_is_still_read() {
+        let root = std::env::temp_dir().join(format!("keel-bridge-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("chat.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (pending_tx, pending_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let serve_shutdown = shutdown.clone();
+        let server = thread::spawn(move || serve(listener, pending_tx, serve_shutdown));
+        let caller = {
+            let socket = socket.clone();
+            thread::spawn(move || {
+                let mut stream = UnixStream::connect(&socket).unwrap();
+                // Let the server accept and start reading before the line is sent.
+                thread::sleep(Duration::from_millis(300));
+                stream
+                    .write_all(b"{\"tool\":\"propose_drop\",\"args\":{}}\n")
+                    .unwrap();
+                let mut reply = String::new();
+                BufReader::new(stream).read_line(&mut reply).unwrap();
+                reply
+            })
+        };
+        let pending = pending_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(pending.request.tool, "propose_drop");
+        pending
+            .reply
+            .send(BridgeReply {
+                accepted: true,
+                detail: "dropped".into(),
+            })
+            .unwrap();
+        let reply = caller.join().unwrap();
+        assert!(reply.contains("\"accepted\":true"), "{reply}");
+        shutdown.store(true, Ordering::Relaxed);
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&root);
     }
