@@ -428,6 +428,25 @@ fn is_terminal(state: ItemState) -> bool {
     )
 }
 
+/// Merged here, but GitHub closed the pull request without merging it.
+/// The card still takes notes and a drop, so a person can clear it.
+fn closed_pr(conn: &Connection, item_id: &str, state: ItemState) -> Result<bool> {
+    if state != ItemState::Merged {
+        return Ok(false);
+    }
+    let pr_state: Option<String> = conn.query_row(
+        "SELECT pr_state FROM items WHERE id = ?1",
+        params![item_id],
+        |row| row.get(0),
+    )?;
+    Ok(pr_state.as_deref() == Some("closed"))
+}
+
+/// Finished, and notes and drops no longer apply.
+fn closed_to_people(conn: &Connection, item_id: &str, state: ItemState) -> Result<bool> {
+    Ok(is_terminal(state) && !closed_pr(conn, item_id, state)?)
+}
+
 struct Job {
     item_id: String,
     state: JobState,
@@ -1478,7 +1497,7 @@ pub fn note(conn: &mut Connection, item_id: &str, text: &str) -> Result<String> 
     }
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
-        if is_terminal(item.state) {
+        if closed_to_people(tx, item_id, item.state)? {
             return Err(conflict(item.state, "cannot note a terminal item"));
         }
         let now = sql_now(tx)?;
@@ -3879,7 +3898,7 @@ pub fn drop_confirm_word(conn: &Connection, item_id: &str) -> Result<Option<&'st
         .optional()?
         .ok_or_else(|| Error::NotFound(item_id.to_string()))?;
     let state = ItemState::parse(&state_name)?;
-    if is_terminal(state) {
+    if closed_to_people(conn, item_id, state)? {
         return Ok(None);
     }
     let hot: i64 = conn.query_row(
@@ -3896,7 +3915,7 @@ pub fn drop_confirm_word(conn: &Connection, item_id: &str) -> Result<Option<&'st
 pub fn drop_item(conn: &mut Connection, item_id: &str, force: bool) -> Result<()> {
     with_tx(conn, |tx| {
         let item = load_item(tx, item_id)?;
-        if is_terminal(item.state) {
+        if closed_to_people(tx, item_id, item.state)? {
             return Err(conflict(item.state, "terminal items cannot be dropped"));
         }
         let jobs = job_flags(tx, item_id)?;
@@ -3906,7 +3925,10 @@ pub fn drop_item(conn: &mut Connection, item_id: &str, force: bool) -> Result<()
         }
         let now = sql_now(tx)?;
         for job in &jobs {
-            if job.state == JobState::Cancelled {
+            // On a merged card an accepted job stays accepted: a closed pull request does not undo it.
+            if job.state == JobState::Cancelled
+                || (item.state == ItemState::Merged && job.state == JobState::Accepted)
+            {
                 continue;
             }
             clear_job_claim(tx, &job.id, JobState::Cancelled, &now, None, None)?;
@@ -4053,6 +4075,33 @@ pub fn open_pull_requests(conn: &Connection) -> Result<Vec<(String, String)>> {
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
+/// Merged cards whose pull request GitHub closed unmerged, and that raised an
+/// earlier pull request from the same branch. That one may have merged instead.
+pub fn closed_pull_requests(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT i.pr_url, MIN(i.repo) FROM items i
+         WHERE i.state = 'merged' AND i.pr_url IS NOT NULL AND i.repo IS NOT NULL
+           AND i.pr_state = 'closed'
+           AND EXISTS (SELECT 1 FROM events e
+                       WHERE e.item_id = i.id AND e.kind = 'pr' AND e.detail <> i.pr_url)
+         GROUP BY i.pr_url ORDER BY MIN(i.updated_at)",
+    )?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// The other pull requests the merged cards with this url raised, newest first.
+pub fn earlier_pull_requests(conn: &Connection, url: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.detail FROM events e JOIN items i ON i.id = e.item_id
+         WHERE i.pr_url = ?1 AND i.state = 'merged' AND e.kind = 'pr'
+           AND e.detail <> ?1 AND e.detail LIKE 'https://%'
+         GROUP BY e.detail ORDER BY MAX(e.id) DESC",
+    )?;
+    let rows = stmt.query_map(params![url], |row| row.get(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
 /// Store what GitHub says about every merged card with this url.
 /// Open changes nothing. Merged or closed is stored once, with one event per card.
 /// A merged card with a reply target gets one more draft. Nothing is sent.
@@ -4061,27 +4110,41 @@ pub fn record_pr_remote(
     url: &str,
     remote: &PrRemote,
 ) -> Result<Vec<String>> {
+    record_pr_remote_via(conn, url, url, remote)
+}
+
+/// As [`record_pr_remote`], for the cards whose current pull request is `url`,
+/// when GitHub's answer is about `via`, an earlier pull request of the same cards.
+/// A merge also moves a card whose current pull request was closed, without a draft.
+pub fn record_pr_remote_via(
+    conn: &mut Connection,
+    url: &str,
+    via: &str,
+    remote: &PrRemote,
+) -> Result<Vec<String>> {
     let (pr_state, merged_at, sha) = match remote {
         PrRemote::Open => return Ok(Vec::new()),
         PrRemote::Merged { at, sha } => ("merged", Some(at.as_str()), Some(sha.as_str())),
         PrRemote::Closed => ("closed", None, None),
     };
+    let from_closed = if pr_state == "merged" { "closed" } else { "open" };
     with_tx(conn, |tx| {
         let mut stmt = tx.prepare(
-            "SELECT id FROM items
+            "SELECT id, COALESCE(pr_state, 'open') FROM items
              WHERE pr_url = ?1 AND state = 'merged'
-               AND COALESCE(pr_state, 'open') = 'open'
+               AND COALESCE(pr_state, 'open') IN ('open', ?2)
              ORDER BY id",
         )?;
-        let ids: Vec<String> = stmt
-            .query_map(params![url], |row| row.get(0))?
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![url, from_closed], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(stmt);
+        let ids: Vec<String> = rows.iter().map(|(id, _)| id.clone()).collect();
         if ids.is_empty() {
             return Ok(ids);
         }
         let now = sql_now(tx)?;
-        for id in &ids {
+        for (id, before) in &rows {
             tx.execute(
                 "UPDATE items SET pr_state = ?1, pr_merged_at = ?2, pr_merge_sha = ?3, updated_at = ?4
                  WHERE id = ?5",
@@ -4092,17 +4155,17 @@ pub fn record_pr_remote(
                 params![id],
                 |row| row.get(0),
             )?;
-            if pr_state == "merged" && target.is_some() {
+            if pr_state == "merged" && before == "open" && target.is_some() {
                 let draft = MessageDraft {
-                    text: format!("Merged {url}"),
+                    text: format!("Merged {via}"),
                     target_json: None,
                     mentions: Vec::new(),
                 };
                 store_drafts(tx, id, None, "daemon", &[draft], &now)?;
             }
             let detail = match remote {
-                PrRemote::Merged { sha, .. } if !sha.is_empty() => format!("{url} {sha}"),
-                _ => url.to_string(),
+                PrRemote::Merged { sha, .. } if !sha.is_empty() => format!("{via} {sha}"),
+                _ => via.to_string(),
             };
             event(
                 tx,
@@ -7729,6 +7792,89 @@ mod tests {
             .unwrap();
         assert_eq!(pr_state, "closed");
         assert_eq!(message_rows(&conn, &id).len(), 2);
+    }
+
+    #[test]
+    fn a_closed_pull_request_card_takes_a_note_and_a_drop_and_keeps_accepted_jobs() {
+        let mut conn = mem();
+        let id = create_item(&mut conn, intake(true)).unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, item_id, title, state, depth, ord, updated_at)
+             VALUES ('j_done', ?1, 'done work', 'accepted', 1, 1, '2026-12-10T00:00:00Z')",
+            params![id],
+        )
+        .unwrap();
+        conn.execute("UPDATE items SET state = 'merged'", []).unwrap();
+        // A merged card is finished: no note, no drop.
+        assert!(note(&mut conn, &id, "too late").is_err());
+        assert_eq!(drop_confirm_word(&conn, &id).unwrap(), None);
+        assert!(drop_item(&mut conn, &id, false).is_err());
+
+        conn.execute("UPDATE items SET pr_state = 'closed'", []).unwrap();
+        note(&mut conn, &id, "landed through another pull request").unwrap();
+        assert_eq!(drop_confirm_word(&conn, &id).unwrap(), Some("drop"));
+        drop_item(&mut conn, &id, false).unwrap();
+        let (item_state, job_state): (String, String) = conn
+            .query_row(
+                "SELECT i.state, j.state FROM items i JOIN jobs j ON j.item_id = i.id
+                 WHERE i.id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(item_state, "dropped");
+        assert_eq!(job_state, "accepted");
+    }
+
+    #[test]
+    fn an_earlier_merged_pull_request_moves_a_closed_card_to_merged_without_a_draft() {
+        let mut conn = mem();
+        let mut with_target = intake(true);
+        with_target.reply_target = Some(CHAT_TARGET.into());
+        let id = create_item(&mut conn, with_target).unwrap();
+        let first = "https://github.com/example/repo/pull/7";
+        let second = "https://github.com/example/repo/pull/9";
+        record_pr_url(&mut conn, "/tmp/repo", "main", first).unwrap();
+        record_pr_url(&mut conn, "/tmp/repo", "main", second).unwrap();
+        conn.execute("UPDATE items SET state = 'merged'", []).unwrap();
+        assert_eq!(earlier_pull_requests(&conn, second).unwrap(), vec![first.to_string()]);
+        // Only a closed card is checked again.
+        assert!(closed_pull_requests(&conn).unwrap().is_empty());
+        record_pr_remote(&mut conn, second, &PrRemote::Closed).unwrap();
+        assert_eq!(
+            closed_pull_requests(&conn).unwrap(),
+            vec![(second.to_string(), "/tmp/repo".to_string())]
+        );
+        let drafts = message_rows(&conn, &id).len();
+
+        let merged = PrRemote::Merged {
+            at: "2026-12-11T06:06:43Z".into(),
+            sha: "88659d3".into(),
+        };
+        assert_eq!(
+            record_pr_remote_via(&mut conn, second, first, &merged).unwrap(),
+            vec![id.clone()]
+        );
+        let (pr_state, sha): (String, String) = conn
+            .query_row(
+                "SELECT pr_state, pr_merge_sha FROM items WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pr_state, "merged");
+        assert_eq!(sha, "88659d3");
+        // A late merge on a card a person already saw closed drafts nothing.
+        assert_eq!(message_rows(&conn, &id).len(), drafts);
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM events WHERE item_id = ?1 AND kind = 'pr_merged'",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(detail, format!("{first} 88659d3"));
+        assert!(closed_pull_requests(&conn).unwrap().is_empty());
     }
 
     #[test]

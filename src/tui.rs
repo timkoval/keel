@@ -25,6 +25,7 @@ use crate::cli::daemon_json;
 use crate::config::Config;
 use crate::db::{Error, Result};
 use crate::md;
+use crate::orchestrator_bridge::BridgeReply;
 use crate::render::{self, RankFacts};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -292,6 +293,8 @@ struct App {
     chat_error: Option<String>,
     config: Option<Config>,
     pending_effect: Option<Effect>,
+    /// Who to tell what Keel did with `pending_effect`, when the chat proposed it.
+    pending_chat_reply: Option<ChatReply>,
     pending_rpc: usize,
 }
 
@@ -325,7 +328,8 @@ fn event_loop(
     loop {
         drain_rpc(app, worker);
         if let Some(effect) = app.pending_effect.take() {
-            if enqueue_effects(app, worker, vec![effect]) {
+            let reply = app.pending_chat_reply.take();
+            if enqueue_replying(app, worker, vec![effect], reply) {
                 return Ok(());
             }
         }
@@ -360,6 +364,17 @@ fn send_reload(app: &mut App, worker: &RpcWorker) {
 }
 
 fn enqueue_effects(app: &mut App, worker: &RpcWorker, effects: Vec<Effect>) -> bool {
+    enqueue_replying(app, worker, effects, None)
+}
+
+/// As `enqueue_effects`. `reply` hears Keel's answer to the first request, or
+/// what happened instead.
+fn enqueue_replying(
+    app: &mut App,
+    worker: &RpcWorker,
+    effects: Vec<Effect>,
+    mut reply: Option<ChatReply>,
+) -> bool {
     for effect in effects {
         if matches!(effect, Effect::Quit) {
             return true;
@@ -370,6 +385,9 @@ fn enqueue_effects(app: &mut App, worker: &RpcWorker, effects: Vec<Effect>) -> b
         }
         let Some(request) = effect_request(&effect) else {
             app.message = "bad id".into();
+            if let Some(reply) = reply.take() {
+                reply.answer(Err("bad id".into()));
+            }
             continue;
         };
         if matches!(effect, Effect::ShowCard { .. }) {
@@ -380,8 +398,12 @@ fn enqueue_effects(app: &mut App, worker: &RpcWorker, effects: Vec<Effect>) -> b
         worker.send(RpcCmd::Request {
             request,
             timeout: effect_timeout(&effect),
+            reply: reply.take(),
         });
         app.pending_rpc += 1;
+    }
+    if let Some(reply) = reply {
+        reply.answer(Ok(None));
     }
     false
 }
@@ -398,6 +420,7 @@ fn drain_rpc(app: &mut App, worker: &RpcWorker) {
                             worker.send(RpcCmd::Request {
                                 request: keel_wire::Request::Card { id },
                                 timeout: Duration::from_secs(5),
+                                reply: None,
                             });
                             app.pending_rpc += 1;
                         }
@@ -449,8 +472,9 @@ fn draw(frame: &mut Frame, app: &mut App) {
                     .collect(),
             );
             chat.poll();
-            if let Some((_, effect)) = chat.take_decision() {
+            if let Some((label, effect)) = chat.take_decision() {
                 app.pending_effect = Some(effect);
+                app.pending_chat_reply = chat.take_reply().map(|tx| ChatReply { label, tx });
             }
         }
         let area = frame.area();
@@ -1920,6 +1944,7 @@ impl App {
             chat_error: None,
             config: None,
             pending_effect: None,
+            pending_chat_reply: None,
             pending_rpc: 0,
         }
     }
@@ -3152,7 +3177,32 @@ enum RpcCmd {
     Request {
         request: keel_wire::Request,
         timeout: Duration,
+        reply: Option<ChatReply>,
     },
+}
+
+/// The chat caller of an accepted proposal, waiting for Keel's answer.
+struct ChatReply {
+    label: String,
+    tx: std::sync::mpsc::Sender<BridgeReply>,
+}
+
+impl ChatReply {
+    /// `Ok(Some(done))` is Keel's answer, `Ok(None)` a change with no request.
+    fn answer(self, result: std::result::Result<Option<&keel_wire::Response>, String>) {
+        let reply = match result {
+            Ok(Some(keel_wire::Response::Done { state, detail, .. })) => BridgeReply {
+                accepted: true,
+                detail: format!("{}; keel: {detail} (now {state})", self.label),
+            },
+            Ok(_) => BridgeReply { accepted: true, detail: self.label },
+            Err(err) => BridgeReply {
+                accepted: false,
+                detail: format!("you accepted, but keel refused: {err}"),
+            },
+        };
+        let _ = self.tx.send(reply);
+    }
 }
 
 enum RpcEvent {
@@ -3204,7 +3254,7 @@ impl RpcWorker {
                             }
                             let _ = event_tx.send(RpcEvent::Idle);
                         }
-                        RpcCmd::Request { request, timeout } => {
+                        RpcCmd::Request { request, timeout, reply } => {
                             let mut broken = false;
                             let result = match session.as_mut() {
                                 Some(live) => {
@@ -3216,14 +3266,20 @@ impl RpcWorker {
                             };
                             match result {
                                 Ok(response) => {
+                                    if let Some(reply) = reply {
+                                        reply.answer(Ok(Some(&response)));
+                                    }
                                     let _ = event_tx.send(RpcEvent::Frame(Ok(response)));
                                 }
                                 Err(err) => {
                                     if broken {
                                         session = None;
                                     }
-                                    let _ = event_tx
-                                        .send(RpcEvent::Frame(Err(one_line(&err.to_string()))));
+                                    let text = one_line(&err.to_string());
+                                    if let Some(reply) = reply {
+                                        reply.answer(Err(text.clone()));
+                                    }
+                                    let _ = event_tx.send(RpcEvent::Frame(Err(text)));
                                 }
                             }
                             let _ = event_tx.send(RpcEvent::Idle);
@@ -3493,6 +3549,26 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_reply_carries_what_keel_did() {
+        let answer = |result: std::result::Result<Option<&keel_wire::Response>, String>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            ChatReply { label: "accepted drop k_1".into(), tx }.answer(result);
+            rx.try_recv().unwrap()
+        };
+        let done = keel_wire::Response::Done {
+            id: "k_1".into(),
+            state: "dropped".into(),
+            detail: "dropped".into(),
+        };
+        let ok = answer(Ok(Some(&done)));
+        assert!(ok.accepted);
+        assert_eq!(ok.detail, "accepted drop k_1; keel: dropped (now dropped)");
+        let refused = answer(Err("terminal items cannot be dropped".into()));
+        assert!(!refused.accepted);
+        assert!(refused.detail.contains("keel refused: terminal items cannot be dropped"));
+    }
 
     fn item(id: &str, state: &str) -> Row {
         Row {

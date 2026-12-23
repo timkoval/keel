@@ -628,7 +628,7 @@ fn messages_html(card: &CardView) -> String {
 }
 
 fn drop_form(card: &CardView, error: Option<&str>) -> String {
-    if finished(&card.state) {
+    if !takes_comments(&card.state) {
         return String::new();
     }
     let Some(word) = card.drop_word.as_deref().filter(|word| !word.is_empty()) else {
@@ -733,7 +733,7 @@ fn filed_body(card: &CardView) -> String {
 }
 
 fn comment_form(card: &CardView) -> String {
-    if finished(&card.state) {
+    if !takes_comments(&card.state) {
         return String::new();
     }
     format!(
@@ -1189,6 +1189,12 @@ pub(crate) fn landed(state: &str) -> bool {
 /// No more work on the card: landed, dropped, or done.
 pub(crate) fn finished(state: &str) -> bool {
     landed(state) || state == "dropped" || state == "done"
+}
+
+/// A person can still comment on or drop the card. A closed pull request
+/// leaves the card on the board, so it stays open to both.
+pub(crate) fn takes_comments(state: &str) -> bool {
+    !finished(state) || state == "pr_closed"
 }
 
 /// One word for where the card is. Dropped has no stop. The exact state stays beside it.
@@ -1941,6 +1947,12 @@ mod tests {
         finished.state = "dropped".into();
         finished.drop_word = Some("drop".into());
         assert!(!card_page(&finished).contains("action=\"/i/k_abc/drop\""));
+        let mut closed = sample_card();
+        closed.state = "pr_closed".into();
+        closed.drop_word = Some("drop".into());
+        let closed = card_page(&closed);
+        assert!(closed.contains("action=\"/i/k_abc/drop\""));
+        assert!(closed.contains("action=\"/i/k_abc/note\""));
         assert!(html.contains("keep the &lt;wire&gt;"));
         assert!(html.contains("Leaf: herdr &lt;agent&gt; failed"));
         assert!(!html.contains("herdr <agent>"));
