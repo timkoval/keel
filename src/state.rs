@@ -1888,6 +1888,10 @@ pub fn one_click_candidates(conn: &Connection) -> Result<Vec<(String, String)>> 
         "SELECT id, plan_json FROM items
          WHERE kind = 'ops' AND state = 'awaiting_plan_review' AND one_click = 0
            AND claim_token IS NULL AND plan_json IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM open_points
+               WHERE open_points.item_id = items.id AND open_points.status = 'open'
+           )
          ORDER BY updated_at, id",
     )?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;

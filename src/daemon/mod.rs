@@ -3115,6 +3115,10 @@ fn sweep_one_click_plans(shared: &Arc<Shared>) {
         if !shared.config.one_click_envs.contains(&env) {
             continue;
         }
+        match state::plan_tools(&plan_json) {
+            Ok(tools) if !tools.is_empty() => {}
+            _ => continue,
+        }
         let approved = {
             let Ok(mut conn) = lock_db(&shared.db) else {
                 return;
@@ -3122,7 +3126,10 @@ fn sweep_one_click_plans(shared: &Arc<Shared>) {
             state::approve_one_click(&mut conn, &id, &env)
         };
         match approved {
-            Ok(()) => maybe_auto_prepare(shared, &id),
+            Ok(()) => {
+                let _ = publish_card(shared, &id);
+                maybe_auto_prepare(shared, &id);
+            }
             Err(err) => note_log(&shared.config.data_dir, &id, &format!("one click: {err}")),
         }
     }
@@ -3148,16 +3155,22 @@ fn sweep_one_click_send(shared: &Shared) {
     };
     for (message_id, item_id) in rows {
         match perform_send(shared, &message_id, None) {
-            Ok(_) => note_log(
-                &shared.config.data_dir,
-                &item_id,
-                &format!("one click: sent {message_id}"),
-            ),
-            Err(err) => note_log(
-                &shared.config.data_dir,
-                &item_id,
-                &format!("one click: send {message_id}: {err}"),
-            ),
+            Ok(_) => {
+                note_log(
+                    &shared.config.data_dir,
+                    &item_id,
+                    &format!("one click: sent {message_id}"),
+                );
+                let _ = publish_card(shared, &item_id);
+            }
+            Err(err) => {
+                note_log(
+                    &shared.config.data_dir,
+                    &item_id,
+                    &format!("one click: send {message_id}: {err}"),
+                );
+                let _ = publish_card(shared, &item_id);
+            }
         }
     }
 }
