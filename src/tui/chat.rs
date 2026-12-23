@@ -520,9 +520,9 @@ impl ChatState {
                 Key::Esc => {
                     self.strong_typing = false;
                     self.confirm_text.clear();
-                    self.status = "declined".into();
+                    self.status = "confirmation cancelled; press y again or n/Esc to decline".into();
                 }
-                Key::Submit => {
+                Key::Enter | Key::Submit => {
                     if self.confirm_text.trim() == "CONFIRM" {
                         if let Some(proposal) = self.proposal.as_ref() {
                             self.decision = Some((format!("accepted {}", proposal.label()), true));
@@ -530,7 +530,7 @@ impl ChatState {
                         self.strong_typing = false;
                         self.confirm_text.clear();
                     } else {
-                        self.status = "type CONFIRM exactly, then ctrl-s".into();
+                        self.status = "type CONFIRM exactly, then Enter or Ctrl-S".into();
                         self.confirm_text.clear();
                     }
                 }
@@ -555,7 +555,7 @@ impl ChatState {
                     self.strong_typing = true;
                     self.confirm_text.clear();
                     self.status = format!(
-                        "type CONFIRM, then ctrl-s to accept {}",
+                        "type CONFIRM, then Enter or Ctrl-S to accept {}",
                         clip(proposal.summary.as_str(), 60)
                     );
                 }
@@ -718,9 +718,9 @@ impl ChatState {
             }
             lines.push(Line::from(Span::styled(
                 if proposal.risk == "strong" {
-                    "typed confirmation is required; Esc declines"
+                    "press y, type CONFIRM, then Enter or Ctrl-S · n/Esc declines"
                 } else {
-                    "y accepts  Esc declines"
+                    "y accepts · n/Esc declines"
                 },
                 Style::default().fg(Color::DarkGray),
             )));
@@ -821,7 +821,8 @@ impl ChatState {
             Line::from("  ?       this help"),
             Line::from("  q       quit"),
             Line::from(""),
-            Line::from("Proposals: y accepts, n/Esc declines; strong actions need CONFIRM then ctrl-s."),
+            Line::from("Proposals: y accepts, n/Esc declines."),
+            Line::from("Strong actions: y, type CONFIRM, then Enter or Ctrl-S."),
             Line::from("Transcript and session live under <data_dir>/chat."),
         ];
         let width = area.width.min(68);
@@ -1064,6 +1065,43 @@ mod tests {
         app.on_key(Key::Submit);
         let (_, effect) = app.take_decision().unwrap();
         assert!(matches!(effect, Effect::Merge { id } if id == "k_1"));
+
+        let mut app = state();
+        app.proposal = Some(
+            proposal_from_bridge(&BridgeRequest {
+                tool: "propose_drop".into(),
+                args: serde_json::json!({ "id": "k_1", "word": "drop" }),
+                card: None,
+            })
+            .unwrap(),
+        );
+        assert!(!app.on_key(Key::Char('y')));
+        for ch in "CONFIRM".chars() {
+            app.on_key(Key::Char(ch));
+        }
+        app.on_key(Key::Enter);
+        let (_, effect) = app.take_decision().unwrap();
+        assert!(matches!(effect, Effect::Drop { id, word } if id == "k_1" && word == "drop"));
+
+        let mut app = state();
+        app.proposal = Some(
+            proposal_from_bridge(&BridgeRequest {
+                tool: "propose_merge".into(),
+                args: serde_json::json!({ "id": "k_1" }),
+                card: None,
+            })
+            .unwrap(),
+        );
+        app.on_key(Key::Char('y'));
+        assert!(!app.on_key(Key::Enter));
+        assert!(app.strong_typing);
+        assert!(app.confirm_text.is_empty());
+        assert!(app.decision.is_none());
+        assert!(app.proposal.is_some());
+        assert!(!app.on_key(Key::Esc));
+        assert!(!app.strong_typing);
+        assert!(app.proposal.is_some());
+        assert!(app.status.contains("confirmation cancelled"));
     }
 
     #[test]

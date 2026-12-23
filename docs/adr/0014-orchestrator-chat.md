@@ -28,7 +28,9 @@ views.
   socket; the TUI validates the target, shows a preview, and waits for a
   decision. Standard proposals confirm with `y`; strong proposals (`apply`,
   `drop`, `resolve PR`, `merge`, `send`, `discard`, calendar delete) require
-  typing `CONFIRM` then `Ctrl-S`. Accepted proposals emit existing
+  typing `CONFIRM` then `Enter` or `Ctrl-S`. A `drop` proposal already
+  carries the exact drop word; the operator's typed TUI confirmation is still
+  `CONFIRM`. Accepted proposals emit existing
   `keel_wire::Request` effects over the TUI session, so the daemon guards,
   events, and audit log remain authoritative. Declined or closed proposals
   send nothing.
