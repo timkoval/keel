@@ -5,6 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 
 mod worker;
 
@@ -295,6 +296,8 @@ pub(crate) struct ChatState {
     help_scroll: u16,
     scroll: u16,
     pending: Option<PendingBridge>,
+    /// An accepted proposal's caller, answered once Keel has run it.
+    awaiting: Option<Sender<BridgeReply>>,
     queued: VecDeque<PendingBridge>,
     proposal: Option<ChatProposal>,
     decision: Option<(String, bool)>,
@@ -332,6 +335,7 @@ impl ChatState {
             help_scroll: 0,
             scroll: 0,
             pending: None,
+            awaiting: None,
             queued: VecDeque::new(),
             proposal: None,
             decision: None,
@@ -400,10 +404,20 @@ impl ChatState {
         self.proposal = None;
         let proposal = proposal.clone();
         if let Some(pending) = self.pending.take() {
-            let _ = pending.reply.send(BridgeReply { accepted, detail });
+            if accepted {
+                self.awaiting = Some(pending.reply);
+            } else {
+                let _ = pending.reply.send(BridgeReply { accepted, detail: detail.clone() });
+            }
         }
         self.next_proposal();
-        accepted.then(|| (String::new(), proposal_effect(&proposal.kind)))
+        accepted.then(|| (detail, proposal_effect(&proposal.kind)))
+    }
+
+    /// The caller of the proposal `take_decision` just accepted. The TUI answers
+    /// it with what Keel did, so a refused change does not read as done.
+    pub(crate) fn take_reply(&mut self) -> Option<Sender<BridgeReply>> {
+        self.awaiting.take()
     }
 
     pub(crate) fn poll(&mut self) {
@@ -948,6 +962,7 @@ mod tests {
             help_scroll: 0,
             scroll: 0,
             pending: None,
+            awaiting: None,
             queued: VecDeque::new(),
             proposal: None,
             decision: None,
@@ -1003,6 +1018,35 @@ mod tests {
                 .iter()
                 .any(|span| span.content.contains("error: Not logged in"))
         }));
+    }
+
+    #[test]
+    fn an_accepted_proposal_answers_its_caller_only_after_keel_does() {
+        let request = BridgeRequest {
+            tool: "propose_note".into(),
+            args: serde_json::json!({ "id": "k_1", "text": "note" }),
+            card: None,
+        };
+        let mut app = state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.proposal = Some(proposal_from_bridge(&request).unwrap());
+        app.pending = Some(PendingBridge { request: request.clone(), reply: tx });
+        app.on_key(Key::Char('y'));
+        let (label, _) = app.take_decision().unwrap();
+        assert!(label.starts_with("accepted"), "{label}");
+        assert!(rx.try_recv().is_err(), "answered before keel ran it");
+        let reply = app.take_reply().expect("the caller waits");
+        reply.send(BridgeReply { accepted: false, detail: "refused".into() }).unwrap();
+        assert!(!rx.try_recv().unwrap().accepted);
+
+        let mut app = state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.proposal = Some(proposal_from_bridge(&request).unwrap());
+        app.pending = Some(PendingBridge { request, reply: tx });
+        app.on_key(Key::Char('n'));
+        assert!(app.take_decision().is_none());
+        assert!(app.take_reply().is_none());
+        assert_eq!(rx.try_recv().unwrap().detail, "declined");
     }
 
     #[test]

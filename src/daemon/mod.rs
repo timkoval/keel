@@ -31,7 +31,7 @@ use crate::render::{
     self, BoardItemView, BoardJobView, BoardView, CardView, DiscussionTurn, PlanJobView,
     PlanSection, PlanView, PointView, QueueLink, QueueView, ReviewView,
 };
-use crate::state::{self, RawIntake};
+use crate::state::{self, PrRemote, RawIntake};
 
 mod admin;
 use admin::admin_response;
@@ -1845,7 +1845,7 @@ fn card_snap(
         ops_note: card.ops_note.clone(),
         needs: needs_wire(&card.needs),
         repo_open: repo_form_open(card),
-        comment_open: !render::finished(&card.state),
+        comment_open: render::takes_comments(&card.state),
     }
 }
 
@@ -4361,21 +4361,49 @@ fn sweep_pr_remote(shared: &Arc<Shared>) {
             }
         }
     };
-    for (url, repo) in rows {
-        let remote = match crate::git::pr_remote(Path::new(&repo), &url) {
-            Ok(remote) => remote,
-            Err(err) => {
-                eprintln!("keel: pull request state {url}: {err}");
-                continue;
+    let closed = {
+        let Ok(conn) = lock_db(&shared.db) else {
+            return;
+        };
+        state::closed_pull_requests(&conn).unwrap_or_else(|err| {
+            eprintln!("keel: pull request state: {err}");
+            Vec::new()
+        })
+    };
+    let rows = rows
+        .into_iter()
+        .map(|row| (row, false))
+        .chain(closed.into_iter().map(|row| (row, true)));
+    for ((url, repo), known_closed) in rows {
+        let remote = if known_closed {
+            PrRemote::Closed
+        } else {
+            match crate::git::pr_remote(Path::new(&repo), &url) {
+                Ok(remote) => remote,
+                Err(err) => {
+                    eprintln!("keel: pull request state {url}: {err}");
+                    continue;
+                }
             }
         };
-        let changed = {
+        // A card can raise a second pull request from the same branch. When the
+        // current one is closed, an earlier one that merged still landed the work.
+        let (via, remote) = match remote {
+            PrRemote::Closed => match earlier_merge(shared, &repo, &url) {
+                Some(found) => found,
+                None if known_closed => continue,
+                None => (url.clone(), PrRemote::Closed),
+            },
+            other => (url.clone(), other),
+        };
+        // Release the db before publishing: publish_card locks it again.
+        let recorded = {
             let Ok(mut conn) = lock_db(&shared.db) else {
                 return;
             };
-            state::record_pr_remote(&mut conn, &url, &remote)
+            state::record_pr_remote_via(&mut conn, &url, &via, &remote)
         };
-        match changed {
+        match recorded {
             Ok(ids) => {
                 for id in ids {
                     note_log(
@@ -4389,6 +4417,24 @@ fn sweep_pr_remote(shared: &Arc<Shared>) {
             Err(err) => eprintln!("keel: pull request state {url}: {err}"),
         }
     }
+}
+
+/// The newest earlier pull request of the cards on `url` that GitHub merged.
+fn earlier_merge(shared: &Shared, repo: &str, url: &str) -> Option<(String, PrRemote)> {
+    let earlier = {
+        let conn = lock_db(&shared.db).ok()?;
+        state::earlier_pull_requests(&conn, url).ok()?
+    };
+    earlier.into_iter().find_map(|via| {
+        match crate::git::pr_remote(Path::new(repo), &via) {
+            Ok(remote @ PrRemote::Merged { .. }) => Some((via, remote)),
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("keel: pull request state {via}: {err}");
+                None
+            }
+        }
+    })
 }
 
 fn note_pr_result(shared: &Shared, row: &FeatureBranch, result: Result<String>) {
