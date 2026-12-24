@@ -2703,6 +2703,71 @@ fn fix_sends_an_approved_review_back_to_the_implementer() {
 }
 
 #[test]
+fn a_refused_plan_shows_its_reason_on_the_card_until_the_next_claim() {
+    let mut conn = crate::db::open_in_memory().unwrap();
+    let raw = RawIntake {
+        source: "teams".into(),
+        external_id: None,
+        title: "Check the logs".into(),
+        body: "body".into(),
+        repo: None,
+        target_branch: None,
+        kind: "code".into(),
+        drop_reason: None,
+        link: None,
+        adapter: None,
+        reply_target: None,
+        project: None,
+    };
+    let id = state::create_item(&mut conn, raw).unwrap();
+    let spec = || state::ClaimSpec::daemon("claude:plan", state::Role::Plan);
+    let db = Mutex::new(conn);
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    state::claim_item(&mut db.lock().unwrap(), &id, spec()).unwrap();
+    let error = abandon_failed_spawn(
+        &db,
+        Target::Item,
+        &id,
+        &root,
+        &root,
+        proc::SpawnFailure {
+            error: Error::Invalid("plan repo and branch are set together".into()),
+            group_live: false,
+        },
+    );
+    assert!(error.to_string().contains("set together"));
+
+    let mut conn = db.lock().unwrap();
+    let (actor, to_state, detail): (String, String, String) = conn
+        .query_row(
+            "SELECT actor, to_state, detail FROM events
+             WHERE item_id = ?1 AND kind = 'release'",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(actor, "daemon");
+    assert_eq!(to_state, "inbox");
+    assert!(detail.starts_with(state::FAILED_RUN), "{detail}");
+    let failures = load_card_failures(&conn, &id).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, "Plan");
+    assert!(failures[0].1.contains("set together"), "{failures:?}");
+
+    // A note keeps the reason. A failed run is not a restart.
+    state::note(&mut conn, &id, "look at the logs first").unwrap();
+    assert_eq!(load_card_failures(&conn, &id).unwrap().len(), 1);
+    assert!(!pending_restart(&conn, &id, "planning", "plan").unwrap());
+
+    state::claim_item(&mut conn, &id, spec()).unwrap();
+    assert!(load_card_failures(&conn, &id).unwrap().is_empty());
+    // A person stopping the run is not a failure.
+    state::release_item(&mut conn, &id, state::Release::human()).unwrap();
+    assert!(load_card_failures(&conn, &id).unwrap().is_empty());
+}
+
+#[test]
 fn show_keeps_the_last_ten_events_newest_first() {
     let _rm = Rm(scratch_dir());
     let cfg = isolated(&_rm.0, free_port());

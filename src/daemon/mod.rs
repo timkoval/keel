@@ -5872,7 +5872,8 @@ pub(crate) fn abandon_failed_spawn(
     failure: proc::SpawnFailure,
 ) -> Error {
     if !failure.group_live {
-        let _ = claim::release_at(db, target, id, state::Release::human(), data_dir, work_root);
+        let release = state::Release::failed(&failure.error.to_string());
+        let _ = claim::release_at(db, target, id, release, data_dir, work_root);
     }
     failure.error
 }
@@ -6806,7 +6807,7 @@ fn abandon_worker(shared: &Shared, launch: &WorkerLaunch, reason: &str) -> Resul
         &shared.db,
         launch.target,
         &launch.id,
-        state::Release::human(),
+        state::Release::failed(&logged),
         &shared.config.data_dir,
         &shared.config.work_root,
     )?;
@@ -7414,6 +7415,7 @@ fn load_card_failures(conn: &Connection, item_id: &str) -> Result<Vec<(String, S
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     let mut failures = Vec::new();
+    failures.extend(item_failure(conn, item_id)?);
     for row in rows {
         let (id, title) = row?;
         if let Some(reason) = job_failure(conn, &id)? {
@@ -7421,6 +7423,44 @@ fn load_card_failures(conn: &Connection, item_id: &str) -> Result<Vec<(String, S
         }
     }
     Ok(failures)
+}
+
+/// The step and reason of a failed plan, revise, or ops run, until the card is
+/// claimed again or moves on.
+fn item_failure(conn: &Connection, item_id: &str) -> Result<Option<(String, String)>> {
+    let row = conn
+        .query_row(
+            "SELECT kind, from_state, detail FROM events
+             WHERE item_id = ?1 AND job_id IS NULL
+               AND (kind IN ('release', 'expire', 'claim') OR from_state <> to_state)
+             ORDER BY at DESC, id DESC LIMIT 1",
+            params![item_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((kind, from_state, detail)) = row else {
+        return Ok(None);
+    };
+    if kind != "release" {
+        return Ok(None);
+    }
+    let step = match from_state.as_deref() {
+        Some("planning") => "Plan",
+        Some("revising") => "Revise",
+        Some("preparing") => "Prepare",
+        Some("applying") => "Apply",
+        _ => "Run",
+    };
+    Ok(detail
+        .as_deref()
+        .and_then(|detail| detail.strip_prefix(state::FAILED_RUN))
+        .map(|reason| (step.to_string(), reason.to_string())))
 }
 
 /// The handoff error, when that failure is still the latest thing that happened.

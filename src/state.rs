@@ -205,6 +205,8 @@ pub enum ReleaseCause {
     /// The daemon restarted, or the lease expired with no process id.
     /// This is not a failed plan. Auto-plan may start the same step again.
     Restart,
+    /// The worker ended without a usable result, or its result was refused.
+    Failed,
 }
 
 /// One release or expiry. The pid fact, the optional MCP token, and the row
@@ -222,6 +224,8 @@ pub struct Release {
     /// When set, the expiry UPDATE matches these columns in the same transaction.
     /// A row that moved after the reaper decided is left leased.
     pub stamp: Option<LeaseStamp>,
+    /// Why a `Failed` run ended. Stored on the event and shown on the card.
+    pub reason: Option<String>,
 }
 
 impl Release {
@@ -232,6 +236,15 @@ impl Release {
             claim_token: None,
             pid_gone: false,
             stamp: None,
+            reason: None,
+        }
+    }
+
+    pub fn failed(reason: &str) -> Self {
+        Self {
+            cause: ReleaseCause::Failed,
+            reason: Some(reason.to_string()),
+            ..Self::human()
         }
     }
 
@@ -242,6 +255,7 @@ impl Release {
             claim_token: None,
             pid_gone,
             stamp: None,
+            reason: None,
         }
     }
 
@@ -252,6 +266,7 @@ impl Release {
             claim_token: None,
             pid_gone: false,
             stamp: None,
+            reason: None,
         }
     }
 }
@@ -1063,7 +1078,7 @@ pub fn release_item(conn: &mut Connection, item_id: &str, release: Release) -> R
             kind,
             Some(item.state.as_str()),
             Some(next.as_str()),
-            release_detail(&release),
+            release_detail(&release).as_deref(),
         )?;
         Ok(())
     })
@@ -1107,7 +1122,7 @@ pub fn release_job(conn: &mut Connection, job_id: &str, release: Release) -> Res
             kind,
             Some(job.state.as_str()),
             Some(next.as_str()),
-            release_detail(&release),
+            release_detail(&release).as_deref(),
         )?;
         Ok(())
     })
@@ -1625,7 +1640,9 @@ pub fn set_item_repo(conn: &mut Connection, item_id: &str, repo: &str, branch: &
     })
 }
 
-/// A plan names a checkout only to fill a blank. An existing repo or branch stays.
+/// A plan names a checkout only to fill a blank. An existing repo or branch stays,
+/// and what the plan says about it is not checked: a bad value there must not
+/// throw away a finished plan.
 fn checkout_from_plan(
     item: &Item,
     plan: &PlanDocument,
@@ -1634,6 +1651,11 @@ fn checkout_from_plan(
     let mut branch = item.target_branch.clone().filter(|name| !name.is_empty());
     if item.kind == "ops" {
         return Ok((repo, branch));
+    }
+    if repo.is_none() && branch.is_none() && plan.repo.is_some() != plan.branch.is_some() {
+        return Err(Error::Invalid(
+            "plan repo and branch are set together".into(),
+        ));
     }
     if repo.is_none() {
         if let Some(path) = &plan.repo {
@@ -4832,15 +4854,6 @@ pub fn validate_plan_json(document: &str) -> Result<PlanDocument> {
     };
     let repo = optional_plan_str(object, "repo")?;
     let branch = optional_plan_str(object, "branch")?;
-    if repo.is_some() != branch.is_some() {
-        return Err(Error::Invalid(
-            "plan repo and branch are set together".into(),
-        ));
-    }
-    let repo = match repo {
-        Some(path) => Some(checked_repo(&path)?),
-        None => None,
-    };
     let mut resolved_point_ids = Vec::new();
     if let Some(ids) = object.get("resolved_point_ids") {
         let list = ids
@@ -5266,11 +5279,16 @@ struct HeldLease {
     pid: Option<i64>,
 }
 
-fn release_detail(release: &Release) -> Option<&'static str> {
-    if release.cause == ReleaseCause::Restart {
-        Some("restart")
-    } else {
-        None
+/// Starts the detail of a release that closed a failed run. It keeps any reason
+/// apart from the exact `restart` that auto-start looks for.
+pub const FAILED_RUN: &str = "failed: ";
+
+fn release_detail(release: &Release) -> Option<String> {
+    match release.cause {
+        ReleaseCause::Restart => Some("restart".into()),
+        ReleaseCause::Failed => failure_detail(release.reason.as_deref(), false)
+            .map(|reason| format!("{FAILED_RUN}{reason}")),
+        ReleaseCause::Human | ReleaseCause::Expiry => None,
     }
 }
 
@@ -5324,6 +5342,13 @@ fn authorize_release(
                 ));
             }
             Ok((HUMAN, "release"))
+        }
+        // Only the daemon builds this, for a run it started itself.
+        ReleaseCause::Failed => {
+            if held.external {
+                return Err(conflict(state, "an external claim is not a failed run"));
+            }
+            Ok((DAEMON, "release"))
         }
         ReleaseCause::Restart => {
             if held.pid.is_some() {
@@ -6896,13 +6921,6 @@ mod tests {
         let err = validate_plan_json(r#"{"jobs":[{"title":"t","subjobs":{}}]}"#).unwrap_err();
         assert!(matches!(err, Error::Invalid(_)));
         assert!(validate_plan_json(&"x".repeat(DOC_MAX + 1)).is_err());
-        let err = validate_plan_json(r#"{"summary":"s","repo":"/tmp/repo"}"#).unwrap_err();
-        match err {
-            Error::Invalid(message) => {
-                assert!(message.contains("set together"), "{message}");
-            }
-            other => panic!("expected invalid, got {other:?}"),
-        }
         let root = std::env::temp_dir().join(format!(
             "keel-plan-check-{}-{}",
             std::process::id(),
@@ -6920,11 +6938,12 @@ mod tests {
         .unwrap();
         assert_eq!(doc.repo.as_deref(), Some(checkout_text));
         assert_eq!(doc.branch.as_deref(), Some("feat/x"));
-        let slug = validate_plan_json(
-            r#"{"summary":"s","repo":"owner/name","branch":"main","jobs":[]}"#,
-        )
-        .unwrap_err();
-        assert!(slug.to_string().contains("not a git checkout"), "{slug}");
+        // The values are checked against the card, which may not need them.
+        let slug =
+            validate_plan_json(r#"{"summary":"s","repo":"owner/name","branch":"","jobs":[]}"#)
+                .unwrap();
+        assert_eq!(slug.repo.as_deref(), Some("owner/name"));
+        assert!(slug.branch.is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6988,6 +7007,34 @@ mod tests {
         assert_eq!(stored_repo, "/tmp/repo");
         assert_eq!(stored_branch, "main");
 
+        // The card has its own checkout, so a slug or half a pair costs nothing.
+        for ignored in [
+            r#"{"summary":"s","repo":"owner/name","branch":"","jobs":[]}"#,
+            r#"{"summary":"s","repo":"owner/name","branch":"main","jobs":[]}"#,
+            r#"{"summary":"s","repo":"","branch":"bad..name","jobs":[]}"#,
+        ] {
+            let kept = item(&mut conn);
+            let claim =
+                claim_item(&mut conn, &kept, ClaimSpec::daemon("grok:plan", Role::Plan)).unwrap();
+            submit_plan(
+                &mut conn,
+                &kept,
+                &claim.token,
+                ignored,
+                DetachedWorktree::unchanged(),
+            )
+            .unwrap();
+            let stored: (String, String) = conn
+                .query_row(
+                    "SELECT repo, target_branch FROM items WHERE id = ?1",
+                    params![kept],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored, ("/tmp/repo".to_string(), "main".to_string()));
+            assert_eq!(item_state(&mut conn, &kept), "awaiting_plan_review");
+        }
+
         let mut ops = intake(false);
         ops.kind = "ops".into();
         let ops_id = create_item(&mut conn, ops).unwrap();
@@ -7032,6 +7079,16 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("not a git checkout"), "{err}");
         assert_eq!(item_state(&mut conn, &blank), "planning");
+        let half = format!(r#"{{"summary":"half","repo":"{repo_text}","branch":"","jobs":[]}}"#);
+        let err = submit_plan(
+            &mut conn,
+            &blank,
+            &claim.token,
+            &half,
+            DetachedWorktree::unchanged(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("set together"), "{err}");
 
         set_item_repo(&mut conn, &blank, repo_text, "feat/from-card").unwrap();
         let (stored_repo, stored_branch): (String, String) = conn

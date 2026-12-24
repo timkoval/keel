@@ -298,6 +298,8 @@ A prepare or apply result may carry `needs: [{label, command, check}]`. While th
 
 `keel release ID` drops a claim you no longer want. A plan or revise worktree is removed. An implement worktree stays, so the next implement run reuses it.
 
+When a plan, revise, prepare, or apply run ends without a usable result, the daemon releases the claim itself. The event is `daemon release` with `failed: <reason>`, and the card shows the reason under `failed` until the next claim. A plan that names a `repo` or `branch` for a card that already has both is not refused: the card keeps its own.
+
 ## Where the commits land
 
 One card has one feature branch: the `--branch` passed to `keel add`. If that branch is not in the repo yet, plan creates it at `main` (or `master`, or `HEAD`) and leaves your checkout where it is. Every job on that card lands there. Another card lands on its own feature branch, unless you filed it onto this same branch.

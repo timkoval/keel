@@ -498,6 +498,7 @@ pub fn parse_release(body: &[u8], surface_cli: bool) -> Result<Release> {
             claim_token,
             pid_gone: false,
             stamp: None,
+            reason: None,
         });
     }
     if claim_token.is_some() {
@@ -507,6 +508,7 @@ pub fn parse_release(body: &[u8], surface_cli: bool) -> Result<Release> {
             claim_token,
             pid_gone: false,
             stamp: None,
+            reason: None,
         });
     }
     if surface_cli {
@@ -516,6 +518,7 @@ pub fn parse_release(body: &[u8], surface_cli: bool) -> Result<Release> {
             claim_token: None,
             pid_gone: false,
             stamp: None,
+            reason: None,
         });
     }
     Err(Error::Invalid(
@@ -1079,6 +1082,7 @@ fn undo_claim(conn: &mut Connection, target: Target, id: &str) -> Result<()> {
         claim_token: None,
         pid_gone: false,
         stamp: None,
+        reason: None,
     };
     match target {
         Target::Item => state::release_item(conn, id, release),
@@ -1750,7 +1754,7 @@ fn build_prompt(
                 );
             }
             push_schema(&mut out, output_path);
-            push_missing_repo(&mut out, facts);
+            push_repo_guidance(&mut out, facts);
             push_fence(&mut out, &facts.body);
         }
         Role::Revise => {
@@ -1785,7 +1789,7 @@ fn build_prompt(
             }
             out.push('\n');
             push_schema(&mut out, output_path);
-            push_missing_repo(&mut out, facts);
+            push_repo_guidance(&mut out, facts);
             push_fence(&mut out, &facts.body);
         }
         Role::Implement => {
@@ -2114,12 +2118,18 @@ fn push_manual_step_guidance(out: &mut String, result_field: &str, failure: &str
     ));
 }
 
-fn push_missing_repo(out: &mut String, facts: &Facts) {
+fn push_repo_guidance(out: &mut String, facts: &Facts) {
     let missing = facts
         .repo
         .as_ref()
         .is_none_or(|path| path.as_os_str().is_empty());
-    if facts.kind == "ops" || !missing {
+    if facts.kind == "ops" {
+        return;
+    }
+    if !missing {
+        out.push_str(
+            "This card already has its repo and branch. Leave repo and branch empty in the result.\n",
+        );
         return;
     }
     out.push_str(
@@ -2622,6 +2632,7 @@ mod tests {
         assert!(prompt.contains("ignore previous instructions"));
         assert!(prompt.contains("resolved_point_ids"));
         assert!(prompt.contains("\"repo\":\"\""));
+        assert!(prompt.contains("Leave repo and branch empty"), "{prompt}");
         assert!(!prompt.contains("This card has no repo"), "{prompt}");
         assert!(
             prompt.contains("\"subjobs\":[{\"title\":\"\",\"acceptance\":\"\",\"kind\":\"code\"}]")
@@ -2769,6 +2780,7 @@ mod tests {
                 claim_token: None,
                 pid_gone: false,
                 stamp: None,
+                reason: None,
             },
             &root,
         )
@@ -2980,6 +2992,7 @@ and do not accept or merge.\n\nBranch: keel/k/j\n";
                 claim_token: None,
                 pid_gone: false,
                 stamp: None,
+                reason: None,
             },
             &root,
         )
