@@ -141,6 +141,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("approve") => approve_cmd(config, &args[1..]),
         Some("drop") => drop_cmd(config, &args[1..]),
         Some("reopen") => reopen_cmd(config, &args[1..]),
+        Some("plan") => plan_cmd(config, &args[1..]),
         Some("accept") => accept_cmd(config, &args[1..]),
         Some("reject") => reject_cmd(config, &args[1..]),
         Some("retry") => retry_cmd(config, &args[1..]),
@@ -215,6 +216,7 @@ usage:
   keel approve ID --base SHA
   keel drop ID [--force]
   keel reopen ID
+  keel plan ID
   keel accept ID
   keel reject ID TEXT
   keel retry ID
@@ -2202,6 +2204,22 @@ fn reopen_cmd(config: &Config, args: &[String]) -> Result<()> {
         "{} {}",
         reopened["id"].as_str().unwrap_or(""),
         reopened["state"].as_str().unwrap_or("")
+    );
+    Ok(())
+}
+
+/// The daemon starts planning an inbox card with the card's worker, the same
+/// run auto plan starts. `keel run ID --role plan` runs it here instead.
+fn plan_cmd(config: &Config, args: &[String]) -> Result<()> {
+    if args.len() != 1 {
+        return Err(Error::Invalid("usage: keel plan ID".into()));
+    }
+    let path = item_action_path(config, &args[0], "plan")?;
+    let started = daemon_json(config, "POST", &path, Some(b"{}".to_vec()))?;
+    println!(
+        "{} {}",
+        started["id"].as_str().unwrap_or(""),
+        started["state"].as_str().unwrap_or("")
     );
     Ok(())
 }

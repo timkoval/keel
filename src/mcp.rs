@@ -60,6 +60,7 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "propose_calendar_delete",
     "propose_calendar_link",
     "propose_calendar_unlink",
+    "propose_plan",
     "propose_retry_needs",
 ];
 
@@ -87,6 +88,7 @@ const PROPOSAL_TOOLS: &[&str] = &[
     "propose_calendar_delete",
     "propose_calendar_link",
     "propose_calendar_unlink",
+    "propose_plan",
     "propose_retry_needs",
 ];
 
@@ -703,6 +705,15 @@ fn orchestrator_tool_defs(config: &Config) -> Vec<Value> {
                     "item_id": { "type": "string" }
                 },
                 "required": ["entry_id", "item_id"]
+            }),
+        ),
+        tool(
+            "propose_plan",
+            "Propose starting planning on an inbox card that is not being planned (for example after a stopped plan run). The operator must confirm in the TUI; Keel then starts the card's planning worker.",
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
             }),
         ),
         tool(

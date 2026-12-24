@@ -250,6 +250,8 @@ pub(crate) enum Effect {
     CalendarUnlink { entry_id: String, item_id: String },
     RetryNeeds { id: String },
     ShowCard { id: String },
+    /// Start planning an inbox card. Admin route, so the wire stays v7.
+    Plan { id: String },
 }
 
 struct BoardCache {
@@ -381,6 +383,18 @@ fn enqueue_replying(
         }
         if matches!(effect, Effect::Refresh) {
             send_reload(app, worker);
+            continue;
+        }
+        if let Effect::Plan { id } = &effect {
+            if !render::safe_id(id) {
+                app.message = "bad id".into();
+                if let Some(reply) = reply.take() {
+                    reply.answer(Err("bad id".into()));
+                }
+                continue;
+            }
+            worker.send(RpcCmd::Plan { id: id.clone(), reply: reply.take() });
+            app.pending_rpc += 1;
             continue;
         }
         let Some(request) = effect_request(&effect) else {
@@ -1642,6 +1656,7 @@ card
   c       new message, when the card has a recipient
   C       resolve a pull-request conflict (asks first; this can push)
   R       retry a waiting needs step (asks first)
+  S       start planning an inbox card (asks first)
   p P     older plan / current plan
   space   toggle a question option
   ctrl-s  send the answer, or the text you are typing
@@ -2194,6 +2209,7 @@ impl App {
             Key::Char('c') => self.begin_compose(),
             Key::Char('C') => self.resolve_pr(),
             Key::Char('R') => self.retry_needs(),
+            Key::Char('S') => self.start_plan(),
             Key::Char('p') => self.older_plan(),
             Key::Char('P') => self.current_plan(),
             Key::Char(' ') => self.toggle_option(),
@@ -2802,6 +2818,22 @@ impl App {
         vec![]
     }
 
+    fn start_plan(&mut self) -> Vec<Effect> {
+        let Some(card) = self.card.as_ref() else {
+            return vec![];
+        };
+        if card.state != "inbox" {
+            self.message = "planning starts only from inbox".into();
+            return vec![];
+        }
+        let id = card.id.clone();
+        self.begin_confirm(
+            "start planning with the card's worker. y confirms, esc cancels",
+            Effect::Plan { id },
+        );
+        vec![]
+    }
+
     fn older_plan(&mut self) -> Vec<Effect> {
         if self.section != Section::Plan {
             return vec![];
@@ -3195,6 +3227,8 @@ enum RpcCmd {
         timeout: Duration,
         reply: Option<ChatReply>,
     },
+    /// `POST /v1/items/<id>/plan` on the admin surface, answered as `Done`.
+    Plan { id: String, reply: Option<ChatReply> },
 }
 
 /// The chat caller of an accepted proposal, waiting for Keel's answer.
@@ -3270,6 +3304,24 @@ impl RpcWorker {
                             }
                             let _ = event_tx.send(RpcEvent::Idle);
                         }
+                        RpcCmd::Plan { id, reply } => {
+                            let result = start_plan(&config, &id).map_err(|err| one_line(&err.to_string()));
+                            match result {
+                                Ok(response) => {
+                                    if let Some(reply) = reply {
+                                        reply.answer(Ok(Some(&response)));
+                                    }
+                                    let _ = event_tx.send(RpcEvent::Frame(Ok(response)));
+                                }
+                                Err(text) => {
+                                    if let Some(reply) = reply {
+                                        reply.answer(Err(text.clone()));
+                                    }
+                                    let _ = event_tx.send(RpcEvent::Frame(Err(text)));
+                                }
+                            }
+                            let _ = event_tx.send(RpcEvent::Idle);
+                        }
                         RpcCmd::Request { request, timeout, reply } => {
                             let mut broken = false;
                             let result = match session.as_mut() {
@@ -3313,6 +3365,22 @@ impl RpcWorker {
     fn send(&self, command: RpcCmd) {
         let _ = self.commands.send(command);
     }
+}
+
+/// The plan claim makes the worktree before it answers, so it gets longer than a frame.
+fn start_plan(config: &Config, id: &str) -> Result<keel_wire::Response> {
+    let started = crate::cli::daemon_json_timeout(
+        config,
+        "POST",
+        &format!("/v1/items/{id}/plan"),
+        Some(b"{}".to_vec()),
+        Duration::from_secs(30),
+    )?;
+    Ok(keel_wire::Response::Done {
+        id: started["id"].as_str().unwrap_or(id).to_string(),
+        state: started["state"].as_str().unwrap_or("").to_string(),
+        detail: started["detail"].as_str().unwrap_or("plan").to_string(),
+    })
 }
 
 fn reload_requests(session: &mut Session) -> Result<Vec<keel_wire::Response>> {
@@ -4173,6 +4241,21 @@ mod tests {
             app.on_key(Key::Char('y')),
             vec![Effect::RetryNeeds { id: "k_needs".into() }]
         );
+    }
+
+    #[test]
+    fn plan_key_confirms_on_an_inbox_card_only() {
+        let mut app = app(vec![item("k_in", "inbox")]);
+        app.focus = Focus::Card;
+        app.card = Some(sample_card("k_in", "inbox"));
+        assert!(app.on_key(Key::Char('S')).is_empty());
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        assert_eq!(app.on_key(Key::Char('y')), vec![Effect::Plan { id: "k_in".into() }]);
+
+        app.card = Some(sample_card("k_in", "planning"));
+        assert!(app.on_key(Key::Char('S')).is_empty());
+        assert!(!matches!(app.mode, Mode::Confirm { .. }));
+        assert_eq!(app.message, "planning starts only from inbox");
     }
 
     #[test]

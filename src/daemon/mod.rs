@@ -1192,6 +1192,7 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "ask"
             | "message"
             | "retry-needs"
+            | "plan"
     ) {
         return None;
     }
@@ -1369,6 +1370,7 @@ fn mutate_response(
         "reopen" => item_action(target, action, || reopen_response(shared, id, surface_cli)),
         "message" => item_action(target, action, || message_create_response(shared, id, req)),
         "retry-needs" => item_action(target, action, || retry_needs_response(shared, id, surface_cli)),
+        "plan" => item_action(target, action, || start_plan_response(shared, id, surface_cli)),
         _ => missing(action),
     }
 }
@@ -1678,6 +1680,67 @@ fn act_retry_needs(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
         state: state_name.clone(),
         detail: format!("retry needs {state_name}"),
     })
+}
+
+/// A person starts planning on an inbox card. Auto plan does not start a card
+/// again once a plan claim ran; this is the way back from the TUI and chat.
+fn act_plan(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
+    {
+        let conn = lock_db(&shared.db)?;
+        plan_ready(&conn, id)?;
+    }
+    if ticket_is_busy(shared, Target::Item, id) {
+        return Err(Error::Conflict {
+            state: "inbox".into(),
+            message: "a run is still live on this card".into(),
+        });
+    }
+    try_start_auto(shared, Target::Item, id, state::Role::Plan)?;
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("plan {state_name}"),
+    })
+}
+
+/// Inbox, unclaimed, and filed. A board card still being filed has no repo yet.
+fn plan_ready(conn: &Connection, id: &str) -> Result<()> {
+    let (state_name, claimed, filed) = conn
+        .query_row(
+            "SELECT state, claim_token IS NOT NULL, filed FROM items WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(id.to_string()))?;
+    let refuse = |message: &str| Error::Conflict { state: state_name.clone(), message: message.into() };
+    if state_name != "inbox" {
+        return Err(refuse("plan starts only from inbox"));
+    }
+    if claimed {
+        return Err(refuse("the card is already claimed"));
+    }
+    if filed != 1 {
+        return Err(refuse("the card is not filed yet; set the repo first"));
+    }
+    Ok(())
+}
+
+fn start_plan_response(shared: &Arc<Shared>, id: &str, surface_cli: bool) -> Response {
+    if let Err(err) = require_cli(surface_cli) {
+        return fail(err);
+    }
+    match act_plan(shared, id) {
+        Ok(done) => Response::json(
+            200,
+            json!({"id": done.id, "state": done.state, "detail": done.detail}),
+        ),
+        Err(err) => fail(err),
+    }
 }
 
 fn act_reopen(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {
@@ -4803,32 +4866,24 @@ fn later_at(left: Option<String>, right: Option<String>) -> Option<String> {
 }
 
 fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role) {
-    let adapter = {
-        let Ok(conn) = lock_db(&shared.db) else {
-            return;
-        };
-        state::worker_adapter(&conn, target == Target::Job, id)
-    };
-    let adapter = match adapter {
-        Ok(card) => shared
-            .config
-            .action_adapter(&card, role.as_str())
-            .to_string(),
-        Err(err) => {
-            record_handoff_failure(shared, target, id, role, &err);
-            return;
-        }
-    };
-    let ready = if adapter == "claude" {
-        crate::herdr::ensure_herdr_on_path()
-            .and_then(|_| claude::ensure_claude_on_path())
-            .map(|_| ())
-    } else {
-        grok::ensure_grok_on_path().map(|_| ())
-    };
-    if let Err(err) = ready {
+    if let Err(err) = try_start_auto(shared, target, id, role) {
         record_handoff_failure(shared, target, id, role, &err);
-        return;
+    }
+}
+
+/// `start_auto` with the failure handed back. A person who asked for the run
+/// sees why it did not start.
+fn try_start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role) -> Result<()> {
+    let card = {
+        let conn = lock_db(&shared.db)?;
+        state::worker_adapter(&conn, target == Target::Job, id)?
+    };
+    let adapter = shared.config.action_adapter(&card, role.as_str()).to_string();
+    if adapter == "claude" {
+        crate::herdr::ensure_herdr_on_path()?;
+        claude::ensure_claude_on_path()?;
+    } else {
+        grok::ensure_grok_on_path()?;
     }
     let input = claim::ClaimInput {
         role,
@@ -4836,21 +4891,21 @@ fn start_auto(shared: &Arc<Shared>, target: Target, id: &str, role: state::Role)
         worker_id: None,
         pid: None,
     };
-    match claim::claim_and_prepare_at(
+    let prepared = claim::claim_and_prepare_at(
         &shared.db,
         target,
         id,
         &input,
         &shared.config.data_dir,
         &shared.config.work_root,
-    ) {
-        Ok(prepared) if adapter == "claude" => launch_claude(Arc::clone(shared), &prepared),
-        Ok(prepared) => {
-            let cohort = grok_cohort(shared, &prepared);
-            launch_grok(Arc::clone(shared), &prepared, cohort)
-        }
-        Err(err) => record_handoff_failure(shared, target, id, role, &err),
+    )?;
+    if adapter == "claude" {
+        launch_claude(Arc::clone(shared), &prepared);
+    } else {
+        let cohort = grok_cohort(shared, &prepared);
+        launch_grok(Arc::clone(shared), &prepared, cohort);
     }
+    Ok(())
 }
 
 /// A handoff that never claimed the job still has to stay stopped. The lease

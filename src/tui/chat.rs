@@ -43,6 +43,7 @@ pub(crate) enum ChatProposalKind {
     Answer { kind: String, id: String, picks: Vec<Vec<String>>, others: Vec<String>, notes: String },
     Permit { kind: String, id: String, choice: String },
     RetryNeeds { id: String },
+    Plan { id: String },
     CalendarAdd { draft: keel_wire::CalendarDraft },
     CalendarUpdate { id: String, draft: keel_wire::CalendarDraft },
     CalendarDone { id: String, done: bool },
@@ -102,6 +103,7 @@ fn proposal_from_bridge(request: &crate::orchestrator_bridge::BridgeRequest) -> 
         },
         "propose_permit" => ChatProposalKind::Permit { kind: arg("kind")?, id: arg("id")?, choice: arg("choice")? },
         "propose_retry_needs" => ChatProposalKind::RetryNeeds { id: arg("id")? },
+        "propose_plan" => ChatProposalKind::Plan { id: arg("id")? },
         "propose_calendar_add" => {
             let draft: keel_wire::CalendarDraft = args
                 .and_then(|map| map.get("draft"))
@@ -183,7 +185,8 @@ fn proposal_id(kind: &ChatProposalKind) -> Option<String> {
         | ChatProposalKind::Permit { id, .. }
         | ChatProposalKind::CalendarDone { id, .. }
         | ChatProposalKind::CalendarDelete { id }
-        | ChatProposalKind::RetryNeeds { id } => Some(id.clone()),
+        | ChatProposalKind::RetryNeeds { id }
+        | ChatProposalKind::Plan { id } => Some(id.clone()),
         ChatProposalKind::CalendarUpdate { id, .. } => Some(id.clone()),
         ChatProposalKind::CalendarAdd { .. } => None,
         ChatProposalKind::Accept { item_id, .. }
@@ -216,6 +219,7 @@ fn proposal_summary(kind: &ChatProposalKind) -> (String, &'static str) {
         ChatProposalKind::Answer { kind, id, .. } => (format!("answer {kind} {id}"), "confirm"),
         ChatProposalKind::Permit { kind, id, choice } => (format!("{choice} permit on {kind} {id}"), "confirm"),
         ChatProposalKind::RetryNeeds { id } => (format!("retry needs step on {id}"), "confirm"),
+        ChatProposalKind::Plan { id } => (format!("start planning {id}"), "confirm"),
         ChatProposalKind::CalendarAdd { draft } => (format!("add calendar entry {}", draft.title), "confirm"),
         ChatProposalKind::CalendarUpdate { id, draft } => {
             (format!("edit calendar entry {id}: {}", draft.title), "confirm")
@@ -257,6 +261,7 @@ fn proposal_effect(kind: &ChatProposalKind) -> Effect {
             choice: choice.clone(),
         },
         ChatProposalKind::RetryNeeds { id } => Effect::RetryNeeds { id: id.clone() },
+        ChatProposalKind::Plan { id } => Effect::Plan { id: id.clone() },
         ChatProposalKind::CalendarAdd { draft } => Effect::CalendarAdd { draft: draft.clone() },
         ChatProposalKind::CalendarUpdate { id, draft } => {
             Effect::CalendarUpdate { id: id.clone(), draft: draft.clone() }
@@ -1407,6 +1412,19 @@ mod tests {
         assert!(!app.on_key(Key::Esc));
         assert!(app.take_decision().is_none());
         assert!(app.proposal.is_none());
+    }
+
+    #[test]
+    fn plan_proposal_maps_to_the_effect() {
+        let proposal = proposal_from_bridge(&BridgeRequest {
+            tool: "propose_plan".into(),
+            args: serde_json::json!({ "id": "k_1" }),
+            card: None,
+        })
+        .unwrap();
+        assert_eq!(proposal.risk, "confirm");
+        let effect = proposal_effect(&proposal.kind);
+        assert!(matches!(effect, Effect::Plan { id } if id == "k_1"));
     }
 
     #[test]

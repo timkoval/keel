@@ -108,6 +108,64 @@ fn auto_plan_starts_once_and_a_trust_block_names_the_repo() {
 }
 
 #[test]
+fn a_person_can_start_a_plan_that_auto_plan_left_stopped() {
+    let mut conn = crate::db::open_in_memory().unwrap();
+    let raw = RawIntake {
+        source: "teams".into(),
+        external_id: None,
+        title: "Check the logs".into(),
+        body: "body".into(),
+        repo: None,
+        target_branch: None,
+        kind: "code".into(),
+        drop_reason: None,
+        link: None,
+        adapter: None,
+        reply_target: None,
+        project: None,
+    };
+    let id = state::create_item(&mut conn, raw.clone()).unwrap();
+    conn.execute(
+        "INSERT INTO events (at, actor, item_id, kind, detail)
+         VALUES ('2026-12-21T13:03:54Z', 'dispatcher', ?1, 'claim', 'plan')",
+        params![id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO events (at, actor, item_id, kind, detail)
+         VALUES ('2026-12-21T13:05:11Z', 'human', ?1, 'release', '')",
+        params![id],
+    )
+    .unwrap();
+    let teams = BTreeSet::from(["teams".to_string()]);
+    assert!(!wants_auto_plan(&conn, &id, &teams).unwrap());
+    plan_ready(&conn, &id).unwrap();
+
+    conn.execute("UPDATE items SET state = 'planning' WHERE id = ?1", params![id])
+        .unwrap();
+    let err = plan_ready(&conn, &id).unwrap_err().to_string();
+    assert!(err.contains("only from inbox"), "{err}");
+
+    let mut board = raw;
+    board.source = "board".into();
+    let unfiled = state::create_item(&mut conn, board).unwrap();
+    let err = plan_ready(&conn, &unfiled).unwrap_err().to_string();
+    assert!(err.contains("not filed yet"), "{err}");
+    assert!(matches!(plan_ready(&conn, "k_missing"), Err(Error::NotFound(_))));
+}
+
+#[test]
+fn the_plan_route_is_for_a_person_not_a_tool() {
+    let _rm = Rm(scratch_dir());
+    let (cfg, running) = boot_at(&_rm.0).unwrap();
+    let item = post_item(&cfg, "Plan me", "body");
+    let id = item["id"].as_str().unwrap();
+    let tool = post(&cfg, &format!("/v1/items/{id}/plan"), json!({}));
+    assert_ne!(tool.status, 200, "{}", String::from_utf8_lossy(&tool.body));
+    drop(running);
+}
+
+#[test]
 fn lost_sessions_skip_a_cli_claim_and_an_unexpired_timer_row() {
     let mut conn = crate::db::open_in_memory().unwrap();
     let raw = RawIntake {
