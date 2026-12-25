@@ -1749,6 +1749,7 @@ fn build_prompt(
                     "This item is ops. It is not a git change and it creates no jobs. The jobs array may be empty. Add a tools array of the command names prepare and apply may run. A tool is not a flag and does not start with a dash. Add env, one word for where the change lands: uat, sim, or prod. Leave env out when the change touches more than one environment or none.\n\n",
                 );
             }
+            push_plan_notes(&mut out, &facts.open_points);
             push_schema(&mut out, output_path);
             push_missing_repo(&mut out, facts);
             push_fence(&mut out, &facts.body);
@@ -2124,6 +2125,21 @@ fn push_missing_repo(out: &mut String, facts: &Facts) {
     }
     out.push_str(
         "This card has no repo. repo is a local absolute path to a git checkout, not a GitHub slug. branch is the feature branch. Set both, or leave both empty.\n",
+    );
+}
+
+/// Notes left before the first plan. Approve waits while one is open, so the
+/// planner has to see them and name the ones the plan answers.
+fn push_plan_notes(out: &mut String, points: &[(String, String)]) {
+    if points.is_empty() {
+        return;
+    }
+    out.push_str("Open points (the operator's notes on this card; plan for them):\n");
+    for (id, text) in points {
+        out.push_str(&format!("- {id}: {text}\n"));
+    }
+    out.push_str(
+        "Put the id of each point this plan answers in resolved_point_ids. Leave out one it does not answer and say why in the summary. Approve waits while a point is open.\n\n",
     );
 }
 
@@ -2635,9 +2651,23 @@ mod tests {
         assert!(prepared.prompt_path.metadata().unwrap().len() <= 64 * 1024);
         assert_eq!(fs::read_to_string(repo.join("README")).unwrap(), "one\n");
 
+        assert!(!prompt.contains("Open points"), "{prompt}");
+
         release(&db, Target::Item, &id, Release::human(), &root).unwrap();
         assert!(!worktree.exists());
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO open_points (id, item_id, text, status, created_at)
+                 VALUES ('p_first', ?1, 'start with the logs', 'open', '2026-11-25T00:00:00Z')",
+                params![id],
+            )
+            .unwrap();
+        }
         let again = claim_and_prepare(&db, Target::Item, &id, &plan_input(), &root).unwrap();
+        let first = fs::read_to_string(&again.prompt_path).unwrap();
+        assert!(first.contains("- p_first: start with the logs"), "{first}");
+        assert!(first.contains("Put the id of each point this plan answers in resolved_point_ids."));
         assert!(again.worktree.expect("second plan worktree").is_dir());
         release(&db, Target::Item, &id, Release::human(), &root).unwrap();
         assert!(!worktree.exists());
