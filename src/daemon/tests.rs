@@ -174,6 +174,59 @@ fn the_plan_route_is_for_a_person_not_a_tool() {
 }
 
 #[test]
+fn project_files_tag_new_cards_and_a_person_moves_them() {
+    let _rm = Rm(scratch_dir());
+    let dir = _rm.0.join("config/projects");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("pilot.toml"),
+        "title = \"Pilot\"\nkeywords = \"homepage\"\n\n[component.iris]\nsource = \"inframind\"\nservice = \"iris-backend\"\nenvs = \"uat\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("Broken.toml"), "nope\n").unwrap();
+    let (cfg, running) = boot_at(&_rm.0).unwrap();
+    let json_of = |response: Response| -> Value {
+        assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+        serde_json::from_slice(&response.body).unwrap()
+    };
+    let tagged = post_item(&cfg, "Homepage balance late", "body");
+    let tagged = tagged["id"].as_str().unwrap().to_string();
+    let plain = post_item(&cfg, "Fix lint", "body");
+    let plain = plain["id"].as_str().unwrap().to_string();
+    let item = json_of(api(&cfg, "GET", &format!("/v1/items/{tagged}"), None));
+    assert_eq!(item["project"], "pilot");
+
+    let list = json_of(api(&cfg, "GET", "/v1/projects", None));
+    let row = |name: &str| {
+        list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row("pilot")["counts"]["open"], 1);
+    assert_eq!(row("pilot")["components"], 1);
+    assert_eq!(row("quick")["counts"]["open"], 1);
+    assert_eq!(list["errors"].as_array().unwrap().len(), 1);
+
+    // Moving a card is a person's act.
+    let path = format!("/v1/items/{plain}/project");
+    let tool = post(&cfg, &path, json!({"project": "pilot"}));
+    assert_ne!(tool.status, 200);
+    json_of(post_cli(&cfg, &path, json!({"project": "pilot"})));
+    let show = json_of(api(&cfg, "GET", "/v1/projects/pilot", None));
+    assert_eq!(show["cards"].as_array().unwrap().len(), 2);
+    assert_eq!(show["components"][0]["service"], "iris-backend");
+    json_of(post_cli(&cfg, &path, json!({"project": ""})));
+    let quick = json_of(api(&cfg, "GET", "/v1/projects/quick", None));
+    assert!(quick["cards"].as_array().unwrap().iter().any(|card| card["id"] == plain.as_str()));
+    assert_eq!(api(&cfg, "GET", "/v1/projects/nope", None).status, 404);
+    drop(running);
+}
+
+#[test]
 fn lost_sessions_skip_a_cli_claim_and_an_unexpired_timer_row() {
     let mut conn = crate::db::open_in_memory().unwrap();
     let raw = RawIntake {

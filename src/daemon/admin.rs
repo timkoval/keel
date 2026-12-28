@@ -62,6 +62,10 @@ fn route_unix(req: &Request, shared: &Arc<Shared>) -> Response {
         ("GET", "/v1/items") => list_response(shared, http::query(&req.query, "state")),
         ("GET", "/v1/status") => status_response(shared),
         ("GET", "/v1/board") => board_json_response(shared),
+        ("GET", "/v1/projects") => super::projects::list_response(shared),
+        ("GET", path) if path.starts_with("/v1/projects/") => {
+            super::projects::show_response(shared, path)
+        }
         ("GET", path) if path.starts_with("/v1/cards/") => card_json_response(shared, path),
         ("GET", path) if path.starts_with("/v1/reviews/") => review_json_response(shared, path),
         ("GET", "/v1/queues/plan-review") => queue_json_response(shared, QueueKind::Plan),

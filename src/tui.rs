@@ -254,6 +254,8 @@ pub(crate) enum Effect {
     Plan { id: String },
     /// Close one open note. Admin route, the same as `keel waive`.
     Waive { id: String, point_id: String },
+    /// Move a card to a project, or clear it with "". Admin route, the same as `keel project set`.
+    SetProject { id: String, project: String },
 }
 
 struct BoardCache {
@@ -270,6 +272,10 @@ struct App {
     filter: Filter,
     /// Title text kept after `/`. Empty shows every row the filter allows.
     query: String,
+    /// `P` narrows the list to one project. `None` is every project.
+    scope: Option<String>,
+    /// The right pane shows the scoped project until a card is opened.
+    show_project: bool,
     focus: Focus,
     section: Section,
     mode: Mode,
@@ -724,10 +730,11 @@ fn list_lines(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, u1
 }
 
 fn list_heading(app: &App) -> String {
+    let scope = app.scope.as_deref().map(|name| format!("#{name} · ")).unwrap_or_default();
     if app.query.is_empty() {
-        format!("· {} ", app.filter.label())
+        format!("· {scope}{} ", app.filter.label())
     } else {
-        format!("· {} · /{} ", app.filter.label(), app.query)
+        format!("· {scope}{} · /{} ", app.filter.label(), app.query)
     }
 }
 
@@ -820,6 +827,21 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
             return;
         }
     }
+    if app.focus == Focus::List && app.show_project {
+        if let Some(name) = app.scope.clone() {
+            let files = app.project_files();
+            let lines = project_lines(&name, files.iter().find(|file| file.name == name), &app.cache.items);
+            let title = Line::from(Span::styled(
+                format!(" #{name} "),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ));
+            let block = chrome(title, false);
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            return;
+        }
+    }
     let focused = app.focus == Focus::Card && !matches!(app.mode, Mode::Edit(_));
     let block = chrome(card_title(app), focused);
     let inner = block.inner(area);
@@ -844,6 +866,75 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
     let scroll = section_scroll(app, pane.cursor, parts[1].height, line_count);
     let paragraph = Paragraph::new(pane.lines).scroll((scroll, 0));
     frame.render_widget(paragraph, parts[1]);
+}
+
+/// The project pane: what the file says, then where its cards stand on the board.
+fn project_lines(
+    name: &str,
+    file: Option<&crate::project::Project>,
+    items: &[keel_wire::BoardRow],
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    match file {
+        Some(file) => {
+            lines.push(Line::from(Span::styled(file.title.clone(), bold)));
+            if !file.description.is_empty() {
+                lines.push(Line::from(file.description.clone()));
+            }
+            lines.push(Line::from(""));
+            if !file.owners.is_empty() {
+                lines.push(kv("owners", file.owners.join(", "), Style::default()));
+            }
+            for repo in &file.repos {
+                lines.push(kv("repo", repo.display().to_string(), Style::default()));
+            }
+            for runbook in &file.runbooks {
+                lines.push(kv("runbook", runbook.clone(), Style::default()));
+            }
+            if !file.components.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled("components", md::dim())));
+                for component in &file.components {
+                    let source = if component.source.is_empty() { "?" } else { component.source.as_str() };
+                    lines.push(Line::from(format!(
+                        "  {}  {} via {} [{}]",
+                        component.name,
+                        component.service,
+                        source,
+                        component.envs.join(", ")
+                    )));
+                }
+            }
+        }
+        None if name == crate::project::QUICK => {
+            lines.push(Line::from(Span::styled("Quick tasks", bold)));
+            lines.push(Line::from("Ops asks and small tasks: cards no project file claims."));
+        }
+        None => {
+            lines.push(Line::from(Span::styled(name.to_string(), bold)));
+            lines.push(Line::from(Span::styled(
+                "a tag with no project file. keel project check lists the files.",
+                md::dim(),
+            )));
+        }
+    }
+    let cards: Vec<&keel_wire::BoardRow> = items.iter().filter(|item| in_scope(item, name)).collect();
+    let count = |states: &[&str]| cards.iter().filter(|item| states.contains(&item.state.as_str())).count();
+    let shipped = count(&["done", "merged", "remote_merged"]);
+    let pr_open = count(&["pr_open"]);
+    let review = count(&["awaiting_plan_review", "awaiting_approval"]);
+    let needs = cards.iter().filter(|item| needs_you(item)).count();
+    let open = cards.len().saturating_sub(shipped + pr_open + count(&["pr_closed"]));
+    lines.push(Line::from(""));
+    lines.push(kv("open", open.to_string(), Style::default()));
+    lines.push(kv("needs you", needs.to_string(), Style::default().fg(Color::Yellow)));
+    lines.push(kv("review", review.to_string(), Style::default()));
+    lines.push(kv("pr open", pr_open.to_string(), Style::default()));
+    lines.push(kv("shipped", shipped.to_string(), Style::default().fg(Color::Green)));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("P next project  enter opens a card", md::dim())));
+    lines
 }
 
 fn draw_permit_detail(frame: &mut Frame, area: Rect, row: &Row) {
@@ -1587,7 +1678,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             "y allow  n deny  A always  enter card  ? help"
         }
         (Mode::Normal, Focus::List, _) => {
-            "j/k  shift←→ width  enter card  / search  i file  f filter  a act  ? help  q quit"
+            "j/k  enter card  / search  i file  f filter  P project  a act  ? help  q quit"
         }
         (Mode::Normal, Focus::Card, Section::Jobs) => {
             "[ ] section  j/k job  ctrl-d/u scroll  a accept  A all  F fix  b return  esc list"
@@ -1629,6 +1720,7 @@ list
   i       file a card
   /       search titles. enter keeps it, esc clears it
   f       all / needs you / plan review / feedback
+  P       one project at a time, then quick, then all; the pane shows the project
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
@@ -1688,8 +1780,58 @@ fn apply_board(app: &mut App, board: keel_wire::BoardSnap) {
         plan_review: board.plan_review,
         feedback: board.feedback,
     };
-    app.rows = visible_rows(&app.cache, app.filter, &app.query);
+    app.rows = scoped_rows(&app.cache, app.filter, &app.query, app.scope.as_deref());
     app.selected = restored_index(&app.rows, previous);
+}
+
+fn in_scope(item: &keel_wire::BoardRow, scope: &str) -> bool {
+    if scope == crate::project::QUICK {
+        return crate::project::is_quick(item.project.as_deref());
+    }
+    item.project.as_deref() == Some(scope)
+}
+
+/// `visible_rows` over the cards of one project, with their permits.
+fn scoped_rows(cache: &BoardCache, filter: Filter, query: &str, scope: Option<&str>) -> Vec<Row> {
+    let Some(scope) = scope else {
+        return visible_rows(cache, filter, query);
+    };
+    let items: Vec<keel_wire::BoardRow> =
+        cache.items.iter().filter(|item| in_scope(item, scope)).cloned().collect();
+    let kept = |id: &str| items.iter().any(|item| item.id == id);
+    let scoped = BoardCache {
+        permits: cache
+            .permits
+            .iter()
+            .filter(|permit| kept(permit.item_id.as_deref().unwrap_or(&permit.id)))
+            .cloned()
+            .collect(),
+        plan_review: cache.plan_review.iter().filter(|id| kept(id)).cloned().collect(),
+        feedback: cache.feedback.iter().filter(|row| kept(&row.item_id)).cloned().collect(),
+        items,
+    };
+    visible_rows(&scoped, filter, query)
+}
+
+/// Project files first, then other tags on the board, then `quick`, then every project.
+fn next_scope(current: Option<&str>, files: &[String], items: &[keel_wire::BoardRow]) -> Option<String> {
+    let mut order: Vec<String> = files.to_vec();
+    let mut tags: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.project.clone())
+        .filter(|tag| !crate::project::is_quick(Some(tag)) && !order.contains(tag))
+        .collect();
+    tags.sort();
+    tags.dedup();
+    order.extend(tags);
+    order.push(crate::project::QUICK.to_string());
+    match current {
+        None => order.first().cloned(),
+        Some(current) => {
+            let at = order.iter().position(|name| name == current);
+            at.and_then(|index| order.get(index + 1).cloned())
+        }
+    }
 }
 
 fn visible_rows(cache: &BoardCache, filter: Filter, query: &str) -> Vec<Row> {
@@ -1949,6 +2091,8 @@ impl App {
             selected: 0,
             filter: Filter::All,
             query: String::new(),
+            scope: None,
+            show_project: false,
             focus: Focus::List,
             section: Section::Facts,
             mode: Mode::Normal,
@@ -2117,6 +2261,7 @@ impl App {
                 vec![]
             }
             Key::Char('/') => self.begin_search(),
+            Key::Char('P') => self.cycle_scope(),
             Key::Enter | Key::Char('o') | Key::Tab => self.open_card(),
             Key::Char('i') => self.begin_inbox(),
             Key::Char('a') => self.list_approve(),
@@ -2266,7 +2411,7 @@ impl App {
 
     fn refilter(&mut self) {
         let previous = self.rows.get(self.selected).map(|row| (row.kind, row.id.clone()));
-        self.rows = visible_rows(&self.cache, self.filter, &self.query);
+        self.rows = scoped_rows(&self.cache, self.filter, &self.query, self.scope.as_deref());
         self.selected = restored_index(&self.rows, previous);
     }
 
@@ -2475,7 +2620,27 @@ impl App {
         vec![build(id, text.to_string())]
     }
 
+    fn project_files(&self) -> Vec<crate::project::Project> {
+        self.config
+            .as_ref()
+            .map(|config| crate::project::load_all(&config.config_dir).projects)
+            .unwrap_or_default()
+    }
+
+    fn cycle_scope(&mut self) -> Vec<Effect> {
+        let files: Vec<String> = self.project_files().into_iter().map(|file| file.name).collect();
+        self.scope = next_scope(self.scope.as_deref(), &files, &self.cache.items);
+        self.show_project = self.scope.is_some();
+        self.refilter();
+        self.message = match self.scope.as_deref() {
+            Some(name) => format!("project {name}: {} rows", self.rows.len()),
+            None => "every project".into(),
+        };
+        vec![]
+    }
+
     fn open_card(&mut self) -> Vec<Effect> {
+        self.show_project = false;
         let Some(row) = self.rows.get(self.selected) else {
             return vec![];
         };
@@ -3405,6 +3570,11 @@ fn admin_call(effect: &Effect) -> Option<Option<(String, serde_json::Value)>> {
                 (format!("/v1/items/{id}/waive"), serde_json::json!({ "point_id": point_id }))
             }),
         ),
+        Effect::SetProject { id, project } => Some(
+            (render::safe_id(id) && crate::state::normalize_project(project).is_ok()).then(|| {
+                (format!("/v1/items/{id}/project"), serde_json::json!({ "project": project }))
+            }),
+        ),
         _ => None,
     }
 }
@@ -4221,6 +4391,56 @@ mod tests {
         assert_eq!(app.help_scroll, 1);
         app.on_key(Key::PageDown);
         assert_eq!(app.help_scroll, 11);
+    }
+
+    #[test]
+    fn project_key_scopes_the_list_and_ends_on_every_project() {
+        let mut pilot = sample_board_row("k_pilot", "implementing");
+        pilot.project = Some("pilot".into());
+        let mut other = sample_board_row("k_other", "inbox");
+        other.project = Some("release-train".into());
+        let bare = sample_board_row("k_bare", "inbox");
+        let cache = BoardCache {
+            items: vec![pilot.clone(), other, bare],
+            permits: Vec::new(),
+            plan_review: Vec::new(),
+            feedback: Vec::new(),
+        };
+        let ids = |rows: Vec<Row>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+        assert_eq!(ids(scoped_rows(&cache, Filter::All, "", Some("pilot"))), ["k_pilot"]);
+        assert_eq!(ids(scoped_rows(&cache, Filter::All, "", Some("quick"))), ["k_bare"]);
+        assert_eq!(scoped_rows(&cache, Filter::All, "", None).len(), 3);
+        let files = vec!["pilot".to_string()];
+        let mut scope = None;
+        let mut seen = Vec::new();
+        loop {
+            scope = next_scope(scope.as_deref(), &files, &cache.items);
+            match scope.clone() {
+                Some(name) => seen.push(name),
+                None => break,
+            }
+        }
+        assert_eq!(seen, ["pilot", "release-train", "quick"]);
+
+        let mut app = App::new();
+        app.cache = cache;
+        app.refilter();
+        app.on_key(Key::Char('P'));
+        assert_eq!(app.scope.as_deref(), Some("pilot"));
+        assert!(app.show_project);
+        assert_eq!(app.rows.len(), 1);
+        let lines = project_lines("pilot", None, &app.cache.items);
+        assert!(lines.iter().any(|line| line.to_string().contains("open")));
+    }
+
+    #[test]
+    fn set_project_goes_to_the_admin_route() {
+        let (path, body) = admin_call(&Effect::SetProject { id: "k_1".into(), project: "pilot".into() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, "/v1/items/k_1/project");
+        assert_eq!(body["project"], "pilot");
+        assert_eq!(admin_call(&Effect::SetProject { id: "k_1".into(), project: "bad tag".into() }), Some(None));
     }
 
     #[test]

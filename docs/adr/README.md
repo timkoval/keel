@@ -72,3 +72,5 @@ v1 intent, but these areas no longer match the tree:
 | [0016](0016-remote-postcard-tcp-and-ota.md) | Remote postcard TCP and phone OTA | Accepted |
 
 | [0017](0017-keel-hosted-artifacts.md) | Keel-hosted artifacts | Accepted |
+
+| [0018](0018-projects.md) | Projects as owned product areas | Accepted |

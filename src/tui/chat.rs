@@ -45,6 +45,7 @@ pub(crate) enum ChatProposalKind {
     RetryNeeds { id: String },
     Plan { id: String },
     Waive { id: String, point_id: String },
+    Project { id: String, project: String },
     CalendarAdd { draft: keel_wire::CalendarDraft },
     CalendarUpdate { id: String, draft: keel_wire::CalendarDraft },
     CalendarDone { id: String, done: bool },
@@ -106,6 +107,7 @@ fn proposal_from_bridge(request: &crate::orchestrator_bridge::BridgeRequest) -> 
         "propose_retry_needs" => ChatProposalKind::RetryNeeds { id: arg("id")? },
         "propose_plan" => ChatProposalKind::Plan { id: arg("id")? },
         "propose_waive" => ChatProposalKind::Waive { id: arg("id")?, point_id: arg("point_id")? },
+        "propose_project" => ChatProposalKind::Project { id: arg("id")?, project: arg("project")? },
         "propose_calendar_add" => {
             let draft: keel_wire::CalendarDraft = args
                 .and_then(|map| map.get("draft"))
@@ -189,7 +191,8 @@ fn proposal_id(kind: &ChatProposalKind) -> Option<String> {
         | ChatProposalKind::CalendarDelete { id }
         | ChatProposalKind::RetryNeeds { id }
         | ChatProposalKind::Plan { id }
-        | ChatProposalKind::Waive { id, .. } => Some(id.clone()),
+        | ChatProposalKind::Waive { id, .. }
+        | ChatProposalKind::Project { id, .. } => Some(id.clone()),
         ChatProposalKind::CalendarUpdate { id, .. } => Some(id.clone()),
         ChatProposalKind::CalendarAdd { .. } => None,
         ChatProposalKind::Accept { item_id, .. }
@@ -224,6 +227,10 @@ fn proposal_summary(kind: &ChatProposalKind) -> (String, &'static str) {
         ChatProposalKind::RetryNeeds { id } => (format!("retry needs step on {id}"), "confirm"),
         ChatProposalKind::Plan { id } => (format!("start planning {id}"), "confirm"),
         ChatProposalKind::Waive { id, point_id } => (format!("close note {point_id} on {id}"), "confirm"),
+        ChatProposalKind::Project { id, project } if project.trim().is_empty() => {
+            (format!("clear the project on {id}"), "confirm")
+        }
+        ChatProposalKind::Project { id, project } => (format!("move {id} to project {project}"), "confirm"),
         ChatProposalKind::CalendarAdd { draft } => (format!("add calendar entry {}", draft.title), "confirm"),
         ChatProposalKind::CalendarUpdate { id, draft } => {
             (format!("edit calendar entry {id}: {}", draft.title), "confirm")
@@ -268,6 +275,9 @@ fn proposal_effect(kind: &ChatProposalKind) -> Effect {
         ChatProposalKind::Plan { id } => Effect::Plan { id: id.clone() },
         ChatProposalKind::Waive { id, point_id } => {
             Effect::Waive { id: id.clone(), point_id: point_id.clone() }
+        }
+        ChatProposalKind::Project { id, project } => {
+            Effect::SetProject { id: id.clone(), project: project.clone() }
         }
         ChatProposalKind::CalendarAdd { draft } => Effect::CalendarAdd { draft: draft.clone() },
         ChatProposalKind::CalendarUpdate { id, draft } => {
@@ -1432,6 +1442,19 @@ mod tests {
         assert_eq!(proposal.risk, "confirm");
         let effect = proposal_effect(&proposal.kind);
         assert!(matches!(effect, Effect::Plan { id } if id == "k_1"));
+    }
+
+    #[test]
+    fn project_proposal_maps_to_the_effect() {
+        let proposal = proposal_from_bridge(&BridgeRequest {
+            tool: "propose_project".into(),
+            args: serde_json::json!({ "id": "k_1", "project": "pilot" }),
+            card: None,
+        })
+        .unwrap();
+        assert_eq!(proposal.summary, "move k_1 to project pilot");
+        let effect = proposal_effect(&proposal.kind);
+        assert!(matches!(effect, Effect::SetProject { id, project } if id == "k_1" && project == "pilot"));
     }
 
     #[test]

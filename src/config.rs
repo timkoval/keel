@@ -1044,7 +1044,7 @@ fn span_seconds(value: &str, name: &str) -> Result<u64> {
     Ok(count.saturating_mul(unit))
 }
 
-fn strip_comment(raw: &str) -> &str {
+pub(crate) fn strip_comment(raw: &str) -> &str {
     let mut quote: Option<char> = None;
     for (idx, ch) in raw.char_indices() {
         match (quote, ch) {
@@ -1057,7 +1057,7 @@ fn strip_comment(raw: &str) -> &str {
     raw
 }
 
-fn parse_scalar(value: &str) -> Result<String> {
+pub(crate) fn parse_scalar(value: &str) -> Result<String> {
     if value.is_empty() {
         return Err(Error::Invalid("missing value".into()));
     }
