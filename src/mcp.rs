@@ -37,6 +37,7 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "keel_review",
     "keel_artifacts",
     "keel_artifact_show",
+    "keel_project",
     "propose_inbox",
     "propose_note",
     "propose_approve",
@@ -62,6 +63,7 @@ const ORCHESTRATOR_TOOLS: &[&str] = &[
     "propose_calendar_unlink",
     "propose_plan",
     "propose_waive",
+    "propose_project",
     "propose_retry_needs",
 ];
 
@@ -91,6 +93,7 @@ const PROPOSAL_TOOLS: &[&str] = &[
     "propose_calendar_unlink",
     "propose_plan",
     "propose_waive",
+    "propose_project",
     "propose_retry_needs",
 ];
 
@@ -445,6 +448,11 @@ fn orchestrator_tool_defs(config: &Config) -> Vec<Value> {
             }),
         ),
         tool(
+            "keel_project",
+            "Read projects. With no name: every project with open, PR-open and shipped counts. With a name: its owners, repos, components (service, observability source, envs), runbooks and cards newest first. `quick` holds ops asks and cards no project claims.",
+            json!({ "type": "object", "properties": { "name": { "type": "string" } } }),
+        ),
+        tool(
             "propose_inbox",
             "Propose filing an inbox card. The operator must confirm in the TUI before anything is created.",
             json!({
@@ -731,6 +739,18 @@ fn orchestrator_tool_defs(config: &Config) -> Vec<Value> {
             }),
         ),
         tool(
+            "propose_project",
+            "Propose moving a card to another project, or clearing its tag with an empty project. Read keel_project first and say why the card belongs there. The operator must confirm in the TUI.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "project": { "type": "string" }
+                },
+                "required": ["id", "project"]
+            }),
+        ),
+        tool(
             "propose_retry_needs",
             "Propose retrying a card's waiting needs step after the operator ran it.",
             json!({
@@ -1003,6 +1023,7 @@ fn dispatch_tool_mode(
             "keel_review" => tool_review(config, args),
             "keel_artifacts" => tool_artifact_list(config, args),
             "keel_artifact_show" => tool_artifact_show(config, args),
+            "keel_project" => tool_project(config, args),
             "keel_calendar_list" if config.orchestrator_calendar => tool_calendar_list(config, args),
             "keel_calendar_show" if config.orchestrator_calendar => tool_calendar_show(config, args),
             _ => Err(Error::Invalid(format!("unknown tool {name}"))),
@@ -1234,6 +1255,17 @@ fn tool_artifact_put(config: &Config, args: &Map<String, Value>) -> Result<Value
         return Err(Error::Invalid("source_path or content is required".into()));
     }
     socket(config, "POST", "/v1/artifacts", Some(body))
+}
+
+fn tool_project(config: &Config, args: &Map<String, Value>) -> Result<Value> {
+    match optional_str(args, "name")?.filter(|name| !name.trim().is_empty()) {
+        None => socket(config, "GET", "/v1/projects", None),
+        Some(name) => {
+            let name = crate::state::normalize_project(&name)?
+                .ok_or_else(|| Error::Invalid("name is not a project".into()))?;
+            socket(config, "GET", &format!("/v1/projects/{name}"), None)
+        }
+    }
 }
 
 fn tool_artifact_list(config: &Config, args: &Map<String, Value>) -> Result<Value> {

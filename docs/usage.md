@@ -374,6 +374,42 @@ auto_plan = true
 
 `skill` is `keel:<name>` or `<name>`. Keel reads `~/.config/keel/skills/<name>/SKILL.md` when that file exists. Otherwise it uses the copy that shipped in `plugin/skills/<name>/SKILL.md`. The config file wins, so a repo map can change without a rebuild. Paths and service names that exist only on this machine belong in that config copy, not in the skill file in the repository. A name that did not ship still runs when its file is there. `teams-intake` searches messages since the cursor, keeps those that mention your user id, and files `code`, `ops`, or a dropped skip. A name with no @-mention is not recorded. The skill does not post. It passes `--reply-to` with the chat or channel ids and the sender, and the card still links to the message. A person sends the reply from the card. Another source is another file plus another `[intake.<name>]` block.
 
+## Projects
+
+A project is a product area you own as a whole, such as "Homepage event bus" or "My Salary". One project can span several repos and services. Each one is a file, `~/.config/keel/projects/<name>.toml`, where `<name>` is the tag: lowercase letters, digits, `-` or `_`, at most 32 characters. Keel reads the files every time it needs them, so a saved edit applies without a restart. `keel project check` validates every file. A file that does not parse is skipped and named in `keel project list`; it never stops the daemon.
+
+```
+title = "Homepage event bus"
+description = "Events flow through iris into plutus, which serves the homepage."
+owners = "timur"
+repos = "~/code/plutus, ~/code/iris"
+keywords = "homepage, event bus, iris"
+
+[component.iris-backend]
+role = "event bus"
+source = "inframind"        # the observability plugin that finds it
+service = "iris-backend"
+envs = "uat, sim, prod"
+openobserve_stream = "iris_backend"   # unknown keys are kept for the plugin
+```
+
+Lists are comma-separated strings. The root keys are `title`, `description`, `owners`, `repos`, `keywords`, and `runbooks`. A `[component.<name>]` table takes `role`, `source`, `service`, `envs`, and `notes`, and keeps any other key for its source plugin. Plugins do not exist yet, so `check` does not resolve components.
+
+A card gets its project in this order:
+
+1. A tag you give it: `keel add --project NAME`, `keel project set ID NAME`, or the chat's `propose_project` after you accept it. `keel project set ID --clear` removes the tag, and a cleared card is never tagged again on its own.
+2. The one project the card matches. A card matches when its repo is one of the project's `repos` (or inside one), or a keyword appears as a whole word in its title. A keyword that appears only in the body adds a little weight but does not tag a card on its own. If two projects tie, Keel tags neither.
+3. The profile's `project` default in `config.toml`.
+
+An untagged card is checked again each time it changes, so a card filed with no repo joins its project once the filing run or the plan sets one. At start the daemon checks every untagged card that is not dropped. Ops cards are not matched.
+
+`quick` is built in and has no file. It holds ops asks and small tasks: every card with no tag, a cleared tag, or the tag `quick`. A tag with no file still shows up as a project.
+
+- `keel project list`: each project with its open, PR-open, and shipped counts.
+- `keel project show NAME [--json]`: the file, the counts, and the cards, newest first.
+- `P` in the TUI list: narrows the board to one project at a time (project files first, then other tags, then `quick`, then all of them again). The right pane shows the project until you open a card.
+- The chat reads projects with `keel_project`.
+
 ## Pull requests
 
 Accepted job commits are cherry-picked onto `keel/<item>/integrate`, oldest first. That join does not write a merge commit. The integrate branch is still merged into the feature branch.

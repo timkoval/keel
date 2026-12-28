@@ -19,6 +19,7 @@ pub(crate) mod mcp;
 pub(crate) mod orchestrator_bridge;
 pub(crate) mod md;
 pub(crate) mod proc;
+pub(crate) mod project;
 pub(crate) mod pr;
 pub(crate) mod psinfo;
 pub(crate) mod render;

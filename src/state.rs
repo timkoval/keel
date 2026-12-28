@@ -560,9 +560,10 @@ pub fn create_item(conn: &mut Connection, raw: RawIntake) -> Result<String> {
     } else {
         1
     };
+    // An explicit empty tag is stored as '' so automatic tagging leaves it alone.
     let project = match raw.project.as_deref() {
         None => None,
-        Some(value) => normalize_project(value)?,
+        Some(value) => Some(normalize_project(value)?.unwrap_or_default()),
     };
     with_tx(conn, |tx| {
         if let Some(external_id) = &raw.external_id {
@@ -5701,6 +5702,51 @@ fn sql_lease_until(tx: &Transaction) -> Result<String> {
     Ok(until)
 }
 
+/// Set or clear a card's project tag. `only_if_unset` is the automatic path:
+/// it writes only over NULL, never over a tag or an explicit clear (''), and
+/// never on a dropped card. Returns whether the row changed.
+pub(crate) fn set_project(
+    conn: &mut Connection,
+    item_id: &str,
+    tag: &str,
+    actor: &str,
+    only_if_unset: bool,
+) -> Result<bool> {
+    let tag = normalize_project(tag)?.unwrap_or_default();
+    with_tx(conn, |tx| {
+        let item = load_item(tx, item_id)?;
+        let current: Option<String> = tx.query_row(
+            "SELECT project FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        if only_if_unset && (current.is_some() || item.state == ItemState::Dropped) {
+            return Ok(false);
+        }
+        if current.as_deref() == Some(tag.as_str()) {
+            return Ok(false);
+        }
+        let now = sql_now(tx)?;
+        tx.execute(
+            "UPDATE items SET project = ?1 WHERE id = ?2",
+            params![tag, item_id],
+        )?;
+        let detail = if tag.is_empty() { "cleared".to_string() } else { tag.clone() };
+        event(
+            tx,
+            &now,
+            actor,
+            Some(item_id),
+            None,
+            "project",
+            Some(item.state.as_str()),
+            Some(item.state.as_str()),
+            Some(&detail),
+        )?;
+        Ok(true)
+    })
+}
+
 /// Trim, drop one leading `#`, and store lowercase. Empty is no tag.
 pub(crate) fn normalize_project(raw: &str) -> Result<Option<String>> {
     let trimmed = raw.trim();
@@ -6250,6 +6296,33 @@ mod tests {
             "messages": [{"text": "hi", "mentions": [{"id": "aad-1", "name": "Yuki"}]}]
         });
         assert!(message_drafts_from(bad.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn automatic_tagging_writes_only_over_no_tag() {
+        let mut conn = mem();
+        let project_of = |conn: &Connection, id: &str| -> Option<String> {
+            conn.query_row("SELECT project FROM items WHERE id = ?1", params![id], |row| row.get(0))
+                .unwrap()
+        };
+        let mut raw = intake(false);
+        raw.external_id = Some("m-auto".into());
+        let id = create_item(&mut conn, raw.clone()).unwrap();
+        assert_eq!(project_of(&conn, &id), None);
+        assert!(set_project(&mut conn, &id, "homepage", "keel", true).unwrap());
+        assert!(!set_project(&mut conn, &id, "salary", "keel", true).unwrap());
+        assert_eq!(project_of(&conn, &id).as_deref(), Some("homepage"));
+        // A person may move it, or clear it, and a clear stays.
+        assert!(set_project(&mut conn, &id, "#Salary", HUMAN, false).unwrap());
+        assert!(set_project(&mut conn, &id, "", HUMAN, false).unwrap());
+        assert_eq!(project_of(&conn, &id).as_deref(), Some(""));
+        assert!(!set_project(&mut conn, &id, "homepage", "keel", true).unwrap());
+        // An explicit empty tag at create is a clear too.
+        raw.external_id = Some("m-empty".into());
+        raw.project = Some(String::new());
+        let cleared = create_item(&mut conn, raw).unwrap();
+        assert_eq!(project_of(&conn, &cleared).as_deref(), Some(""));
+        assert!(set_project(&mut conn, &id, "bad tag", HUMAN, false).is_err());
     }
 
     #[test]
