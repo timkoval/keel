@@ -139,24 +139,171 @@ pub(crate) fn ensure_local_branch(repo: &Path, branch: &str) -> Result<()> {
     if branch_exists(repo, branch)? {
         return Ok(());
     }
-    let fetched = git_ok(repo, &["fetch", "--no-tags", "origin"]).is_ok();
-    let tip = default_tip(repo, fetched)?;
+    let up = upstream(repo)?;
+    if branch == up.base {
+        return Err(Error::Invalid(format!("target branch must not be the base {branch}")));
+    }
+    let fetched = fetch_base(repo, &up).is_ok();
+    let tip = default_tip(repo, &up, fetched)?;
     git_ok(repo, &["branch", branch, &tip])?;
     Ok(())
 }
 
-fn default_tip(repo: &Path, fetched: bool) -> Result<String> {
-    let names: &[&str] = if fetched {
-        &["origin/main", "origin/master", "main", "master"]
+fn default_tip(repo: &Path, up: &Upstream, fetched: bool) -> Result<String> {
+    let tracked = format!("{}/{}", up.remote, up.base);
+    let mut names: Vec<&str> = if fetched {
+        vec![&tracked, &up.base, "origin/main", "origin/master", "main", "master"]
     } else {
-        &["main", "master", "origin/main", "origin/master"]
+        vec![&up.base, "main", "master", &tracked, "origin/main", "origin/master"]
     };
+    names.dedup();
     for name in names {
         if let Ok(sha) = rev_parse(repo, name) {
             return Ok(sha);
         }
     }
     rev_parse(repo, "HEAD")
+}
+
+/// Where a feature branch is published: the remote, its GitHub slug, and the
+/// base branch pull requests go into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Upstream {
+    pub remote: String,
+    pub slug: Option<String>,
+    pub base: String,
+}
+
+/// The remote is git config `keel.remote`, else `origin` when it is on GitHub,
+/// else the only GitHub remote, else `origin`. A repo whose `origin` is an
+/// archived mirror and whose GitHub remote has another name still publishes.
+pub(crate) fn publish_remote(repo: &Path) -> Result<(String, Option<String>)> {
+    let names: Vec<String> = git_text(repo, &["remote"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    let remote = match config_value(repo, "keel.remote") {
+        Some(name) if names.contains(&name) => name,
+        Some(name) => {
+            return Err(Error::Invalid(format!("keel.remote {name} is not a remote of this repo")))
+        }
+        None => choose_remote(&names, |name| remote_url(repo, name)),
+    };
+    if remote.starts_with('-') || remote.contains(char::is_whitespace) {
+        return Err(Error::Invalid(format!("remote name {remote} is not safe")));
+    }
+    let slug = remote_url(repo, &remote).and_then(|url| github_slug(&url));
+    Ok((remote, slug))
+}
+
+fn choose_remote(names: &[String], url: impl Fn(&str) -> Option<String>) -> String {
+    let on_github = |name: &str| url(name).and_then(|url| github_slug(&url)).is_some();
+    if names.iter().any(|name| name == "origin") && on_github("origin") {
+        return "origin".into();
+    }
+    let hub: Vec<&String> = names.iter().filter(|name| on_github(name)).collect();
+    match hub.as_slice() {
+        [only] => (*only).clone(),
+        _ => "origin".into(),
+    }
+}
+
+/// The base is git config `keel.base`, else `<remote>/HEAD`, else the GitHub
+/// default branch (remembered as `<remote>/HEAD`), else `main`.
+pub(crate) fn upstream(repo: &Path) -> Result<Upstream> {
+    let (remote, slug) = publish_remote(repo)?;
+    let base = pick_base(repo, &remote, slug.as_deref());
+    Ok(Upstream { remote, slug, base })
+}
+
+fn pick_base(repo: &Path, remote: &str, slug: Option<&str>) -> String {
+    if let Some(base) = config_value(repo, "keel.base").filter(|base| check_rev(base).is_ok()) {
+        return base;
+    }
+    let head = format!("refs/remotes/{remote}/HEAD");
+    if let Ok(target) = git_text(repo, &["symbolic-ref", "--quiet", &head]) {
+        let prefix = format!("refs/remotes/{remote}/");
+        if let Some(base) = target.trim().strip_prefix(&prefix) {
+            if check_rev(base).is_ok() {
+                return base.to_string();
+            }
+        }
+    }
+    if let Some(slug) = slug {
+        let args: Vec<String> = ["repo", "view", slug, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        if let Ok(name) = gh_text(repo, Path::new("gh"), &args) {
+            let name = name.trim();
+            if !name.is_empty() && check_rev(name).is_ok() {
+                let _ = git_ok(
+                    repo,
+                    &["symbolic-ref", &head, &format!("refs/remotes/{remote}/{name}")],
+                );
+                return name.to_string();
+            }
+        }
+    }
+    "main".into()
+}
+
+fn config_value(repo: &Path, key: &str) -> Option<String> {
+    git_text(repo, &["config", "--get", key])
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && !value.starts_with('-'))
+}
+
+fn remote_url(repo: &Path, name: &str) -> Option<String> {
+    git_text(repo, &["remote", "get-url", name]).ok().map(|url| url.trim().to_string())
+}
+
+/// `git <args>` against the remote. When that fails and the remote is on
+/// GitHub, once more against its https URL with gh's credentials and without
+/// the global config, whose `insteadOf` turns https back into an ssh key that
+/// may not reach the repo. `build` gets the remote name or the URL.
+fn remote_git(
+    repo: &Path,
+    remote: &str,
+    slug: Option<&str>,
+    build: impl Fn(&str) -> Vec<String>,
+) -> Result<Output> {
+    let named = build(remote);
+    let named: Vec<&str> = named.iter().map(String::as_str).collect();
+    let err = match git_ok(repo, &named) {
+        Ok(output) => return Ok(output),
+        Err(err) => err,
+    };
+    let Some(slug) = slug else {
+        return Err(err);
+    };
+    let url = format!("https://github.com/{slug}.git");
+    let args = build(&url);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match git_https(repo, &args) {
+        Ok(output) if output.status.success() => Ok(output),
+        Ok(output) => Err(Error::Invalid(format!("{err}; over https: {}", git_failure(&args, &output)))),
+        Err(second) => Err(Error::Invalid(format!("{err}; over https: {second}"))),
+    }
+}
+
+fn git_https(repo: &Path, args: &[&str]) -> Result<Output> {
+    let mut full = vec!["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"];
+    full.extend_from_slice(args);
+    git_cmd_env(repo, &full, &[("GIT_CONFIG_GLOBAL", "/dev/null")])
+}
+
+/// `<remote>/<base>` brought up to date.
+fn fetch_base(repo: &Path, up: &Upstream) -> Result<()> {
+    let spec = format!("+refs/heads/{0}:refs/remotes/{1}/{0}", up.base, up.remote);
+    remote_git(repo, &up.remote, up.slug.as_deref(), |target| {
+        vec!["fetch".into(), "--no-tags".into(), target.into(), spec.clone()]
+    })?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,6 +431,10 @@ fn git_failure(args: &[&str], output: &Output) -> Error {
 }
 
 fn git_cmd(repo: &Path, args: &[&str]) -> Result<Output> {
+    git_cmd_env(repo, args, &[])
+}
+
+fn git_cmd_env(repo: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Output> {
     let mut cmd = Command::new("git");
     // Hooks run before the primary snapshot. A post-checkout hook could move
     // that checkout. Color would also spend the review diff cap on ANSI.
@@ -311,6 +462,9 @@ fn git_cmd(repo: &Path, args: &[&str]) -> Result<Output> {
         cmd.env_remove(key);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     cmd.stdin(Stdio::null());
     cmd.output().map_err(Error::from)
 }
@@ -1204,27 +1358,32 @@ fn noise_line(line: &str) -> Option<(String, bool)> {
     Some((path.to_string(), untracked))
 }
 
-/// `true` when `origin/<branch>` is missing or is not this commit.
+/// `true` when `<remote>/<branch>` is missing or is not this commit.
 /// A missing remote-tracking ref asks the remote once. The same commit is
 /// remembered locally so the next pass does not call the network.
 pub(crate) fn branch_needs_push(repo: &Path, branch: &str) -> Result<bool> {
     check_rev(branch)?;
     let local = rev_parse(repo, branch)?;
-    if let Ok(remote) = rev_parse(repo, &format!("origin/{branch}")) {
-        return Ok(remote != local);
+    let (remote, slug) = publish_remote(repo)?;
+    if let Ok(tip) = rev_parse(repo, &format!("{remote}/{branch}")) {
+        return Ok(tip != local);
     }
-    match remote_tip(repo, branch)? {
-        Some(remote) if remote == local => {
-            remember_remote(repo, branch, &remote)?;
+    match remote_tip(repo, &remote, slug.as_deref(), branch)? {
+        Some(tip) if tip == local => {
+            remember_remote(repo, &remote, branch, &tip)?;
             Ok(false)
         }
         Some(_) | None => Ok(true),
     }
 }
 
-fn remote_tip(repo: &Path, branch: &str) -> Result<Option<String>> {
+fn remote_tip(repo: &Path, remote: &str, slug: Option<&str>, branch: &str) -> Result<Option<String>> {
     check_rev(branch)?;
-    let text = git_text(repo, &["ls-remote", "--heads", "origin", branch])?;
+    let output = remote_git(repo, remote, slug, |target| {
+        vec!["ls-remote".into(), "--heads".into(), target.into(), branch.into()]
+    })?;
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| Error::Invalid("git output is not utf-8".into()))?;
     let want = format!("refs/heads/{branch}");
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -1242,14 +1401,14 @@ fn is_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn remember_remote(repo: &Path, branch: &str, sha: &str) -> Result<()> {
+fn remember_remote(repo: &Path, remote: &str, branch: &str, sha: &str) -> Result<()> {
     check_rev(branch)?;
     if !is_sha(sha) {
         return Err(Error::Invalid("remote tip is not a sha".into()));
     }
     git_ok(
         repo,
-        &["update-ref", &format!("refs/remotes/origin/{branch}"), sha],
+        &["update-ref", &format!("refs/remotes/{remote}/{branch}"), sha],
     )?;
     Ok(())
 }
@@ -1307,6 +1466,19 @@ pub(crate) fn pr_mergeable(repo: &Path, url: &str) -> Result<PrMergeable> {
 
 /// `gh pr view --json state,mergedAt,mergeCommit`. Anything but `MERGED` or
 /// `CLOSED` counts as open, so an unknown answer never closes a card.
+/// The head branch of a pull request, read from GitHub with `gh`.
+pub(crate) fn pr_head(repo: &Path, url: &str) -> Result<String> {
+    if !crate::state::https_url(url) || !url.starts_with("https://github.com/") {
+        return Err(Error::Invalid("pull request url must be https://github.com/...".into()));
+    }
+    let args: Vec<String> = ["pr", "view", url, "--json", "headRefName", "--jq", ".headRefName"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    let head = gh_text(repo, Path::new("gh"), &args)?;
+    Ok(head.trim().to_string())
+}
+
 pub(crate) fn classify_pr_remote(text: &str) -> Result<crate::state::PrRemote> {
     let value: serde_json::Value = serde_json::from_str(text.trim())
         .map_err(|err| Error::Invalid(format!("gh pr view is not JSON: {err}")))?;
@@ -1343,7 +1515,7 @@ pub(crate) fn pr_remote(repo: &Path, url: &str) -> Result<crate::state::PrRemote
     classify_pr_remote(&text)
 }
 
-/// Fetch `origin/main` and merge it into `branch` in the `pr` worktree.
+/// Fetch `<remote>/<base>` and merge it into `branch` in the `pr` worktree.
 /// The primary checkout is not moved. A clean merge is not pushed here.
 pub(crate) fn begin_pr_merge(
     data_dir: &Path,
@@ -1359,9 +1531,14 @@ pub(crate) fn begin_pr_merge(
     if base_branch(branch) {
         return Err(Error::Invalid(format!("{branch} is the pull request base")));
     }
+    let up = upstream(repo)?;
+    if branch == up.base {
+        return Err(Error::Invalid(format!("{branch} is the pull request base")));
+    }
     let _lock = lock_common(repo)?;
-    git_ok(repo, &["fetch", "--no-tags", "origin", "main"])?;
-    rev_parse(repo, "origin/main")?;
+    fetch_base(repo, &up)?;
+    let base_ref = format!("{}/{}", up.remote, up.base);
+    rev_parse(repo, &base_ref)?;
     let worktree = crate::config::worktree_slot(data_dir, work_root, item_id, "pr");
     ensure_pr_checkout(repo, &worktree, branch)?;
     if conflicts_open(&worktree)? {
@@ -1372,7 +1549,7 @@ pub(crate) fn begin_pr_merge(
     if tracked_dirty(&porcelain) {
         return Err(Error::Invalid("pull request worktree is dirty".into()));
     }
-    match merge_ref(&worktree, "origin/main", false)? {
+    match merge_ref(&worktree, &base_ref, false)? {
         MergeResult::Clean => {
             let sha = rev_parse(&worktree, "HEAD")?;
             Ok(PrMergeStart::Clean { sha })
@@ -1540,7 +1717,8 @@ pub(crate) fn publish_feature_pr(
     if branch_needs_push(repo, branch)? {
         push_feature_branch(repo, branch)?;
     }
-    ensure_pr(repo, Path::new("gh"), branch, title, body)
+    let up = upstream(repo)?;
+    ensure_pr(repo, Path::new("gh"), &up, branch, title, body)
 }
 
 /// An open pull request for `branch` into `main` on this repo, if `gh` lists one.
@@ -1548,16 +1726,28 @@ pub(crate) fn open_feature_pr(repo: &Path, branch: &str) -> Result<Option<String
     if base_branch(branch) {
         return Ok(None);
     }
-    listed_open_pr(repo, Path::new("gh"), branch)
+    let up = upstream(repo)?;
+    listed_open_pr(repo, Path::new("gh"), &up, branch)
 }
 
 fn push_branch(repo: &Path, branch: &str) -> Result<()> {
     check_rev(branch)?;
+    let (remote, slug) = publish_remote(repo)?;
     // Fetch first so an existing remote branch is an update. Two creates at
     // once are what GitHub rejects with "reference already exists".
-    let spec = format!("refs/heads/{branch}:refs/remotes/origin/{branch}");
-    let _ = git_ok(repo, &["fetch", "--no-tags", "origin", &spec]);
-    git_ok(repo, &["push", "--no-follow-tags", "-u", "origin", branch])?;
+    let spec = format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    let _ = remote_git(repo, &remote, slug.as_deref(), |target| {
+        vec!["fetch".into(), "--no-tags".into(), target.into(), spec.clone()]
+    });
+    let head = format!("refs/heads/{branch}:refs/heads/{branch}");
+    remote_git(repo, &remote, slug.as_deref(), |target| {
+        vec!["push".into(), "--no-follow-tags".into(), target.into(), head.clone()]
+    })?;
+    // A push to the URL does not move the tracking ref. The next pass reads it.
+    let sha = rev_parse(repo, branch)?;
+    remember_remote(repo, &remote, branch, &sha)?;
+    let _ = git_ok(repo, &["config", &format!("branch.{branch}.remote"), &remote]);
+    let _ = git_ok(repo, &["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")]);
     Ok(())
 }
 
@@ -1565,33 +1755,43 @@ pub(crate) fn base_branch(branch: &str) -> bool {
     branch == "main" || branch == "master"
 }
 
-fn ensure_pr(repo: &Path, gh: &Path, branch: &str, title: &str, body: &str) -> Result<String> {
+fn ensure_pr(
+    repo: &Path,
+    gh: &Path,
+    up: &Upstream,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<String> {
     check_rev(branch)?;
-    if let Some(url) = listed_open_pr(repo, gh, branch)? {
+    if branch == up.base {
+        return Err(Error::Invalid(format!("{branch} is the pull request base")));
+    }
+    if let Some(url) = listed_open_pr(repo, gh, up, branch)? {
         return Ok(url);
     }
-    let args = pr_args(
-        repo,
+    let args = up_pr_args(
+        up,
         &[
-            "pr", "create", "--draft", "--base", "main", "--head", branch, "--title", title,
+            "pr", "create", "--draft", "--base", &up.base, "--head", branch, "--title", title,
             "--body", body,
         ],
-    )?;
+    );
     match gh_text(repo, gh, &args) {
         Ok(created) => accept_pr_url(created.trim()),
-        Err(err) if pr_already_open(&err) => listed_open_pr(repo, gh, branch)?.ok_or(err),
+        Err(err) if pr_already_open(&err) => listed_open_pr(repo, gh, up, branch)?.ok_or(err),
         Err(err) => Err(err),
     }
 }
 
-fn listed_open_pr(repo: &Path, gh: &Path, branch: &str) -> Result<Option<String>> {
-    let args = pr_args(
-        repo,
+fn listed_open_pr(repo: &Path, gh: &Path, up: &Upstream, branch: &str) -> Result<Option<String>> {
+    let args = up_pr_args(
+        up,
         &[
             "pr",
             "list",
             "--base",
-            "main",
+            &up.base,
             "--head",
             branch,
             "--state",
@@ -1599,7 +1799,7 @@ fn listed_open_pr(repo: &Path, gh: &Path, branch: &str) -> Result<Option<String>
             "--json",
             "url,headRefName,isCrossRepository",
         ],
-    )?;
+    );
     let listed = gh_text(repo, gh, &args)?;
     let value: serde_json::Value = serde_json::from_str(&listed)
         .map_err(|err| Error::Invalid(format!("gh pr list is not JSON: {err}")))?;
@@ -1633,13 +1833,22 @@ fn own_pr_url<'a>(value: &'a serde_json::Value, branch: &str) -> Option<&'a str>
 }
 
 fn pr_args(repo: &Path, tail: &[&str]) -> Result<Vec<String>> {
+    let (_, slug) = publish_remote(repo)?;
+    Ok(slug_args(slug.as_deref(), tail))
+}
+
+fn up_pr_args(up: &Upstream, tail: &[&str]) -> Vec<String> {
+    slug_args(up.slug.as_deref(), tail)
+}
+
+fn slug_args(slug: Option<&str>, tail: &[&str]) -> Vec<String> {
     let mut args = Vec::new();
-    if let Some(slug) = origin_slug(repo)? {
+    if let Some(slug) = slug {
         args.push("--repo".into());
-        args.push(slug);
+        args.push(slug.to_string());
     }
     args.extend(tail.iter().copied().map(str::to_string));
-    Ok(args)
+    args
 }
 
 pub(crate) fn origin_slug(repo: &Path) -> Result<Option<String>> {
@@ -1948,11 +2157,103 @@ mod land_tests {
 #[cfg(test)]
 mod pr_tests {
     use super::{
-        base_branch, branch_needs_push, ensure_pr, git_ok, init_repo, publish_feature_pr,
-        push_branch, rev_parse,
+        base_branch, branch_needs_push, choose_remote, ensure_local_branch, ensure_pr, git_ok,
+        init_repo, publish_feature_pr, push_branch, rev_parse, upstream, Upstream,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
+
+    fn example_up() -> Upstream {
+        Upstream { remote: "origin".into(), slug: None, base: "main".into() }
+    }
+
+    fn github_up() -> Upstream {
+        Upstream { remote: "origin".into(), slug: Some("example/repo".into()), base: "main".into() }
+    }
+
+    #[test]
+    fn the_github_remote_publishes_when_origin_is_not_github() {
+        let urls = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs.iter().find(|(n, _)| *n == name).map(|(_, url)| url.to_string())
+            }
+        };
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        static ARCHIVED: [(&str, &str); 2] = [
+            ("origin", "git@gitlab.example:team/archived.git"),
+            ("gh", "ssh://git@github.com/Org/repo.git"),
+        ];
+        assert_eq!(choose_remote(&names(&["gh", "origin"]), urls(&ARCHIVED)), "gh");
+        static BOTH: [(&str, &str); 2] = [
+            ("origin", "git@github.com:me/repo.git"),
+            ("up", "git@github.com:org/repo.git"),
+        ];
+        assert_eq!(choose_remote(&names(&["origin", "up"]), urls(&BOTH)), "origin");
+        static TWO: [(&str, &str); 3] = [
+            ("origin", "/srv/bare.git"),
+            ("a", "git@github.com:org/a.git"),
+            ("b", "git@github.com:org/b.git"),
+        ];
+        assert_eq!(choose_remote(&names(&["origin", "a", "b"]), urls(&TWO)), "origin");
+        static NONE: [(&str, &str); 1] = [("origin", "/srv/bare.git")];
+        assert_eq!(choose_remote(&names(&["origin"]), urls(&NONE)), "origin");
+    }
+
+    #[test]
+    fn a_named_remote_and_base_carry_the_branch_and_the_push() {
+        let root = scratch();
+        let archive = root.join("archive.git");
+        let live = root.join("live.git");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        for bare in [&archive, &live] {
+            git_ok(&root, &["init", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        }
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        git_ok(&repo, &["remote", "add", "origin", archive.to_str().unwrap()]).unwrap();
+        git_ok(&repo, &["remote", "add", "live", live.to_str().unwrap()]).unwrap();
+        git_ok(&repo, &["push", "origin", "main"]).unwrap();
+        git_ok(&repo, &["checkout", "-b", "develop"]).unwrap();
+        std::fs::write(repo.join("new.txt"), "develop only\n").unwrap();
+        git_ok(&repo, &["add", "new.txt"]).unwrap();
+        git_ok(&repo, &["commit", "-m", "develop"]).unwrap();
+        git_ok(&repo, &["push", "live", "develop"]).unwrap();
+        let develop = rev_parse(&repo, "develop").unwrap();
+        git_ok(&repo, &["checkout", "main"]).unwrap();
+        git_ok(&repo, &["branch", "-D", "develop"]).unwrap();
+
+        // No GitHub remote: origin and main, as before.
+        let before = upstream(&repo).unwrap();
+        assert_eq!((before.remote.as_str(), before.base.as_str()), ("origin", "main"));
+
+        git_ok(&repo, &["config", "keel.remote", "live"]).unwrap();
+        git_ok(&repo, &["config", "keel.base", "develop"]).unwrap();
+        let up = upstream(&repo).unwrap();
+        assert_eq!((up.remote.as_str(), up.base.as_str()), ("live", "develop"));
+
+        assert!(ensure_local_branch(&repo, "develop").is_err());
+        ensure_local_branch(&repo, "feat/x").unwrap();
+        assert_eq!(rev_parse(&repo, "feat/x").unwrap(), develop);
+
+        assert!(branch_needs_push(&repo, "feat/x").unwrap());
+        push_branch(&repo, "feat/x").unwrap();
+        assert_eq!(rev_parse(&live, "refs/heads/feat/x").unwrap(), develop);
+        assert!(rev_parse(&archive, "refs/heads/feat/x").is_err());
+        assert!(!branch_needs_push(&repo, "feat/x").unwrap());
+
+        git_ok(&repo, &["config", "--unset", "keel.base"]).unwrap();
+        git_ok(
+            &repo,
+            &["symbolic-ref", "refs/remotes/live/HEAD", "refs/remotes/live/develop"],
+        )
+        .unwrap();
+        assert_eq!(upstream(&repo).unwrap().base, "develop");
+
+        git_ok(&repo, &["config", "keel.remote", "nope"]).unwrap();
+        assert!(upstream(&repo).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn scratch() -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -2030,7 +2331,7 @@ mod pr_tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms.clone()).unwrap();
         std::env::set_var("KEEL_GH_LOG", &log);
-        let url = ensure_pr(&repo, &script, "feat/one", "Title", "Body").unwrap();
+        let url = ensure_pr(&repo, &script, &example_up(), "feat/one", "Title", "Body").unwrap();
         assert_eq!(url, "https://github.com/example/repo/pull/4");
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(
@@ -2051,7 +2352,7 @@ mod pr_tests {
         .unwrap();
         std::fs::set_permissions(&script, perms).unwrap();
         std::env::set_var("KEEL_GH_LOG", &created);
-        let url = ensure_pr(&repo, &script, "feat/two", "Title <x>", "Body").unwrap();
+        let url = ensure_pr(&repo, &script, &example_up(), "feat/two", "Title <x>", "Body").unwrap();
         assert_eq!(url, "https://github.com/example/repo/pull/9");
         let text = std::fs::read_to_string(&created).unwrap();
         assert!(text.contains("--draft"), "{text}");
@@ -2120,7 +2421,7 @@ mod pr_tests {
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
-        let url = ensure_pr(&repo, &script, "feat/one", "Title", "Body").unwrap();
+        let url = ensure_pr(&repo, &script, &example_up(), "feat/one", "Title", "Body").unwrap();
         assert_eq!(url, "https://github.com/example/repo/pull/7");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2157,7 +2458,7 @@ mod pr_tests {
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
-        let url = ensure_pr(&repo, &script, "feat/one", "Title", "Body").unwrap();
+        let url = ensure_pr(&repo, &script, &github_up(), "feat/one", "Title", "Body").unwrap();
         assert_eq!(url, "https://github.com/example/repo/pull/8");
         let text = std::fs::read_to_string(&log).unwrap();
         assert!(text.contains("--repo example/repo pr list"), "{text}");

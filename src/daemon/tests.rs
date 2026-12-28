@@ -162,6 +162,14 @@ fn the_plan_route_is_for_a_person_not_a_tool() {
     let id = item["id"].as_str().unwrap();
     let tool = post(&cfg, &format!("/v1/items/{id}/plan"), json!({}));
     assert_ne!(tool.status, 200, "{}", String::from_utf8_lossy(&tool.body));
+
+    // A pull request links only to a merged card, and only from a person.
+    let url = json!({"url": "https://github.com/example/repo/pull/1"});
+    let tool = post(&cfg, &format!("/v1/items/{id}/pr"), url.clone());
+    assert_ne!(tool.status, 200, "{}", String::from_utf8_lossy(&tool.body));
+    let early = post_cli(&cfg, &format!("/v1/items/{id}/pr"), url);
+    assert_eq!(early.status, 409, "{}", String::from_utf8_lossy(&early.body));
+    assert!(String::from_utf8_lossy(&early.body).contains("merged card"));
     drop(running);
 }
 

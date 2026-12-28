@@ -1193,6 +1193,7 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "message"
             | "retry-needs"
             | "plan"
+            | "pr"
     ) {
         return None;
     }
@@ -1371,6 +1372,7 @@ fn mutate_response(
         "message" => item_action(target, action, || message_create_response(shared, id, req)),
         "retry-needs" => item_action(target, action, || retry_needs_response(shared, id, surface_cli)),
         "plan" => item_action(target, action, || start_plan_response(shared, id, surface_cli)),
+        "pr" => item_action(target, action, || link_pr_response(shared, id, req, surface_cli)),
         _ => missing(action),
     }
 }
@@ -1728,6 +1730,61 @@ fn plan_ready(conn: &Connection, id: &str) -> Result<()> {
         return Err(refuse("the card is not filed yet; set the repo first"));
     }
     Ok(())
+}
+
+/// Attach a pull request opened outside Keel to a merged card, so the sweep
+/// tracks it to `remote_merged`. GitHub must say its head is the card's branch.
+fn act_link_pr(shared: &Arc<Shared>, id: &str, url: &str) -> Result<ActDone> {
+    let (repo, branch, state_name) = {
+        let conn = lock_db(&shared.db)?;
+        conn.query_row(
+            "SELECT repo, target_branch, state FROM items WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound(id.to_string()))?
+    };
+    let refuse = |message: String| Error::Conflict { state: state_name.clone(), message };
+    if state_name != "merged" {
+        return Err(refuse("a pull request is linked to a merged card".into()));
+    }
+    let (Some(repo), Some(branch)) = (repo, branch) else {
+        return Err(refuse("the card has no repo and branch".into()));
+    };
+    let head = crate::git::pr_head(Path::new(&repo), url)?;
+    if head != branch {
+        return Err(refuse(format!("that pull request is from {head}, not {branch}")));
+    }
+    {
+        let mut conn = lock_db(&shared.db)?;
+        state::record_pr_url(&mut conn, &repo, &branch, url)?;
+    }
+    let _ = publish_card(shared, id);
+    Ok(ActDone { id: id.to_string(), state: state_name, detail: format!("pr {url}") })
+}
+
+fn link_pr_response(shared: &Arc<Shared>, id: &str, req: &Request, surface_cli: bool) -> Response {
+    if let Err(err) = require_cli(surface_cli) {
+        return fail(err);
+    }
+    let url = match json_object(&req.body).and_then(|obj| required_string(&obj, "url")) {
+        Ok(url) => url,
+        Err(err) => return fail(err),
+    };
+    match act_link_pr(shared, id, &url) {
+        Ok(done) => Response::json(
+            200,
+            json!({"id": done.id, "state": done.state, "detail": done.detail}),
+        ),
+        Err(err) => fail(err),
+    }
 }
 
 fn start_plan_response(shared: &Arc<Shared>, id: &str, surface_cli: bool) -> Response {

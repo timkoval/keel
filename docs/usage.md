@@ -306,7 +306,7 @@ Each implementing job has its own local branch, `keel/<item>/<job>`, in its own 
 
 When every leaf is accepted, Keel cherry-picks that job's commits, in order, onto `keel/<item>/integrate`, then merges that branch into the feature branch and deletes the job branches. The cherry-pick does not create a merge commit. The board state `merged` means that finished. `main` on this machine and `main` on GitHub are unchanged.
 
-The daemon then pushes that feature branch and opens one draft pull request into `main`. Cards that share a feature branch share that one request. The link is on the board card, next to plan, and on the item card. `main` and `master` are not pushed. Keel does not merge the pull request. You do that on GitHub. See [Pull requests](#pull-requests).
+The daemon then pushes that feature branch and opens one draft pull request into the repo's base, `main` unless the repo names another (see [Pull requests](#pull-requests)). Cards that share a feature branch share that one request. The link is on the board card, next to plan, and on the item card. `main` and `master` are not pushed. Keel does not merge the pull request. You do that on GitHub. See [Pull requests](#pull-requests).
 
 A merged card with that link has a resolve conflicts button. It merges `origin/main` into the feature branch. A clean merge is pushed and no agent starts. A conflict uses the same fixer and resolution review, then the daemon pushes the branch. The GitHub pull request stays open.
 
@@ -377,6 +377,10 @@ auto_plan = true
 Accepted job commits are cherry-picked onto `keel/<item>/integrate`, oldest first. That join does not write a merge commit. The integrate branch is still merged into the feature branch.
 
 The GitHub request is a draft. Keel does not merge it.
+
+The request goes to the repo's publish remote and base. The remote is git config `keel.remote` when set, else `origin` when it is on GitHub, else the repo's only GitHub remote, else `origin`. The base is `keel.base` when set, else `<remote>/HEAD`, else the GitHub default branch (Keel remembers it as `<remote>/HEAD`), else `main`. A new feature branch starts from that base, and a pull-request conflict merges that base in. A push, fetch, or `ls-remote` that fails over the remote's own URL is tried once more over `https://github.com/<owner>/<repo>.git` with `gh auth git-credential` and without the global git config, so an `insteadOf` that turns https into ssh does not apply. Set it by hand with `git config keel.remote gh` and `git config keel.base develop` in the checkout.
+
+`keel pr ID URL` links a pull request opened by hand to a `merged` card. Keel reads its head branch with `gh` and refuses one that is not the card's branch. From then on the sweep tracks it as if Keel had opened it.
 
 With no `pr_skill`, the draft title is the plan's first code job, kept to about 72 characters, and the body is the plan summary. The card title is not used. A branch with no plan uses the branch name.
 

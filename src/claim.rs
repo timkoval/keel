@@ -1941,7 +1941,7 @@ fn build_prompt(
             }
             if pr {
                 out.push_str(
-                    "The worktree is the pull request branch with origin/main merged in. Finish that merge. Read both sides of every conflicted file and keep the behavior from both. Do not pick one side and drop the other.\n",
+                    "The worktree is the pull request branch with origin/main merged in (or the base branch the repo names). Finish that merge. Read both sides of every conflicted file and keep the behavior from both. Do not pick one side and drop the other.\n",
                 );
             } else {
                 out.push_str(
