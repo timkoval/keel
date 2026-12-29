@@ -174,6 +174,32 @@ fn the_plan_route_is_for_a_person_not_a_tool() {
 }
 
 #[test]
+fn a_review_claim_released_a_second_later_never_ran() {
+    let conn = crate::db::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    let add = |at: &str, kind: &str, detail: &str| {
+        conn.execute(
+            "INSERT INTO events (at, actor, item_id, job_id, kind, from_state, to_state, detail)
+             VALUES (?1, 'x', 'k_1', 'j_1', ?2, 'ready_for_review', 'in_review', ?3)",
+            params![at, kind, detail],
+        )
+        .unwrap();
+    };
+    add("2026-12-29T12:25:07Z", "claim", "review");
+    add("2026-12-29T12:25:08Z", "release", "");
+    assert_eq!(open_claim_at(&conn, "job_id", "j_1", "review", "in_review", 5).unwrap(), None);
+    // With no grace (plans), only a release in the same second is dropped.
+    assert!(open_claim_at(&conn, "job_id", "j_1", "review", "in_review", 0).unwrap().is_some());
+    // A review that ran for a minute still counts.
+    add("2026-12-29T12:30:00Z", "claim", "review");
+    add("2026-12-29T12:31:00Z", "release", "");
+    assert_eq!(
+        open_claim_at(&conn, "job_id", "j_1", "review", "in_review", 5).unwrap().as_deref(),
+        Some("2026-12-29T12:30:00Z")
+    );
+}
+
+#[test]
 fn project_files_tag_new_cards_and_a_person_moves_them() {
     let _rm = Rm(scratch_dir());
     let dir = _rm.0.join("config/projects");
