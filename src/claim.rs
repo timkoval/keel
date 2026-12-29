@@ -1836,7 +1836,7 @@ fn build_prompt(
                         "Result schema (JSON object):\n{\"summary\":\"\",\"messages\":[{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]}\n",
                     );
                     out.push_str(
-                        "summary is required. It is what the board shows next to the accept button. messages is optional. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both.\n",
+                        "summary is required. It is what the board shows next to the accept button. messages is optional. Omit to and the card's reply target is used. To reach someone else, set to to their Teams chat id (19:...) and name them first in mentions. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both.\n",
                     );
                     out.push_str(&format!("Output path: {}\n\n", output_path.display()));
                 }
@@ -2057,7 +2057,7 @@ fn build_prompt(
                 "ready is true only when this dry run can be applied. false keeps approve hidden. summary is required then, and it is the note on the board.\n",
             );
             out.push_str(
-                "You cannot post to Teams. messages is optional. When it is set, it replaces this card's unsent agent drafts. Omit it and those drafts stay. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
+                "You cannot post to Teams. messages is optional. When it is set, it replaces this card's unsent agent drafts. Omit it and those drafts stay. Omit to and the card's reply target is used. To reach someone else, set to to their Teams chat id (19:...) and name them first in mentions. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
             );
             push_manual_step_guidance(&mut out, "ready", "dry-run");
             out.push_str("A durable needs step can be returned in needs instead of holding the session: label, the exact command the person runs, and an optional check command. Include ready (false while the step blocks) and a non-empty summary. The card shows Needs you and R retries without a note.\n");
@@ -2091,7 +2091,7 @@ fn build_prompt(
                     "Result schema (JSON object):\n{\"summary\":\"\",\"applied\":false,\"reply\":\"\",\"needs\":[{\"label\":\"\",\"command\":\"\",\"check\":\"\"}],\"messages\":[{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]}\n",
                 );
                 out.push_str(
-                    "You cannot post to Teams. When applied is true, reply or messages is required. Each one is a draft a person sends. Plain text, not HTML. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both.\n",
+                    "You cannot post to Teams. When applied is true, reply or messages is required. Each one is a draft a person sends. Plain text, not HTML. Omit to and the card's reply target is used. To reach someone else, set to to their Teams chat id (19:...) and name them first in mentions. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both.\n",
                 );
             } else {
                 out.push_str(
@@ -2156,7 +2156,7 @@ fn push_schema(out: &mut String, output_path: &Path) {
         "kind is code, findings, or manual. Omit it and the job is code. code changes the repo and commits, or reports summary or skipped when it does not. findings write the result and do not commit; skipped names the case that did not apply. manual does the side work and waits for a person. Put kind on each leaf. A container is only a label.\n",
     );
     out.push_str(
-        "You cannot post to Teams. messages is optional: [{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]. When someone should hear something, add a draft. Omit to and the card's reply target is used. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
+        "You cannot post to Teams. messages is optional: [{\"text\":\"\",\"to\":null,\"mentions\":[{\"id\":\"\",\"name\":\"\"}],\"why\":\"\"}]. When someone should hear something, add a draft. Omit to and the card's reply target is used. To reach someone else, set to to their Teams chat id (19:...) and name them first in mentions. mentions names who is notified. id is their Entra user id. Write @Name in the text where that person goes. Omit mentions and the sender is mentioned when they are a person. mention is one person. Do not set both. A person sends it.\n",
     );
     out.push_str(&format!("Output path: {}\n\n", output_path.display()));
 }
