@@ -2309,6 +2309,37 @@ fn discard_unsent_agent_drafts(tx: &Transaction, item_id: &str) -> Result<()> {
 
 /// `mentions` is the list the flow posts. `mention` is the older single person.
 /// The list requires an Entra id. The single object does not, so a stored sender-shaped id still drafts.
+/// A draft's `to`: a reply object, or a bare Teams chat id (`19:...`). When the
+/// sender is missing, the first mention is the sender, so the label and the
+/// default mention name the person the draft is for.
+fn draft_to(value: &serde_json::Value, mentions: &[(String, String)]) -> Result<serde_json::Value> {
+    let mut target = match value {
+        serde_json::Value::String(chat) => {
+            let chat = chat.trim();
+            if !chat.starts_with("19:") {
+                return Err(Error::Invalid(
+                    "message to is a Teams chat id (19:...) or a reply object".into(),
+                ));
+            }
+            serde_json::json!({ "kind": "chat", "chatId": chat })
+        }
+        serde_json::Value::Object(_) => value.clone(),
+        _ => return Err(Error::Invalid("message to is a Teams chat id (19:...) or a reply object".into())),
+    };
+    let obj = target.as_object_mut().expect("object");
+    if !obj.contains_key("senderId") {
+        let Some((id, name)) = mentions.first() else {
+            return Err(Error::Invalid(
+                "a message to a new chat needs mentions naming who it is for".into(),
+            ));
+        };
+        obj.insert("senderId".into(), serde_json::json!(id));
+        obj.insert("senderName".into(), serde_json::json!(name));
+        obj.insert("senderKind".into(), serde_json::json!("person"));
+    }
+    Ok(target)
+}
+
 fn draft_mentions(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<Vec<(String, String)>> {
@@ -2404,14 +2435,14 @@ fn message_drafts_from(
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| Error::Invalid("message text is required".into()))?
             .to_string();
+        let mentions = draft_mentions(obj)?;
         let target_json = match obj.get("to") {
             None | Some(serde_json::Value::Null) => None,
             Some(value) => {
-                let target = crate::teams::parse_reply_to(value)?;
+                let target = crate::teams::parse_reply_to(&draft_to(value, &mentions)?)?;
                 Some(crate::teams::target_json(&target))
             }
         };
-        let mentions = draft_mentions(obj)?;
         drafts.push(MessageDraft {
             text,
             target_json,
@@ -6296,6 +6327,34 @@ mod tests {
             "messages": [{"text": "hi", "mentions": [{"id": "aad-1", "name": "Yuki"}]}]
         });
         assert!(message_drafts_from(bad.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_draft_to_a_bare_chat_id_names_its_first_mention() {
+        let mention = vec![("00000000-0000-4000-8000-000000000001".to_string(), "Pat Example".to_string())];
+        let to = draft_to(&serde_json::json!("19:abc_def@unq.gbl.spaces"), &mention).unwrap();
+        let target = crate::teams::parse_reply_to(&to).unwrap();
+        assert_eq!(target.kind, "chat");
+        assert_eq!(target.chat_id.as_deref(), Some("19:abc_def@unq.gbl.spaces"));
+        assert_eq!(target.sender_name, "Pat Example");
+        assert_eq!(target.sender_kind, "person");
+        // An object with no sender takes the mention too.
+        let to = draft_to(&serde_json::json!({"kind": "chat", "chatId": "19:x@thread.v2"}), &mention).unwrap();
+        assert!(crate::teams::parse_reply_to(&to).is_ok());
+        let err = draft_to(&serde_json::json!("19:abc@unq.gbl.spaces"), &[]).unwrap_err();
+        assert!(err.to_string().contains("needs mentions"), "{err}");
+        assert!(draft_to(&serde_json::json!("Pat Example"), &mention).is_err());
+        assert!(draft_to(&serde_json::json!(7), &mention).is_err());
+        let mut object = serde_json::Map::new();
+        object.insert("messages".into(), serde_json::json!([{
+            "text": "Hi @Pat Example",
+            "to": "19:abc_def@unq.gbl.spaces",
+            "mentions": [{"id": "00000000-0000-4000-8000-000000000001", "name": "Pat Example"}],
+            "why": "owner"
+        }]));
+        let drafts = message_drafts_from(&object).unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert!(drafts[0].target_json.as_deref().unwrap().contains("19:abc_def@unq.gbl.spaces"));
     }
 
     #[test]
