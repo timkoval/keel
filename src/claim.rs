@@ -1427,10 +1427,14 @@ fn place_worktree(
         if reuse {
             return Ok(());
         }
-        // A finished plan or revise leaves its slot behind. That slot is ours.
-        // Remove it and create a fresh detached checkout. Implement and review
-        // still refuse a checkout they do not own.
-        if matches!(role, Role::Plan | Role::Revise) {
+        // A finished plan or revise leaves its slot behind, and so does a
+        // review: after a fix, or after an earlier job's accept moves the base,
+        // the next review starts at another commit. A detached slot holds no
+        // work, so remove it and create a fresh detached checkout. Implement
+        // still refuses a checkout it does not own, and so does review when
+        // the slot is on a branch.
+        let detached_review = role == Role::Review && found.branch == "HEAD";
+        if matches!(role, Role::Plan | Role::Revise) || detached_review {
             git::remove_worktree(repo, worktree)?;
         } else {
             return Err(Error::Invalid(format!(
@@ -2206,6 +2210,43 @@ fn resolve_under(data_dir: &Path, rel: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_review_slot_left_at_another_commit_is_made_again() {
+        let root = std::env::temp_dir().join(format!(
+            "keel-review-slot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = root.join("repo");
+        let old = crate::git::init_repo(&repo);
+        let new = crate::git::commit_file(&repo, "next", b"two\n");
+        let slot = root.join("j_1-review");
+        crate::git::add_detached(&repo, &slot, &old).unwrap();
+        let mut partial = PartialTree {
+            repo: repo.clone(),
+            worktree: None,
+            branch: None,
+            diff_path: None,
+            prompt_path: None,
+            keep: true,
+        };
+        place_worktree(&mut partial, &repo, &slot, Role::Review, "", &new).unwrap();
+        assert_eq!(crate::git::rev_parse(&slot, "HEAD").unwrap(), new);
+        // A branch checkout in the review slot is still refused.
+        crate::git::remove_worktree(&repo, &slot).unwrap();
+        let added = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["worktree", "add", "-b", "side", slot.to_str().unwrap(), &old])
+            .output()
+            .unwrap();
+        assert!(added.status.success());
+        assert!(place_worktree(&mut partial, &repo, &slot, Role::Review, "", &new).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
     use crate::db::open_in_memory;
     use crate::state::RawIntake;
