@@ -965,7 +965,37 @@ fn finding_text(value: &Value) -> Option<String> {
             }
         }
     }
-    None
+    // Reviewers also write {severity, file, title, detail, fix}. Any other
+    // object is kept whole, so a finding is never dropped.
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    let head = match (field("title"), field("detail")) {
+        (Some(title), Some(detail)) => format!("{title}: {detail}"),
+        (Some(text), None) | (None, Some(text)) => text.to_string(),
+        (None, None) => {
+            let object = value.as_object()?;
+            if object.is_empty() {
+                return None;
+            }
+            return Some(value.to_string());
+        }
+    };
+    let mut line = match field("severity") {
+        Some(severity) => format!("[{severity}] {head}"),
+        None => head,
+    };
+    if let Some(file) = field("file") {
+        line.push_str(&format!(" ({file})"));
+    }
+    if let Some(fix) = field("fix") {
+        line.push_str(&format!(" Fix: {fix}"));
+    }
+    Some(line)
 }
 
 pub(crate) fn residual_text(stored: &Value) -> String {
@@ -1825,6 +1855,23 @@ pub fn safe_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_titled_finding_counts_as_risk_and_keeps_its_fix() {
+        let review = serde_json::json!({
+            "verdict": "request_changes",
+            "summary": "one change",
+            "findings": [{"severity": "medium", "file": "pom.xml", "title": "Version moves", "detail": "bc 1.70", "fix": "pin it"}],
+            "residual_risk": "none"
+        })
+        .to_string();
+        assert!(review_has_risk(&review));
+        let (_, note) = review_feedback(&review).unwrap();
+        assert!(note.contains("[medium] Version moves: bc 1.70 (pom.xml) Fix: pin it"), "{note}");
+        let odd = serde_json::json!({"findings": [{"where": "a.rs"}], "residual_risk": "none"}).to_string();
+        assert!(review_has_risk(&odd));
+    }
+
     use super::*;
 
     fn sample_card() -> CardView {
