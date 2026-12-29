@@ -34,6 +34,7 @@ use crate::render::{
 use crate::state::{self, PrRemote, RawIntake};
 
 mod admin;
+mod projects;
 use admin::admin_response;
 mod artifacts_http;
 
@@ -255,6 +256,7 @@ fn serve_with(config: &Config, shutdown: &AtomicBool, auto_revise: bool) -> Resu
         true,
     );
     recover_lost_sessions(&shared, false);
+    projects::tag_untagged(&shared);
     // Do not wait for the first reap. A card left in the inbox is filed now.
     spawn_board_file(&shared);
     let mut next_reap = Instant::now() + Duration::from_secs(30);
@@ -878,7 +880,7 @@ fn board_row(conn: &Connection, item: &render::BoardItemView) -> Result<keel_wir
         title: item.title.clone(),
         state: item.state.clone(),
         updated_at: item.updated_at.clone(),
-        project: item.project.clone(),
+        project: item.project.clone().filter(|tag| !tag.is_empty()),
         latest: item.latest.clone(),
         note: item.note.clone(),
         reason: item.reason.clone(),
@@ -1194,6 +1196,7 @@ fn action_route(path: &str) -> Option<(Target, &str, &str)> {
             | "retry-needs"
             | "plan"
             | "pr"
+            | "project"
     ) {
         return None;
     }
@@ -1373,6 +1376,9 @@ fn mutate_response(
         "retry-needs" => item_action(target, action, || retry_needs_response(shared, id, surface_cli)),
         "plan" => item_action(target, action, || start_plan_response(shared, id, surface_cli)),
         "pr" => item_action(target, action, || link_pr_response(shared, id, req, surface_cli)),
+        "project" => item_action(target, action, || {
+            projects::set_response(shared, id, req, surface_cli)
+        }),
         _ => missing(action),
     }
 }
@@ -2224,7 +2230,7 @@ fn act_inbox(shared: &Arc<Shared>, text: &str) -> Result<ActDone> {
         return Err(Error::Invalid("text is empty".into()));
     }
     let resolved = shared.config.item_adapter("board", None)?;
-    let raw = state::RawIntake {
+    let mut raw = state::RawIntake {
         source: "board".into(),
         external_id: None,
         title: board_placeholder_title(text),
@@ -2236,8 +2242,9 @@ fn act_inbox(shared: &Arc<Shared>, text: &str) -> Result<ActDone> {
         link: None,
         adapter: resolved,
         reply_target: None,
-        project: shared.config.project.clone(),
+        project: None,
     };
+    raw.project = projects::initial_project(shared, &raw);
     let id = {
         let mut conn = lock_db(&shared.db)?;
         state::create_item(&mut conn, raw)?
@@ -7008,7 +7015,7 @@ fn create_response(shared: &Shared, body: &[u8]) -> Response {
     // An omitted tag uses the profile default. An explicit empty tag stays empty,
     // including on a later restart. A duplicate source id does not overwrite it.
     if project_omitted {
-        raw.project = shared.config.project.clone();
+        raw.project = projects::initial_project(shared, &raw);
     }
     let id = {
         let mut conn = match lock_db(&shared.db) {
@@ -7690,6 +7697,7 @@ fn publish_card(shared: &Shared, id: &str) -> Result<()> {
     if !render::safe_id(id) {
         return Err(Error::NotFound(id.to_string()));
     }
+    projects::auto_tag(shared, id);
     let card = {
         let conn = lock_db(&shared.db)?;
         load_card(&conn, id, &shared.config)?

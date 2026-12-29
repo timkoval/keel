@@ -143,6 +143,7 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         Some("reopen") => reopen_cmd(config, &args[1..]),
         Some("plan") => plan_cmd(config, &args[1..]),
         Some("pr") => pr_cmd(config, &args[1..]),
+        Some("project") => project_cmd(config, &args[1..]),
         Some("accept") => accept_cmd(config, &args[1..]),
         Some("reject") => reject_cmd(config, &args[1..]),
         Some("retry") => retry_cmd(config, &args[1..]),
@@ -219,6 +220,9 @@ usage:
   keel reopen ID
   keel plan ID
   keel pr ID URL
+  keel project list|check
+  keel project show NAME [--json]
+  keel project set ID NAME|--clear
   keel accept ID
   keel reject ID TEXT
   keel retry ID
@@ -2248,6 +2252,157 @@ fn pr_cmd(config: &Config, args: &[String]) -> Result<()> {
         args[1]
     );
     Ok(())
+}
+
+const PROJECT_USAGE: &str = "usage: keel project list | show NAME [--json] | check | set ID NAME|--clear";
+
+/// Projects live in `<config>/projects/<name>.toml`. `check` reads the files
+/// here; `list`, `show`, and `set` ask the daemon, which owns the cards.
+fn project_cmd(config: &Config, args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("list") if args.len() == 1 => {
+            let doc = daemon_json(config, "GET", "/v1/projects", None)?;
+            for row in doc["projects"].as_array().into_iter().flatten() {
+                let counts = &row["counts"];
+                let mark = if row["file"].as_bool() == Some(true) { "" } else { " (no file)" };
+                let mark = if row["builtin"].as_bool() == Some(true) { " (built in)" } else { mark };
+                println!(
+                    "{:<24} {:>3} open {:>3} pr {:>3} shipped  {}{}",
+                    row["name"].as_str().unwrap_or(""),
+                    counts["open"].as_u64().unwrap_or(0),
+                    counts["pr_open"].as_u64().unwrap_or(0),
+                    counts["shipped"].as_u64().unwrap_or(0),
+                    row["title"].as_str().unwrap_or(""),
+                    mark,
+                );
+            }
+            for err in doc["errors"].as_array().into_iter().flatten() {
+                eprintln!(
+                    "skipped {}: {}",
+                    err["file"].as_str().unwrap_or(""),
+                    err["error"].as_str().unwrap_or("")
+                );
+            }
+            Ok(())
+        }
+        Some("show") if (2..=3).contains(&args.len()) => {
+            let json_out = match args.get(2).map(String::as_str) {
+                None => false,
+                Some("--json") => true,
+                Some(other) => return Err(Error::Invalid(format!("unknown flag {other}"))),
+            };
+            let name = crate::state::normalize_project(&args[1])?
+                .ok_or_else(|| Error::Invalid(PROJECT_USAGE.into()))?;
+            let doc = daemon_json(config, "GET", &format!("/v1/projects/{name}"), None)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+                return Ok(());
+            }
+            print!("{}", project_text(&doc));
+            Ok(())
+        }
+        Some("check") if args.len() == 1 => {
+            let loaded = crate::project::load_all(&config.config_dir);
+            let dir = crate::project::dir(&config.config_dir);
+            if loaded.projects.is_empty() && loaded.errors.is_empty() {
+                println!("no project files in {}", dir.display());
+                return Ok(());
+            }
+            let mut bad = !loaded.errors.is_empty();
+            for known in &loaded.projects {
+                let problems = crate::project::check(known);
+                if problems.is_empty() {
+                    println!("ok    {} ({} components)", known.name, known.components.len());
+                } else {
+                    bad = true;
+                    println!("warn  {}", known.name);
+                    for problem in problems {
+                        println!("      {problem}");
+                    }
+                }
+            }
+            for (path, err) in &loaded.errors {
+                println!("error {}: {err}", path.display());
+            }
+            println!("components are not resolved yet: observability plugins come later");
+            if bad {
+                return Err(Error::Invalid("project files need attention".into()));
+            }
+            Ok(())
+        }
+        Some("set") if args.len() == 3 => {
+            let tag = if args[2] == "--clear" { String::new() } else { args[2].clone() };
+            crate::state::normalize_project(&tag)?;
+            let path = item_action_path(config, &args[1], "project")?;
+            let body = json!({ "project": tag });
+            let done = daemon_json(config, "POST", &path, Some(body.to_string().into_bytes()))?;
+            println!(
+                "{} {}",
+                done["id"].as_str().unwrap_or(""),
+                done["detail"].as_str().unwrap_or("")
+            );
+            Ok(())
+        }
+        _ => Err(Error::Invalid(PROJECT_USAGE.into())),
+    }
+}
+
+fn project_text(doc: &Value) -> String {
+    let mut out = String::new();
+    let text = |key: &str| doc[key].as_str().unwrap_or("").to_string();
+    out.push_str(&format!("{} ({})\n", text("title"), text("name")));
+    if !text("description").is_empty() {
+        out.push_str(&format!("{}\n", text("description")));
+    }
+    let list = |key: &str| -> Vec<String> {
+        doc[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect()
+    };
+    for (label, key) in [("owners", "owners"), ("repos", "repos"), ("runbooks", "runbooks")] {
+        let values = list(key);
+        if !values.is_empty() {
+            out.push_str(&format!("{label}: {}\n", values.join(", ")));
+        }
+    }
+    let components = doc["components"].as_array().cloned().unwrap_or_default();
+    if !components.is_empty() {
+        out.push_str("components:\n");
+        for component in components {
+            let envs: Vec<&str> = component["envs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            out.push_str(&format!(
+                "  {:<20} {} via {} [{}]\n",
+                component["name"].as_str().unwrap_or(""),
+                component["service"].as_str().unwrap_or(""),
+                component["source"].as_str().unwrap_or("?"),
+                envs.join(", "),
+            ));
+        }
+    }
+    let counts = &doc["counts"];
+    out.push_str(&format!(
+        "cards: {} open, {} pr open, {} shipped\n",
+        counts["open"].as_u64().unwrap_or(0),
+        counts["pr_open"].as_u64().unwrap_or(0),
+        counts["shipped"].as_u64().unwrap_or(0),
+    ));
+    for card in doc["cards"].as_array().into_iter().flatten().take(30) {
+        out.push_str(&format!(
+            "  {} {:<16} {}\n",
+            card["id"].as_str().unwrap_or(""),
+            card["state"].as_str().unwrap_or(""),
+            card["title"].as_str().unwrap_or(""),
+        ));
+    }
+    out
 }
 
 fn drop_cmd(config: &Config, args: &[String]) -> Result<()> {
