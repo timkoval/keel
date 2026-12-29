@@ -3758,7 +3758,9 @@ fn wants_auto_review(conn: &Connection, id: &str) -> Result<bool> {
         return Ok(false);
     };
     // A restart closed the review without a verdict. The next sweep starts it.
-    let claimed_at = open_claim_at(conn, "job_id", id, "review", "in_review")?;
+    // A review claim released within 5 seconds failed to start (a stale
+    // checkout, say) and is not a review that ran.
+    let claimed_at = open_claim_at(conn, "job_id", id, "review", "in_review", 5)?;
     Ok(claimed_at.is_none_or(|at| trigger_at > at))
 }
 
@@ -4836,19 +4838,23 @@ fn max_event(
 }
 
 fn role_claim_at(conn: &Connection, id: &str, detail: &str) -> Result<Option<String>> {
-    open_claim_at(conn, "item_id", id, detail, restart_from_state(detail))
+    open_claim_at(conn, "item_id", id, detail, restart_from_state(detail), 0)
 }
 
 /// Latest claim of this role that was not closed in the same second, and not
 /// closed later by a restart of the same step. A restart on another step of
 /// the same card does not count: its `from_state` is different, and a claim
 /// of any role between the two events keeps the earlier claim.
+/// `grace` seconds: a claim released that soon after it was made never ran.
+/// 0 keeps only a release in the same second, which a plan needs: a plan
+/// refused at once (a trust block) still counts and is not started again.
 fn open_claim_at(
     conn: &Connection,
     column: &str,
     id: &str,
     detail: &str,
     from_state: &str,
+    grace: u32,
 ) -> Result<Option<String>> {
     let column = match column {
         "item_id" | "job_id" => column,
@@ -4859,7 +4865,9 @@ fn open_claim_at(
          WHERE e.{column} = ?1 AND e.kind = 'claim' AND e.detail = ?2
            AND NOT EXISTS (
              SELECT 1 FROM events r
-             WHERE r.{column} = e.{column} AND r.kind = 'release' AND r.at = e.at
+             WHERE r.{column} = e.{column} AND r.kind = 'release'
+               AND r.at >= e.at
+               AND julianday(r.at) - julianday(e.at) <= ?4 / 86400.0 + 0.000001
            )
            AND NOT EXISTS (
              SELECT 1 FROM events r
@@ -4877,7 +4885,7 @@ fn open_claim_at(
                )
            )"
     );
-    let at = conn.query_row(&sql, params![id, detail, from_state], |row| {
+    let at = conn.query_row(&sql, params![id, detail, from_state, grace as f64], |row| {
         row.get::<_, Option<String>>(0)
     })?;
     Ok(at)
@@ -7455,7 +7463,10 @@ fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<
         let approved =
             reviewed && state_name == "feedback_pending" && verdict.as_deref() == Some("approve");
         let risk = review_json.as_deref().is_some_and(render::review_has_risk);
-        let fixable = approved || (reviewed && state_name == "feedback_pending" && risk);
+        // A reviewer who asks for changes can always be sent back, findings or not.
+        let changes = verdict.as_deref().is_some_and(|verdict| verdict != "approve");
+        let fixable =
+            approved || (reviewed && state_name == "feedback_pending" && (risk || changes));
         let manual = kind == "manual" && state_name == "awaiting_accept";
         let outcome = result_json
             .as_deref()
