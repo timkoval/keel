@@ -7454,7 +7454,10 @@ fn load_board_jobs(conn: &Connection, config: &Config, item_id: &str) -> Result<
         let approved =
             reviewed && state_name == "feedback_pending" && verdict.as_deref() == Some("approve");
         let risk = review_json.as_deref().is_some_and(render::review_has_risk);
-        let fixable = approved || (reviewed && state_name == "feedback_pending" && risk);
+        // A reviewer who asks for changes can always be sent back, findings or not.
+        let changes = verdict.as_deref().is_some_and(|verdict| verdict != "approve");
+        let fixable =
+            approved || (reviewed && state_name == "feedback_pending" && (risk || changes));
         let manual = kind == "manual" && state_name == "awaiting_accept";
         let outcome = result_json
             .as_deref()
