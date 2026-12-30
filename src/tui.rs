@@ -225,6 +225,31 @@ enum Mode {
     Edit(Edit),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModeChoice {
+    Board,
+    Projects,
+    Calendar,
+    Chat,
+    Flash,
+    Serial,
+}
+
+const MODE_ENTRIES: [(ModeChoice, &str, &str); 6] = [
+    (ModeChoice::Board, "Board", "tasks and card view"),
+    (ModeChoice::Projects, "Projects", "pick a project view"),
+    (ModeChoice::Calendar, "Calendar", "month and agenda"),
+    (ModeChoice::Chat, "Orchestrator chat", "discussion with the orchestrator"),
+    (ModeChoice::Flash, "Flash", "firmware manifest and flashing"),
+    (ModeChoice::Serial, "Serial monitor", "UART monitor"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ModesPanel {
+    Main { selected: usize },
+    Projects { selected: usize },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     Char(char),
@@ -309,6 +334,7 @@ struct App {
     focus: Focus,
     section: Section,
     mode: Mode,
+    modes: Option<ModesPanel>,
     buffer: String,
     message: String,
     card: Option<keel_wire::CardSnap>,
@@ -500,6 +526,13 @@ fn drain_rpc(app: &mut App, worker: &RpcWorker) {
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
+    draw_view(frame, app);
+    if let Some(panel) = app.modes.clone() {
+        draw_modes(frame, app, &panel);
+    }
+}
+
+fn draw_view(frame: &mut Frame, app: &mut App) {
     if app.view == View::Chat {
         if app.chat.is_none() && app.chat_error.is_none() {
             match app.config.clone().map(|cfg| ChatState::new(&cfg)) {
@@ -651,6 +684,126 @@ fn draw_help(frame: &mut Frame, area: Rect, scroll: u16) {
         .wrap(Wrap { trim: false })
         .scroll((scroll.min(max_scroll), 0));
     frame.render_widget(help, popup);
+}
+
+fn draw_modes(frame: &mut Frame, app: &App, panel: &ModesPanel) {
+    let area = frame.area();
+    let (title, width, entries, selected, hint) = match panel {
+        ModesPanel::Main { selected } => {
+            let current = match app.view {
+                View::Board if app.show_project => ModeChoice::Projects,
+                View::Board => ModeChoice::Board,
+                View::Calendar => ModeChoice::Calendar,
+                View::Chat => ModeChoice::Chat,
+                View::Flash => ModeChoice::Flash,
+                View::Serial => ModeChoice::Serial,
+            };
+            let entries: Vec<Line<'static>> = MODE_ENTRIES
+                .iter()
+                .enumerate()
+                .map(|(index, (choice, label, desc))| {
+                    let active = index == *selected;
+                    let marker = if active { "▌" } else { " " };
+                    let mut suffix = String::new();
+                    if *choice == current {
+                        suffix.push_str("  current");
+                    }
+                    if *choice == ModeChoice::Chat && app.options.remote() {
+                        suffix.push_str("  local only");
+                    }
+                    let text = format!("{marker} {}. {:<18} {}{}", index + 1, label, desc, suffix);
+                    let style = if active {
+                        Style::default().fg(Color::Cyan).add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(Span::styled(text, style))
+                })
+                .collect();
+            (
+                " modes ",
+                72u16,
+                entries,
+                *selected,
+                "j/k move · enter open · 1-6 jump · M/Esc close",
+            )
+        }
+        ModesPanel::Projects { selected } => {
+            let choices = app.project_choices();
+            let files = app.project_files();
+            let current = app.scope.as_deref();
+            let selected = (*selected).min(choices.len().saturating_sub(1));
+            let entries: Vec<Line<'static>> = choices
+                .iter()
+                .enumerate()
+                .map(|(index, choice)| {
+                    let active = index == selected;
+                    let marker = if active { "▌" } else { " " };
+                    let (label, desc) = match choice {
+                        None => ("all projects".to_string(), "show every project".to_string()),
+                        Some(name) if crate::project::is_quick(Some(name)) => {
+                            (name.clone(), "ops asks and small tasks".to_string())
+                        }
+                        Some(name) => {
+                            let title = files
+                                .iter()
+                                .find(|file| &file.name == name)
+                                .map(|file| file.title.clone())
+                                .filter(|title| !title.is_empty())
+                                .unwrap_or_else(|| "project tag".into());
+                            (name.clone(), title)
+                        }
+                    };
+                    let suffix = if choice.as_deref() == current { "  current" } else { "" };
+                    let text = format!("{marker} {:<24} {}{}", label, desc, suffix);
+                    let style = if active {
+                        Style::default().fg(Color::Cyan).add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(Span::styled(text, style))
+                })
+                .collect();
+            (
+                " modes · projects ",
+                70u16,
+                entries,
+                selected,
+                "j/k move · enter show · Esc back · M close",
+            )
+        }
+    };
+    let max_height = area.height.saturating_sub(4).max(6);
+    let inner_cap = (max_height as usize).saturating_sub(2);
+    let max_entries = inner_cap.saturating_sub(2).max(1);
+    let shown = entries.len().min(max_entries);
+    let start = if selected >= shown { selected + 1 - shown } else { 0 };
+    let mut lines: Vec<Line<'static>> =
+        entries.into_iter().skip(start).take(shown).collect();
+    if lines.len() < inner_cap {
+        lines.push(Line::from(""));
+    }
+    if lines.len() < inner_cap {
+        lines.push(Line::from(Span::styled(hint, md::dim())));
+    }
+    let height = (lines.len() as u16 + 2).min(max_height);
+    let width = width.min(area.width.saturating_sub(2)).max(1);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let popup = Rect { x, y, width, height };
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Cyan));
+    frame.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        popup,
+    );
 }
 
 fn help_lines() -> Vec<Line<'static>> {
@@ -1721,7 +1874,7 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
             "y allow  n deny  A always  enter card  ? help"
         }
         (Mode::Normal, Focus::List, _) => {
-            "j/k  enter card  / search  i file  f filter  P project  a act  ? help  q quit"
+            "j/k  enter card  / search  i file  f filter  M modes  ? help  q quit"
         }
         (Mode::Normal, Focus::Card, Section::Jobs) => {
             "[ ] section  j/k job  ctrl-d/u scroll  a accept  A all  F fix  b return  esc list"
@@ -1773,8 +1926,7 @@ list
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
-  F       flash firmware (wire v8)
-  M       serial monitor
+  M       modes menu: board, projects, calendar, orchestrator chat, flash, serial
   m       merge locally (asks first, nothing is pushed)
   y n A   permit
   1-9     one question
@@ -1804,18 +1956,19 @@ card
   S       start planning an inbox card (asks first)
   W       close the first open note; approve waits on open notes (asks first)
   p P     older plan / current plan
+  M       modes menu
   space   toggle a question option
   ctrl-s  send the answer, or the text you are typing
   esc     back to the list
 
 flash view
   t target  l layout  p/P port  b baud  d dry-run  o reopen monitor
-  r refresh  enter/s flash (confirms)  m serial monitor  esc back
+  r refresh  enter/s flash (confirms)  M modes  esc back
 
 serial view
   v mode  t timestamps  a autoscroll  space pause  x clear  w save log
   / filter  i send line  s raw send  e eol  D DTR  R RTS  ! reset  o connect
-  p port  b baud  m/f flash view  esc back
+  p port  b baud  M modes  esc back
 
 The browser board is still there. This screen is the one to use.
 ";
@@ -1873,8 +2026,8 @@ fn scoped_rows(cache: &BoardCache, filter: Filter, query: &str, scope: Option<&s
     visible_rows(&scoped, filter, query)
 }
 
-/// Project files first, then other tags on the board, then `quick`, then every project.
-fn next_scope(current: Option<&str>, files: &[String], items: &[keel_wire::BoardRow]) -> Option<String> {
+/// Project files first, then other tags on the board, then `quick`.
+fn project_order(files: &[String], items: &[keel_wire::BoardRow]) -> Vec<String> {
     let mut order: Vec<String> = files.to_vec();
     let mut tags: Vec<String> = items
         .iter()
@@ -1885,6 +2038,12 @@ fn next_scope(current: Option<&str>, files: &[String], items: &[keel_wire::Board
     tags.dedup();
     order.extend(tags);
     order.push(crate::project::QUICK.to_string());
+    order
+}
+
+/// Project files first, then other tags on the board, then `quick`, then every project.
+fn next_scope(current: Option<&str>, files: &[String], items: &[keel_wire::BoardRow]) -> Option<String> {
+    let order = project_order(files, items);
     match current {
         None => order.first().cloned(),
         Some(current) => {
@@ -2158,6 +2317,7 @@ impl App {
             focus: Focus::List,
             section: Section::Facts,
             mode: Mode::Normal,
+            modes: None,
             buffer: String::new(),
             message: String::new(),
             card: None,
@@ -2231,6 +2391,150 @@ impl App {
         vec![]
     }
 
+    fn can_open_modes(&self) -> bool {
+        match self.view {
+            View::Board => matches!(self.mode, Mode::Normal),
+            View::Calendar => self.calendar.can_open_modes(),
+            View::Chat => self.chat.as_ref().map_or(true, |chat| chat.can_open_modes()),
+            View::Flash => self.flash.can_open_modes(),
+            View::Serial => self.serial.can_open_modes(),
+        }
+    }
+
+    fn open_modes(&mut self) {
+        let selected = match self.view {
+            View::Board if self.show_project => 1,
+            View::Board => 0,
+            View::Calendar => 2,
+            View::Chat => 3,
+            View::Flash => 4,
+            View::Serial => 5,
+        };
+        self.modes = Some(ModesPanel::Main { selected });
+    }
+
+    fn project_choices(&self) -> Vec<Option<String>> {
+        let files: Vec<String> = self.project_files().into_iter().map(|project| project.name).collect();
+        let mut choices = vec![None];
+        choices.extend(project_order(&files, &self.cache.items).into_iter().map(Some));
+        choices
+    }
+
+    fn select_mode(&mut self, choice: ModeChoice) -> Vec<Effect> {
+        match choice {
+            ModeChoice::Board => {
+                self.view = View::Board;
+                vec![Effect::Refresh]
+            }
+            ModeChoice::Projects => {
+                let choices = self.project_choices();
+                let selected = self
+                    .scope
+                    .as_deref()
+                    .and_then(|scope| choices.iter().position(|choice| choice.as_deref() == Some(scope)))
+                    .unwrap_or(0);
+                self.modes = Some(ModesPanel::Projects { selected });
+                vec![]
+            }
+            ModeChoice::Calendar => {
+                self.view = View::Calendar;
+                self.calendar.open_effect()
+            }
+            ModeChoice::Chat => {
+                if self.options.remote() {
+                    self.view = View::Board;
+                    self.message = "chat is local-only in remote TUI".into();
+                    vec![]
+                } else {
+                    self.view = View::Chat;
+                    vec![]
+                }
+            }
+            ModeChoice::Flash => self.open_flash(),
+            ModeChoice::Serial => self.open_serial(),
+        }
+    }
+
+    fn on_modes_key(&mut self, key: Key) -> Vec<Effect> {
+        let Some(panel) = self.modes.take() else {
+            return vec![];
+        };
+        match panel {
+            ModesPanel::Main { selected } => {
+                let last = MODE_ENTRIES.len() - 1;
+                let selected = match key {
+                    Key::Esc | Key::Char('q' | 'M') => return vec![],
+                    Key::Up | Key::Char('k') => {
+                        self.modes = Some(ModesPanel::Main { selected: selected.saturating_sub(1) });
+                        return vec![];
+                    }
+                    Key::Down | Key::Char('j') | Key::Tab => {
+                        self.modes = Some(ModesPanel::Main { selected: (selected + 1).min(last) });
+                        return vec![];
+                    }
+                    Key::BackTab => {
+                        self.modes = Some(ModesPanel::Main { selected: selected.saturating_sub(1) });
+                        return vec![];
+                    }
+                    Key::Enter | Key::Char(' ') => selected,
+                    Key::Char(ch) if ('1'..='6').contains(&ch) => {
+                        (ch as u8 - b'1') as usize
+                    }
+                    _ => {
+                        self.modes = Some(ModesPanel::Main { selected });
+                        return vec![];
+                    }
+                };
+                let Some((choice, _, _)) = MODE_ENTRIES.get(selected).copied() else {
+                    return vec![];
+                };
+                self.select_mode(choice)
+            }
+            ModesPanel::Projects { selected } => {
+                let choices = self.project_choices();
+                let last = choices.len().saturating_sub(1);
+                let selected = selected.min(last);
+                let selected = match key {
+                    Key::Esc | Key::Left | Key::Char('h') => {
+                        self.modes = Some(ModesPanel::Main { selected: 1 });
+                        return vec![];
+                    }
+                    Key::Char('q' | 'M') => return vec![],
+                    Key::Up | Key::Char('k') => {
+                        self.modes = Some(ModesPanel::Projects { selected: selected.saturating_sub(1) });
+                        return vec![];
+                    }
+                    Key::Down | Key::Char('j') | Key::Tab => {
+                        self.modes = Some(ModesPanel::Projects { selected: (selected + 1).min(last) });
+                        return vec![];
+                    }
+                    Key::BackTab => {
+                        self.modes = Some(ModesPanel::Projects { selected: selected.saturating_sub(1) });
+                        return vec![];
+                    }
+                    Key::Enter | Key::Char(' ') => selected,
+                    _ => {
+                        self.modes = Some(ModesPanel::Projects { selected });
+                        return vec![];
+                    }
+                };
+                let Some(choice) = choices.get(selected).cloned() else {
+                    return vec![];
+                };
+                self.scope = choice;
+                self.show_project = self.scope.is_some();
+                self.view = View::Board;
+                self.focus = Focus::List;
+                self.refilter();
+                self.message = match &self.scope {
+                    Some(name) => format!("project {name}: {} rows", self.rows.len()),
+                    None => "every project".into(),
+                };
+                vec![Effect::Refresh]
+            }
+        }
+    }
+
     fn on_flash_key(&mut self, key: Key) -> Vec<Effect> {
         match self.flash.on_key(key) {
             FlashAction::None => vec![],
@@ -2238,7 +2542,6 @@ impl App {
                 self.view = View::Board;
                 vec![Effect::Refresh]
             }
-            FlashAction::OpenSerial => self.open_serial(),
             FlashAction::StartRun => {
                 self.reopen_serial_after_flash = self.flash.reopen_monitor() && !self.flash.dry_run();
                 if !self.flash.dry_run() {
@@ -2257,7 +2560,6 @@ impl App {
                 self.view = View::Board;
                 vec![Effect::Refresh]
             }
-            SerialAction::OpenFlash => self.open_flash(),
         }
     }
 
@@ -2283,6 +2585,13 @@ impl App {
     fn on_key(&mut self, key: Key) -> Vec<Effect> {
         if key == Key::Quit {
             return vec![Effect::Quit];
+        }
+        if self.modes.is_some() {
+            return self.on_modes_key(key);
+        }
+        if key == Key::Char('M') && self.can_open_modes() {
+            self.open_modes();
+            return vec![];
         }
         if self.view == View::Chat {
             return self.on_chat_key(key);
@@ -2384,8 +2693,6 @@ impl App {
             }
             Key::Char('/') => self.begin_search(),
             Key::Char('P') => self.cycle_scope(),
-            Key::Char('F') => self.open_flash(),
-            Key::Char('M') => self.open_serial(),
             Key::Enter | Key::Char('o') | Key::Tab => self.open_card(),
             Key::Char('i') => self.begin_inbox(),
             Key::Char('a') => self.list_approve(),
@@ -4454,24 +4761,145 @@ mod tests {
     }
 
     #[test]
-    fn list_f_m_open_flash_and_serial_and_remote_blocks_chat() {
+    fn m_modes_menu_switches_views_and_keeps_chat_hotkeys() {
+        let mut board = app(vec![item("k_1", "inbox")]);
+        board.on_key(Key::Char('F'));
+        assert_eq!(board.view, View::Board);
+        board.on_key(Key::Char('M'));
+        assert_eq!(board.modes, Some(ModesPanel::Main { selected: 0 }));
+        board.on_key(Key::Char('5'));
+        assert_eq!(board.view, View::Flash);
+        assert!(board.modes.is_none());
+        board.on_key(Key::Esc);
+        assert_eq!(board.view, View::Board);
+        board.on_key(Key::Char('M'));
+        board.on_key(Key::Char('6'));
+        assert_eq!(board.view, View::Serial);
+        board.on_key(Key::Esc);
+        assert_eq!(board.view, View::Board);
+
+        // The menu opens from card focus and closes without moving focus.
+        board.focus = Focus::Card;
+        board.on_key(Key::Char('M'));
+        assert_eq!(board.modes, Some(ModesPanel::Main { selected: 0 }));
+        board.on_key(Key::Char('M'));
+        assert!(board.modes.is_none());
+        assert_eq!(board.focus, Focus::Card);
+        board.focus = Focus::List;
+
+        // Projects submenu scopes the board and shows the project pane.
+        board.on_key(Key::Char('M'));
+        board.on_key(Key::Char('2'));
+        assert_eq!(board.modes, Some(ModesPanel::Projects { selected: 0 }));
+        board.on_key(Key::Char('j'));
+        assert_eq!(board.modes, Some(ModesPanel::Projects { selected: 1 }));
+        let effects = board.on_key(Key::Enter);
+        assert!(effects.contains(&Effect::Refresh));
+        assert_eq!(board.scope.as_deref(), Some("quick"));
+        assert!(board.show_project);
+        assert_eq!(board.view, View::Board);
+        assert!(board.modes.is_none());
+
+        // Remote chat entry surfaces the local-only guard.
+        let mut remote = app(vec![item("k_1", "inbox")]);
+        remote.options = TuiOptions {
+            wire: Some("tls://ai.tail6629e.ts.net:7432".into()),
+            token: Some("t".into()),
+            local: false,
+        };
+        remote.on_key(Key::Char('M'));
+        remote.on_key(Key::Char('4'));
+        assert_eq!(remote.view, View::Board);
+        assert!(remote.message.contains("local-only"), "{}", remote.message);
+        remote.on_key(Key::Char('g'));
+        assert_eq!(remote.view, View::Board);
+        assert!(remote.message.contains("local-only"), "{}", remote.message);
+
+        // Local `g` and `V` still open and leave chat.
+        let mut local = app(vec![item("k_1", "inbox")]);
+        local.on_key(Key::Char('g'));
+        assert_eq!(local.view, View::Chat);
+        local.chat = Some(chat::ChatState::test_state());
+        assert_eq!(local.on_key(Key::Char('V')), vec![Effect::Refresh]);
+        assert_eq!(local.view, View::Board);
+    }
+
+    #[test]
+    fn modes_menu_respects_editing_chat_and_serial_modes() {
+        let mut editing = app(vec![item("k_1", "inbox")]);
+        editing.mode = Mode::Edit(Edit::Search);
+        editing.on_key(Key::Char('M'));
+        assert!(editing.modes.is_none());
+        assert!(editing.buffer.contains('M'), "{}", editing.buffer);
+
+        let mut chatting = app(vec![item("k_1", "inbox")]);
+        chatting.view = View::Chat;
+        chatting.chat = Some(chat::ChatState::test_state());
+        chatting.on_key(Key::Char('i'));
+        chatting.on_key(Key::Char('M'));
+        assert!(chatting.modes.is_none());
+        assert!(chatting.chat.as_ref().unwrap().input_text().contains('M'));
+
+        let mut raw = app(vec![item("k_1", "inbox")]);
+        raw.view = View::Serial;
+        raw.on_key(Key::Char('s'));
+        assert!(!raw.serial.can_open_modes());
+        raw.on_key(Key::Char('M'));
+        assert!(raw.modes.is_none());
+        raw.on_key(Key::Esc);
+        assert!(raw.serial.can_open_modes());
+        raw.on_key(Key::Char('M'));
+        assert!(raw.modes.is_some());
+    }
+
+    #[test]
+    fn modes_popup_renders_all_entries_and_project_picker() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        fn screen(buffer: &ratatui::buffer::Buffer) -> String {
+            let mut out = String::new();
+            for y in 0..buffer.area.height {
+                for x in 0..buffer.area.width {
+                    out.push_str(buffer[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        }
         let mut app = app(vec![item("k_1", "inbox")]);
-        app.on_key(Key::Char('F'));
-        assert_eq!(app.view, View::Flash);
-        app.on_key(Key::Esc);
-        assert_eq!(app.view, View::Board);
-        app.on_key(Key::Char('M'));
-        assert_eq!(app.view, View::Serial);
-        app.on_key(Key::Esc);
-        assert_eq!(app.view, View::Board);
         app.options = TuiOptions {
             wire: Some("tls://ai.tail6629e.ts.net:7432".into()),
             token: Some("t".into()),
             local: false,
         };
-        app.on_key(Key::Char('g'));
-        assert_eq!(app.view, View::Board);
-        assert!(app.message.contains("local-only"), "{}", app.message);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let panel = ModesPanel::Main { selected: 0 };
+        terminal
+            .draw(|frame| draw_modes(frame, &app, &panel))
+            .unwrap();
+        let text = screen(terminal.backend().buffer());
+        for expected in [
+            "modes",
+            "Board",
+            "Projects",
+            "Calendar",
+            "Orchestrator chat",
+            "local only",
+            "Flash",
+            "Serial monitor",
+            "1-6 jump",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+        app.scope = Some("quick".into());
+        let panel = ModesPanel::Projects { selected: 1 };
+        terminal
+            .draw(|frame| draw_modes(frame, &app, &panel))
+            .unwrap();
+        let text = screen(terminal.backend().buffer());
+        for expected in ["projects", "all projects", "quick", "current"] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
     }
 
     #[test]
