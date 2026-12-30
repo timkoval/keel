@@ -23,6 +23,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(100);
 /// How long a freshly split pane may take to become a shell `agent start` accepts.
 const PANE_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const PANE_READY_POLL: Duration = Duration::from_millis(250);
+const TURN_END_POLL: Duration = Duration::from_millis(500);
 
 pub(crate) fn ensure_herdr_on_path() -> Result<PathBuf> {
     ensure_herdr(&std::env::var("PATH").unwrap_or_default())
@@ -256,6 +257,20 @@ pub(crate) fn agent_alive(bin: &Path, agent: &str) -> Result<bool> {
         agent_presence(bin, agent)?,
         AgentPresence::Absent
     ))
+}
+
+/// Wait until the session's turn has ended, at most `timeout`. A worker
+/// may write its result file before the commit it describes, for example
+/// while a subagent is still committing. An unknown status does not wait.
+pub(crate) fn wait_turn_end(bin: &Path, agent: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match turn(bin, agent)? {
+            Turn::Absent | Turn::Settled | Turn::Unknown => return Ok(()),
+            Turn::Running if Instant::now() >= deadline => return Ok(()),
+            Turn::Running => thread::sleep(TURN_END_POLL),
+        }
+    }
 }
 
 /// `done` and `idle` are a finished turn. `working` and `blocked` are not.
@@ -699,7 +714,7 @@ fn label(args: &[String]) -> String {
 mod tests {
     use super::{
         agent_name, agent_presence, agent_snap, close_agent, pane_text, prompt_claude,
-        prompt_settled, AgentPresence,
+        prompt_settled, wait_turn_end, AgentPresence,
     };
 
     fn scratch() -> std::path::PathBuf {
@@ -922,6 +937,30 @@ esac
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin, perms).unwrap();
         (bin, work)
+    }
+
+    #[test]
+    fn a_result_waits_for_the_turn_to_end() {
+        let dir = scratch();
+        let (bin, work) = status_herdr(&dir);
+        prompt_claude(&bin, "kabc", &work, "auto", "first", &[], None).unwrap();
+        let status = dir.join("state").join("status");
+        std::fs::write(&status, "working\n").unwrap();
+        let later = status.clone();
+        let flip = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            std::fs::write(later, "idle\n").unwrap();
+        });
+        let started = std::time::Instant::now();
+        wait_turn_end(&bin, "kabc", std::time::Duration::from_secs(30)).unwrap();
+        let waited = started.elapsed();
+        flip.join().unwrap();
+        assert!(
+            waited >= std::time::Duration::from_millis(1000),
+            "{waited:?}"
+        );
+        assert!(waited < std::time::Duration::from_secs(20), "{waited:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

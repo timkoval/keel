@@ -374,10 +374,17 @@ pub(crate) fn watch(
     })
 }
 
+/// How long a session may keep working after it wrote the result file.
+const RESULT_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+
 fn wait_for_result(bin: &Path, agent: &str, output_path: &Path) -> Result<Option<String>> {
     loop {
         if let Some(text) = read_result(output_path)? {
-            return Ok(Some(text));
+            // The result can come before the commit it names. Judge the
+            // worktree once the turn is over, and read the file again in
+            // case the worker rewrote it.
+            crate::herdr::wait_turn_end(bin, agent, RESULT_TURN_TIMEOUT)?;
+            return Ok(read_result(output_path)?.or(Some(text)));
         }
         if !crate::herdr::agent_alive(bin, agent)? {
             return Err(Error::Invalid(
