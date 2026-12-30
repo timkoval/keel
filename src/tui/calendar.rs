@@ -842,10 +842,17 @@ impl CalendarState {
                     height: inner.height.saturating_sub(1),
                 };
                 if below.height > 0 {
-                    let avoid = seasonal::paint_snowman(frame.buffer_mut(), below, seasonal);
+                    let mut avoid = seasonal::paint_snowman(frame.buffer_mut(), below, seasonal);
+                    if let Some(tree) = seasonal::paint_tree(frame.buffer_mut(), inner, seasonal) {
+                        avoid = Some(match avoid {
+                            Some(snowman) => seasonal::union_rect(snowman, tree),
+                            None => tree,
+                        });
+                    }
                     seasonal::paint_snow(frame.buffer_mut(), below, seasonal, avoid, density);
                 }
             } else {
+                let avoid = seasonal::paint_tree(frame.buffer_mut(), inner, seasonal);
                 let used = line_count
                     .saturating_sub(top as usize)
                     .min(inner.height as usize) as u16;
@@ -856,7 +863,7 @@ impl CalendarState {
                         width: inner.width,
                         height: inner.height - used,
                     };
-                    seasonal::paint_snow(frame.buffer_mut(), trailing, seasonal, None, density);
+                    seasonal::paint_snow(frame.buffer_mut(), trailing, seasonal, avoid, density);
                 }
             }
         }

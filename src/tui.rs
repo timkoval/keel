@@ -1077,8 +1077,15 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
             let density = seasonal::screen_density(frame.area());
             if density > 0 {
+                let avoid = seasonal::paint_tree(frame.buffer_mut(), inner, &app.seasonal);
                 if let Some(trailing) = seasonal::trailing_blank_rect(frame.buffer_mut(), inner) {
-                    seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, None, density);
+                    seasonal::paint_snow(
+                        frame.buffer_mut(),
+                        trailing,
+                        &app.seasonal,
+                        avoid,
+                        density,
+                    );
                 }
             }
             return;
@@ -1110,6 +1117,7 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_widget(paragraph, parts[1]);
     let density = seasonal::screen_density(frame.area());
     if density > 0 {
+        let avoid = seasonal::paint_tree(frame.buffer_mut(), parts[1], &app.seasonal);
         if app.card.is_none() {
             let below = Rect {
                 x: parts[1].x,
@@ -1118,7 +1126,6 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
                 height: parts[1].height.saturating_sub(1),
             };
             if below.height > 0 {
-                let avoid = seasonal::paint_tree(frame.buffer_mut(), below, &app.seasonal);
                 seasonal::paint_snow(frame.buffer_mut(), below, &app.seasonal, avoid, density);
             }
         } else {
@@ -1130,7 +1137,7 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
                     width: parts[1].width,
                     height: parts[1].height - used_rows,
                 };
-                seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, None, density);
+                seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, avoid, density);
             }
         }
     }

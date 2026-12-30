@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::calendar::Date;
 use crate::config::{SeasonalMode, TuiConfig};
 
-pub(crate) const SNOW_TICK: Duration = Duration::from_millis(900);
+pub(crate) const SNOW_TICK: Duration = Duration::from_millis(600);
 
 const TREE_ART: [&str; 7] = [
     r"      ✦      ",
@@ -222,12 +222,36 @@ pub(crate) fn paint_snow(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ArtPlacement {
+    Center,
+    BottomRight,
+}
+
 pub(crate) fn paint_tree(buf: &mut Buffer, area: Rect, state: &SeasonalState) -> Option<Rect> {
-    paint_art(buf, area, &TREE_ART, (30, 12), state, tree_style)
+    paint_art(
+        buf,
+        area,
+        &TREE_ART,
+        (30, 12),
+        state,
+        tree_style,
+        ArtPlacement::BottomRight,
+        true,
+    )
 }
 
 pub(crate) fn paint_snowman(buf: &mut Buffer, area: Rect, state: &SeasonalState) -> Option<Rect> {
-    paint_art(buf, area, &SNOWMAN_ART, (24, 11), state, snowman_style)
+    paint_art(
+        buf,
+        area,
+        &SNOWMAN_ART,
+        (24, 11),
+        state,
+        snowman_style,
+        ArtPlacement::Center,
+        false,
+    )
 }
 
 fn paint_art(
@@ -237,29 +261,79 @@ fn paint_art(
     min: (u16, u16),
     state: &SeasonalState,
     style_for: fn(char, usize, bool) -> Option<Style>,
+    placement: ArtPlacement,
+    clip_to_blank: bool,
 ) -> Option<Rect> {
     if !state.active || area.width < min.0 || area.height < min.1 {
         return None;
     }
-    let width = art.iter().map(|line| line.chars().count()).max().unwrap_or(0) as u16;
-    let height = art.len() as u16;
-    if width == 0 || width > area.width || height > area.height {
-        return None;
-    }
-    let x = area.x + (area.width - width) / 2;
-    let y = area.y + (area.height - height) / 2;
+    let mut min_col = u16::MAX;
+    let mut max_col = 0u16;
+    let mut min_row = u16::MAX;
+    let mut max_row = 0u16;
     for (row, line) in art.iter().enumerate() {
         for (col, ch) in line.chars().enumerate() {
-            if ch == ' ' {
-                continue;
-            }
-            let cx = x + col as u16;
-            let cy = y + row as u16;
-            if !cell_blank(buf, cx, cy) {
-                return None;
+            if ch != ' ' {
+                min_col = min_col.min(col as u16);
+                max_col = max_col.max(col as u16);
+                min_row = min_row.min(row as u16);
+                max_row = max_row.max(row as u16);
             }
         }
     }
+    if min_col == u16::MAX || min_row == u16::MAX {
+        return None;
+    }
+    let visible_width = max_col - min_col + 1;
+    let visible_height = max_row - min_row + 1;
+    if visible_width > area.width || visible_height > area.height {
+        return None;
+    }
+    let (x, y) = match placement {
+        ArtPlacement::Center => {
+            let visible_left = area.x + (area.width - visible_width) / 2;
+            let visible_top = area.y + (area.height - visible_height) / 2;
+            (
+                visible_left.checked_sub(min_col)?,
+                visible_top.checked_sub(min_row)?,
+            )
+        }
+        ArtPlacement::BottomRight => {
+            const MARGIN: u16 = 1;
+            let visible_right = area.right().checked_sub(1 + MARGIN)?;
+            let visible_bottom = area.bottom().checked_sub(1 + MARGIN)?;
+            let visible_left = visible_right.checked_sub(visible_width - 1)?;
+            let visible_top = visible_bottom.checked_sub(visible_height - 1)?;
+            (
+                visible_left.checked_sub(min_col)?,
+                visible_top.checked_sub(min_row)?,
+            )
+        }
+    };
+    let visible_left = x.checked_add(min_col)?;
+    let visible_top = y.checked_add(min_row)?;
+    if visible_left < area.x
+        || visible_top < area.y
+        || visible_left + visible_width > area.right()
+        || visible_top + visible_height > area.bottom()
+    {
+        return None;
+    }
+    if !clip_to_blank {
+        for (row, line) in art.iter().enumerate() {
+            for (col, ch) in line.chars().enumerate() {
+                if ch == ' ' {
+                    continue;
+                }
+                let cx = x + col as u16;
+                let cy = y + row as u16;
+                if !cell_blank(buf, cx, cy) {
+                    return None;
+                }
+            }
+        }
+    }
+    let mut painted = 0usize;
     for (row, line) in art.iter().enumerate() {
         for (col, ch) in line.chars().enumerate() {
             if ch == ' ' {
@@ -267,16 +341,42 @@ fn paint_art(
             }
             let cx = x + col as u16;
             let cy = y + row as u16;
+            if clip_to_blank && !cell_blank(buf, cx, cy) {
+                continue;
+            }
             let style = style_for(ch, col, state.no_color).unwrap_or_default();
             if let Some(cell) = buf.cell_mut((cx, cy)) {
                 let mut encoded = [0u8; 4];
                 let symbol = ch.encode_utf8(&mut encoded);
                 cell.set_symbol(symbol);
                 cell.set_style(style);
+                painted += 1;
             }
         }
     }
-    Some(Rect { x, y, width, height })
+    if painted == 0 {
+        return None;
+    }
+    Some(Rect {
+        x: visible_left,
+        y: visible_top,
+        width: visible_width,
+        height: visible_height,
+    })
+}
+
+/// Smallest rectangle containing both rectangles (ratatui's Rect union without optional fields).
+pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
+    let left = a.x.min(b.x);
+    let top = a.y.min(b.y);
+    let right = a.right().max(b.right());
+    let bottom = a.bottom().max(b.bottom());
+    Rect {
+        x: left,
+        y: top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    }
 }
 
 fn tree_style(ch: char, col: usize, no_color: bool) -> Option<Style> {
@@ -387,8 +487,8 @@ mod tests {
         let mut state = SeasonalState::from_config(&cfg, Date { year: 2026, month: 12, day: 25 }, false, false, 7);
         let start = Instant::now();
         assert!(!state.advance(start));
-        assert!(!state.advance(start + Duration::from_millis(899)));
-        assert!(state.advance(start + Duration::from_millis(900)));
+        assert!(!state.advance(start + Duration::from_millis(599)));
+        assert!(state.advance(start + Duration::from_millis(600)));
         assert_eq!(state.tick, 1);
         assert!(!state.toggle());
         assert!(!state.active);
@@ -486,11 +586,13 @@ mod tests {
         }
         let mut buf = Buffer::empty(area);
         let tree = paint_tree(&mut buf, area, &state).unwrap();
-        assert_eq!((tree.width, tree.height), (13, 7));
+        assert_eq!((tree.width, tree.height), (9, 7));
+        assert_eq!(tree.right(), area.right() - 1);
+        assert_eq!(tree.bottom(), area.bottom() - 1);
         assert!(buf.content.iter().any(|cell| cell.symbol() == "✦"));
         let mut buf = Buffer::empty(area);
         let snowman = paint_snowman(&mut buf, area, &state).unwrap();
-        assert_eq!((snowman.width, snowman.height), (11, 6));
+        assert_eq!((snowman.width, snowman.height), (9, 6));
         assert!(buf.content.iter().any(|cell| cell.symbol() == "─"));
 
         let small = Rect::new(0, 0, 20, 10);
@@ -499,10 +601,12 @@ mod tests {
         assert!(paint_snowman(&mut buf, small, &state).is_none());
 
         let mut occupied = Buffer::empty(area);
-        occupied.cell_mut((40, 12)).unwrap().set_symbol("#");
-        // The tree target lies in the center, so an occupied center aborts it.
-        assert!(paint_tree(&mut occupied, area, &state).is_none());
-        assert_eq!(occupied[(40, 12)].symbol(), "#");
+        occupied.cell_mut((74, 19)).unwrap().set_symbol("#");
+        // The tree is bottom-right and clips to blank cells instead of aborting.
+        let clipped = paint_tree(&mut occupied, area, &state).unwrap();
+        assert_eq!((clipped.width, clipped.height), (9, 7));
+        assert_eq!(occupied[(74, 19)].symbol(), "#");
+        assert!(occupied.content.iter().any(|cell| cell.symbol() == "✦"));
     }
 
     #[test]
