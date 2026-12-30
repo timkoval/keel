@@ -20,6 +20,9 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// then lost.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
+/// How long a freshly split pane may take to become a shell `agent start` accepts.
+const PANE_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const PANE_READY_POLL: Duration = Duration::from_millis(250);
 
 pub(crate) fn ensure_herdr_on_path() -> Result<PathBuf> {
     ensure_herdr(&std::env::var("PATH").unwrap_or_default())
@@ -135,7 +138,19 @@ pub(crate) fn prompt_claude(
         args.push("--settings".into());
         args.push(path.into());
     }
-    herdr(bin, cwd, &args)?;
+    // A pane that was split a moment ago may not have its shell yet.
+    let deadline = Instant::now() + PANE_READY_TIMEOUT;
+    loop {
+        match herdr(bin, cwd, &args) {
+            Ok(_) => break,
+            Err(err)
+                if err.to_string().contains("agent_pane_busy") && Instant::now() < deadline =>
+            {
+                thread::sleep(PANE_READY_POLL);
+            }
+            Err(err) => return Err(err),
+        }
+    }
     args.clear();
     prompt_agent(bin, cwd, agent, prompt)?;
     Ok(())
@@ -535,6 +550,11 @@ fn free_pane(bin: &Path, workspace: &str, cwd: &Path) -> Result<String> {
         pane_cwd_matches(row, cwd)
     }) {
         if let Some(id) = pane.get("pane_id").and_then(Value::as_str) {
+            // A plan worktree is deleted and made again for each claim. The
+            // shell then sits in the deleted directory under the same path,
+            // and Claude refuses to start there. Enter the new one first.
+            let quoted = format!("cd '{}'", cwd_text.replace('\'', "'\\''"));
+            herdr(bin, cwd, &["pane".into(), "run".into(), id.into(), quoted])?;
             return Ok(id.to_string());
         }
     }
@@ -749,7 +769,15 @@ case "$1 $2" in
       printf '%s\n' '{{"result":{{"agents":[]}}}}'
     fi
     ;;
+  'pane run')
+    printf '%s\n' '{{"result":{{"type":"pane_ran"}}}}'
+    ;;
   'agent start')
+    if [ ! -f "$state/busy_once" ]; then
+      : > "$state/busy_once"
+      echo '{{"error":{{"code":"agent_pane_busy"}}}}' >&2
+      exit 1
+    fi
     printf '%s\n' "$3" > "$state/agent"
     printf '%s\n' '{{"result":{{"type":"agent_started"}}}}'
     ;;
@@ -787,8 +815,14 @@ esac
         assert!(log.contains("workspace create --label keel"), "{log}");
         assert!(log.contains("--no-focus"), "{log}");
         assert!(!log.contains(" --focus"), "{log}");
-        assert_eq!(log.matches("agent start").count(), 2, "{log}");
+        // One start met a pane that was not a shell yet and was tried again.
+        assert_eq!(log.matches("agent start").count(), 3, "{log}");
         assert_eq!(log.matches("agent prompt").count(), 3, "{log}");
+        // The reused shell is moved into the worktree before Claude starts.
+        assert!(
+            log.contains(&format!("pane run wKeel:p1 cd '{}'", work.display())),
+            "{log}"
+        );
         assert!(log.contains("pane split"), "{log}");
         assert_eq!(agent_name("k_ABC", "plan"), "kabc-plan");
         let _ = std::fs::remove_dir_all(&dir);
@@ -839,6 +873,9 @@ case "$1 $2" in
     else
       printf '%s\n' '{{"result":{{"agents":[]}}}}'
     fi
+    ;;
+  'pane run')
+    printf '%s\n' '{{"result":{{"type":"pane_ran"}}}}'
     ;;
   'agent start')
     printf '%s\n' "$3" > "$state/agent"
@@ -913,6 +950,11 @@ esac
         assert_eq!(log.matches("pane close").count(), 1, "{log}");
         assert_eq!(log.matches("agent start").count(), 2, "{log}");
         assert_eq!(log.matches("agent prompt").count(), 3, "{log}");
+        // The reused shell is moved into the worktree before Claude starts.
+        assert!(
+            log.contains(&format!("pane run wKeel:p1 cd '{}'", work.display())),
+            "{log}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
