@@ -123,8 +123,8 @@ pub(crate) fn dispatch(config: &Config, args: &[String]) -> Result<()> {
         }
         Some("restore") => restore_cmd(config, &args[1..]),
         Some("tui") => {
-            no_args("tui", args)?;
-            crate::tui::run(config)
+            let options = tui_options(config, &args[1..])?;
+            crate::tui::run(config, options)
         }
         Some("cal") => cal_cmd(config, &args[1..]),
         Some("artifact") => artifact_cmd(config, &args[1..]),
@@ -180,7 +180,7 @@ usage:
   keel status
   keel doctor
   keel restore [--from PATH] --yes
-  keel tui
+  keel tui [--wire tls://HOST:PORT] [--token TOKEN] [--token-file PATH] [--local]
   keel add [--repo PATH] [--branch NAME] [--body TEXT] [--adapter grok|claude] [--source NAME] [--external-id ID] [--kind code|ops] [--drop TEXT] [--link URL] [--reply-to JSON] [--project NAME] TITLE
   keel cal add [--date YYYY-MM-DD] [--kind task|release|event|milestone|other] [--time HH:MM] [--end HH:MM] [--body TEXT] [--meta JSON] [--done] TITLE
   keel cal list [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]
@@ -2035,6 +2035,101 @@ fn reject_cmd(config: &Config, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn tui_options(config: &Config, args: &[String]) -> Result<crate::tui::TuiOptions> {
+    let mut wire: Option<String> = None;
+    let mut token: Option<String> = None;
+    let mut token_file: Option<std::path::PathBuf> = None;
+    let mut local = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--wire" => {
+                index += 1;
+                wire = Some(
+                    args.get(index)
+                        .ok_or_else(|| Error::Invalid("missing value for --wire".into()))?
+                        .clone(),
+                );
+            }
+            "--token" => {
+                index += 1;
+                token = Some(
+                    args.get(index)
+                        .ok_or_else(|| Error::Invalid("missing value for --token".into()))?
+                        .clone(),
+                );
+            }
+            "--token-file" => {
+                index += 1;
+                token_file = Some(std::path::PathBuf::from(
+                    args.get(index)
+                        .ok_or_else(|| Error::Invalid("missing value for --token-file".into()))?,
+                ));
+            }
+            "--local" => local = true,
+            other => return Err(Error::Invalid(format!("unknown tui flag {other}"))),
+        }
+        index += 1;
+    }
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let wire = wire
+        .or_else(|| env("KEEL_REMOTE_WIRE"))
+        .or_else(|| config.client.wire.clone());
+    let token = token
+        .or_else(|| env("KEEL_CLIENT_TOKEN"))
+        .or_else(|| env("KEEL_REMOTE_TOKEN"))
+        .or_else(|| config.client.token.clone());
+    let token_file = token_file
+        .or_else(|| env("KEEL_REMOTE_TOKEN_FILE").map(std::path::PathBuf::from))
+        .or_else(|| config.client.token_file.clone());
+    if local {
+        return Ok(crate::tui::TuiOptions {
+            wire: None,
+            token: None,
+            local: true,
+        });
+    }
+    let mut resolved_token = token;
+    if resolved_token.is_none() {
+        if let Some(path) = token_file {
+            resolved_token = crate::remote::read_token_file(&path)?;
+            if resolved_token.is_none() {
+                return Err(Error::Invalid(format!(
+                    "token file {} is missing",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let wire = match wire {
+        Some(value) => {
+            let value = value.trim().trim_end_matches('/').to_string();
+            if !(value.starts_with("tls://") || value.starts_with("tcp://")) {
+                return Err(Error::Invalid("--wire must start with tls:// or tcp://".into()));
+            }
+            let rest = value.split_once("://").map(|(_, r)| r).unwrap_or("");
+            let valid = rest
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+            if !valid {
+                return Err(Error::Invalid("--wire must be host:port".into()));
+            }
+            Some(value)
+        }
+        None => None,
+    };
+    if wire.is_some() && resolved_token.is_none() {
+        return Err(Error::Invalid(
+            "remote TUI requires --token, --token-file, [client] token, or KEEL_CLIENT_TOKEN".into(),
+        ));
+    }
+    Ok(crate::tui::TuiOptions {
+        wire,
+        token: resolved_token,
+        local: false,
+    })
+}
+
 fn restore_cmd(config: &Config, args: &[String]) -> Result<()> {
     let mut from: Option<std::path::PathBuf> = None;
     let mut yes = false;
@@ -2923,6 +3018,82 @@ mod tests {
     use crate::daemon::{boot_at, scratch_dir, Rm};
     use crate::db::open;
     use rusqlite::params;
+
+    struct EnvVar(&'static str, Option<String>);
+
+    impl Drop for EnvVar {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    fn clear_tui_env() -> Vec<EnvVar> {
+        ["KEEL_REMOTE_WIRE", "KEEL_CLIENT_TOKEN", "KEEL_REMOTE_TOKEN", "KEEL_REMOTE_TOKEN_FILE"]
+            .into_iter()
+            .map(|name| {
+                let old = std::env::var(name).ok();
+                std::env::remove_var(name);
+                EnvVar(name, old)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tui_options_flag_env_config_local_and_token_precedence() {
+        let _env = clear_tui_env();
+        let root = scratch_dir();
+        let _rm = Rm(root.clone());
+        let mut cfg = isolated(&root, 7439);
+        let args = ["--wire", "tls://flag:7432", "--token", "flag-token-1234567890"].map(String::from);
+        let opts = tui_options(&cfg, &args).unwrap();
+        assert_eq!(opts.wire.as_deref(), Some("tls://flag:7432"));
+        assert_eq!(opts.token.as_deref(), Some("flag-token-1234567890"));
+        assert!(!opts.local);
+
+        cfg.client.wire = Some("tls://config:7432".into());
+        cfg.client.token = Some("config-token-1234567890".into());
+        std::env::set_var("KEEL_REMOTE_WIRE", "tls://env:7432");
+        std::env::set_var("KEEL_CLIENT_TOKEN", "env-token-1234567890");
+        let opts = tui_options(&cfg, &args).unwrap();
+        assert_eq!(opts.wire.as_deref(), Some("tls://flag:7432"));
+        assert_eq!(opts.token.as_deref(), Some("flag-token-1234567890"));
+        let opts = tui_options(&cfg, &[]).unwrap();
+        assert_eq!(opts.wire.as_deref(), Some("tls://env:7432"));
+        assert_eq!(opts.token.as_deref(), Some("env-token-1234567890"));
+        std::env::remove_var("KEEL_REMOTE_WIRE");
+        std::env::remove_var("KEEL_CLIENT_TOKEN");
+        let opts = tui_options(&cfg, &[]).unwrap();
+        assert_eq!(opts.wire.as_deref(), Some("tls://config:7432"));
+        assert_eq!(opts.token.as_deref(), Some("config-token-1234567890"));
+
+        let token_path = root.join("token");
+        std::fs::write(&token_path, "file-token-1234567890\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        cfg.client.token = None;
+        cfg.client.token_file = Some(token_path);
+        let opts = tui_options(&cfg, &[]).unwrap();
+        assert_eq!(opts.token.as_deref(), Some("file-token-1234567890"));
+
+        let local = tui_options(&cfg, &["--local".into()]).unwrap();
+        assert!(local.local);
+        assert_eq!(local.wire, None);
+        assert_eq!(local.token, None);
+
+        let missing = tui_options(&cfg, &["--token-file".into(), root.join("missing").to_string_lossy().to_string()]).unwrap_err();
+        assert!(missing.to_string().contains("token file"), "{missing}");
+        let http = tui_options(&cfg, &["--http".into(), "https://x".into()]).unwrap_err();
+        assert!(http.to_string().contains("unknown tui flag --http"), "{http}");
+        cfg.client.wire = Some("tls://config:7432".into());
+        cfg.client.token_file = None;
+        let missing = tui_options(&cfg, &[]).unwrap_err();
+        assert!(missing.to_string().contains("remote TUI requires"), "{missing}");
+    }
 
     #[test]
     fn admin_request_maps_typed_read_paths_and_falls_back_to_route() {

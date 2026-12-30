@@ -34,7 +34,7 @@ Status values:
 
 ## Specification drift
 
-As of 2026-12-16, `main` is `e55f44c`. The original spec is still useful for
+As of 2026-12-30, the tree includes projects, plan actions, hosted artifacts, and remote wire v8. The original spec is still useful for
 v1 intent, but these areas no longer match the tree:
 
 | Area | Specification | Current tree | ADR |
@@ -54,7 +54,7 @@ v1 intent, but these areas no longer match the tree:
 | MCP | Eight worker/intake tools, no human verbs | Worker mode keeps those eight tools; orchestrator mode adds read-only board/card/review tools, opt-in calendar reads, and TUI-confirmed write proposals | 0007, 0014 |
 | Socket surface | CLI-only routes check `x-keel-surface: cli` | Admin frames carry `surface` (`cli`, `mcp`, `internal`); most routes guard on CLI; `note`, `message`, `answer`, `ask`, and `submit` remain socket-only exceptions | 0007, 0015 |
 | Config | `bind`, lease, adapter paths, Claude allow list | Adds `work_root`, `adapters`, `[intake.*]`, `project`, `[notify.teams]`, `pr_skill`/`[pr_skills]`, and `[orchestrator]` (`adapter`, `calendar_read`, `skills`) | 0005, 0012, 0014 |
-| Schema/wire | Slice-1 schema | 18 migrations; wire `VERSION = 7`; `keel --version` reports version/SHA/wire/schema | 0001, 0015 |
+| Schema/wire | Slice-1 schema | 18 migrations; wire `VERSION = 8` (remote TUI, admin parity, postcard firmware chunks); `keel --version` reports version/SHA/wire/schema | 0001, 0015, 0019 |
 | Grok session | Per-run adapter session | One Grok session id per card, resumed across roles until merge | 0003 |
 | Worktrees | Under `$XDG_DATA_HOME/keel/worktrees` | Configurable `work_root`; integrate and pull-request worktree slots | 0004, 0008 |
 | Question hook | Grok user questions and permits | Also Claude `AskUserQuestion` via `src/ask.rs`; item/job question storage and TUI answers | 0003, 0008 |
@@ -74,3 +74,6 @@ v1 intent, but these areas no longer match the tree:
 | [0017](0017-keel-hosted-artifacts.md) | Keel-hosted artifacts | Accepted |
 
 | [0018](0018-projects.md) | Projects as owned product areas | Accepted |
+| [0019](0019-wire-v8-remote-tui-and-postcard-firmware.md) | Wire v8 remote TUI and postcard firmware transfer | Accepted |
+
+| [0020](0020-multi-mcu-flasher-and-serial-monitor.md) | Built-in multi-MCU flasher and serial monitor | Accepted |

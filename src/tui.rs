@@ -6,12 +6,15 @@
 
 mod calendar;
 mod chat;
+mod flash;
+mod serial;
 
 use calendar::CalendarState;
 use chat::{CardChoice as ChatCardChoice, ChatState};
+use flash::{FlashAction, FlashView};
+use serial::{SerialAction, SerialView};
 
 use std::io::{self, IsTerminal};
-use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -55,6 +58,33 @@ enum View {
     Board,
     Calendar,
     Chat,
+    Flash,
+    Serial,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TuiOptions {
+    pub wire: Option<String>,
+    pub token: Option<String>,
+    pub local: bool,
+}
+
+impl TuiOptions {
+    pub fn remote(&self) -> bool {
+        !self.local && self.wire.is_some()
+    }
+
+    pub fn host_label(&self) -> Option<String> {
+        self.wire.as_deref().map(|wire| {
+            wire.split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(wire)
+                .split(':')
+                .next()
+                .unwrap_or(wire)
+                .to_string()
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,7 +331,11 @@ struct App {
     calendar: CalendarState,
     chat: Option<ChatState>,
     chat_error: Option<String>,
+    flash: FlashView,
+    serial: SerialView,
+    reopen_serial_after_flash: bool,
     config: Option<Config>,
+    options: TuiOptions,
     pending_effect: Option<Effect>,
     /// Who to tell what Keel did with `pending_effect`, when the chat proposed it.
     pending_chat_reply: Option<ChatReply>,
@@ -313,13 +347,14 @@ const LIST_MIN: u16 = 20;
 const LIST_MAX: u16 = 80;
 const CARD_MIN: u16 = 24;
 
-pub fn run(config: &Config) -> Result<()> {
+pub fn run(config: &Config, options: TuiOptions) -> Result<()> {
     if !io::stdout().is_terminal() {
         return Err(Error::Invalid("keel tui needs a tty".into()));
     }
     let mut app = App::new();
     app.config = Some(config.clone());
-    let worker = RpcWorker::spawn(config.clone());
+    app.options = options.clone();
+    let worker = RpcWorker::spawn(config.clone(), options);
     app.pending_rpc = 1;
     worker.send(RpcCmd::Reload);
     let mut terminal = ratatui::try_init().map_err(Error::Io)?;
@@ -391,18 +426,6 @@ fn enqueue_replying(
         }
         if matches!(effect, Effect::Refresh) {
             send_reload(app, worker);
-            continue;
-        }
-        if let Some(admin) = admin_call(&effect) {
-            let Some((path, body)) = admin else {
-                app.message = "bad id".into();
-                if let Some(reply) = reply.take() {
-                    reply.answer(Err("bad id".into()));
-                }
-                continue;
-            };
-            worker.send(RpcCmd::Admin { path, body, reply: reply.take() });
-            app.pending_rpc += 1;
             continue;
         }
         let Some(request) = effect_request(&effect) else {
@@ -537,6 +560,26 @@ fn draw(frame: &mut Frame, app: &mut App) {
             Paragraph::new(app.calendar.status_line(chunks[1].width as usize)),
             chunks[1],
         );
+        return;
+    }
+    if app.view == View::Flash {
+        let area = frame.area();
+        let finished = app.flash.poll();
+        if finished == Some(true) && app.reopen_serial_after_flash {
+            app.reopen_serial_after_flash = false;
+            app.serial.reopen_after_flash();
+            app.view = View::Serial;
+            app.serial.poll();
+            app.serial.draw(frame, area);
+            return;
+        }
+        app.flash.draw(frame, area);
+        return;
+    }
+    if app.view == View::Serial {
+        let area = frame.area();
+        app.serial.poll();
+        app.serial.draw(frame, area);
         return;
     }
     let area = frame.area();
@@ -1703,6 +1746,12 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
         }
     };
     let mut spans = vec![Span::styled(format!(" {mode} "), mode_style)];
+    if let Some(host) = app.options.host_label() {
+        spans.push(Span::styled(
+            format!(" remote:{host} "),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
     if app.message.is_empty() {
         spans.push(Span::styled(format!(" {hints}"), hint_style));
     } else {
@@ -1724,6 +1773,8 @@ list
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
+  F       flash firmware (wire v8)
+  M       serial monitor
   m       merge locally (asks first, nothing is pushed)
   y n A   permit
   1-9     one question
@@ -1756,6 +1807,15 @@ card
   space   toggle a question option
   ctrl-s  send the answer, or the text you are typing
   esc     back to the list
+
+flash view
+  t target  l layout  p/P port  b baud  d dry-run  o reopen monitor
+  r refresh  enter/s flash (confirms)  m serial monitor  esc back
+
+serial view
+  v mode  t timestamps  a autoscroll  space pause  x clear  w save log
+  / filter  i send line  s raw send  e eol  D DTR  R RTS  ! reset  o connect
+  p port  b baud  m/f flash view  esc back
 
 The browser board is still there. This screen is the one to use.
 ";
@@ -2027,7 +2087,9 @@ fn restored_index(rows: &[Row], previous: Option<(Kind, String)>) -> usize {
 
 fn apply_frame(app: &mut App, response: keel_wire::Response) {
     match response {
-        keel_wire::Response::Pong => {}
+        keel_wire::Response::Pong
+        | keel_wire::Response::FirmwareManifest(_)
+        | keel_wire::Response::FirmwareChunk(_) => {}
         keel_wire::Response::Board(board) => apply_board(app, board),
         keel_wire::Response::Card(card) => {
             let changed = app.card.as_ref().is_none_or(|loaded| loaded.id != card.id);
@@ -2118,7 +2180,11 @@ impl App {
             calendar: CalendarState::new(),
             chat: None,
             chat_error: None,
+            flash: FlashView::default(),
+            serial: SerialView::default(),
+            reopen_serial_after_flash: false,
             config: None,
+            options: TuiOptions::default(),
             pending_effect: None,
             pending_chat_reply: None,
             pending_rpc: 0,
@@ -2141,8 +2207,58 @@ impl App {
     }
 
     fn open_chat(&mut self) -> Vec<Effect> {
+        if self.options.remote() {
+            self.message = "chat is local-only in remote TUI".into();
+            return vec![];
+        }
         self.view = View::Chat;
         vec![]
+    }
+
+    fn open_flash(&mut self) -> Vec<Effect> {
+        if let Some(config) = self.config.clone() {
+            self.flash.ensure(&config, &self.options);
+        }
+        self.view = View::Flash;
+        vec![]
+    }
+
+    fn open_serial(&mut self) -> Vec<Effect> {
+        if let Some(config) = self.config.clone() {
+            self.serial.ensure(&config, &self.options);
+        }
+        self.view = View::Serial;
+        vec![]
+    }
+
+    fn on_flash_key(&mut self, key: Key) -> Vec<Effect> {
+        match self.flash.on_key(key) {
+            FlashAction::None => vec![],
+            FlashAction::Back => {
+                self.view = View::Board;
+                vec![Effect::Refresh]
+            }
+            FlashAction::OpenSerial => self.open_serial(),
+            FlashAction::StartRun => {
+                self.reopen_serial_after_flash = self.flash.reopen_monitor() && !self.flash.dry_run();
+                if !self.flash.dry_run() {
+                    self.serial.close();
+                }
+                self.flash.begin_run();
+                vec![]
+            }
+        }
+    }
+
+    fn on_serial_key(&mut self, key: Key) -> Vec<Effect> {
+        match self.serial.on_key(key) {
+            SerialAction::None => vec![],
+            SerialAction::Back => {
+                self.view = View::Board;
+                vec![Effect::Refresh]
+            }
+            SerialAction::OpenFlash => self.open_flash(),
+        }
     }
 
     fn on_chat_key(&mut self, key: Key) -> Vec<Effect> {
@@ -2177,6 +2293,12 @@ impl App {
                 return vec![Effect::Refresh];
             }
             return self.calendar.on_key(key, &self.cache.items);
+        }
+        if self.view == View::Flash {
+            return self.on_flash_key(key);
+        }
+        if self.view == View::Serial {
+            return self.on_serial_key(key);
         }
         match &self.mode {
             Mode::Help => {
@@ -2262,6 +2384,8 @@ impl App {
             }
             Key::Char('/') => self.begin_search(),
             Key::Char('P') => self.cycle_scope(),
+            Key::Char('F') => self.open_flash(),
+            Key::Char('M') => self.open_serial(),
             Key::Enter | Key::Char('o') | Key::Tab => self.open_card(),
             Key::Char('i') => self.begin_inbox(),
             Key::Char('a') => self.list_approve(),
@@ -3404,12 +3528,6 @@ fn map_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
     }
 }
 
-struct Session {
-    stream: UnixStream,
-    next: u32,
-    broken: bool,
-}
-
 enum RpcCmd {
     Reload,
     Request {
@@ -3417,8 +3535,6 @@ enum RpcCmd {
         timeout: Duration,
         reply: Option<ChatReply>,
     },
-    /// A `POST` on the admin surface, answered as `Done`.
-    Admin { path: String, body: serde_json::Value, reply: Option<ChatReply> },
 }
 
 /// The chat caller of an accepted proposal, waiting for Keel's answer.
@@ -3456,16 +3572,28 @@ struct RpcWorker {
 }
 
 impl RpcWorker {
-    fn spawn(config: Config) -> Self {
+    fn spawn(config: Config, options: TuiOptions) -> Self {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<RpcCmd>();
         let (event_tx, event_rx) = std::sync::mpsc::channel::<RpcEvent>();
         std::thread::Builder::new()
             .name("keel-tui-rpc".into())
             .spawn(move || {
-                let mut session = Session::open(&config).ok();
-                for command in cmd_rx {
+                let mut session = open_wire(&config, &options).ok();
+                loop {
+                    let command = match cmd_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+                        Ok(command) => command,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(live) = session.as_mut() {
+                                if live.ping(std::time::Duration::from_secs(5)).is_err() {
+                                    session = None;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     if session.is_none() {
-                        session = Session::open(&config).ok();
+                        session = open_wire(&config, &options).ok();
                     }
                     match command {
                         RpcCmd::Reload => {
@@ -3490,25 +3618,6 @@ impl RpcWorker {
                                     }
                                     let _ = event_tx
                                         .send(RpcEvent::Frame(Err(one_line(&err.to_string()))));
-                                }
-                            }
-                            let _ = event_tx.send(RpcEvent::Idle);
-                        }
-                        RpcCmd::Admin { path, body, reply } => {
-                            let result = admin_post(&config, &path, &body)
-                                .map_err(|err| one_line(&err.to_string()));
-                            match result {
-                                Ok(response) => {
-                                    if let Some(reply) = reply {
-                                        reply.answer(Ok(Some(&response)));
-                                    }
-                                    let _ = event_tx.send(RpcEvent::Frame(Ok(response)));
-                                }
-                                Err(text) => {
-                                    if let Some(reply) = reply {
-                                        reply.answer(Err(text.clone()));
-                                    }
-                                    let _ = event_tx.send(RpcEvent::Frame(Err(text)));
                                 }
                             }
                             let _ = event_tx.send(RpcEvent::Idle);
@@ -3558,138 +3667,22 @@ impl RpcWorker {
     }
 }
 
-/// Effects that go over the admin surface, not a wire frame, so the wire stays
-/// v7. `None` is a wire effect. `Some(None)` is a bad id.
-fn admin_call(effect: &Effect) -> Option<Option<(String, serde_json::Value)>> {
-    match effect {
-        Effect::Plan { id } => Some(
-            render::safe_id(id).then(|| (format!("/v1/items/{id}/plan"), serde_json::json!({}))),
-        ),
-        Effect::Waive { id, point_id } => Some(
-            (render::safe_id(id) && render::safe_id(point_id)).then(|| {
-                (format!("/v1/items/{id}/waive"), serde_json::json!({ "point_id": point_id }))
-            }),
-        ),
-        Effect::SetProject { id, project } => Some(
-            (render::safe_id(id) && crate::state::normalize_project(project).is_ok()).then(|| {
-                (format!("/v1/items/{id}/project"), serde_json::json!({ "project": project }))
-            }),
-        ),
-        _ => None,
+fn open_wire(config: &Config, options: &TuiOptions) -> Result<crate::wire_client::WireClient> {
+    if options.remote() {
+        let wire = options.wire.as_deref().unwrap_or("");
+        let token = options.token.as_deref().unwrap_or("");
+        return crate::wire_client::WireClient::connect_remote(wire, token, "keel-tui");
     }
+    let _ = daemon_json(config, "GET", "/v1/status", None)?;
+    crate::wire_client::WireClient::connect_unix(&config.socket_path)
 }
 
-/// The plan claim makes the worktree before it answers, so it gets longer than a frame.
-fn admin_post(config: &Config, path: &str, body: &serde_json::Value) -> Result<keel_wire::Response> {
-    let done = crate::cli::daemon_json_timeout(
-        config,
-        "POST",
-        path,
-        Some(body.to_string().into_bytes()),
-        Duration::from_secs(30),
-    )?;
-    let action = path.rsplit('/').next().unwrap_or("");
-    let state = done["state"].as_str().unwrap_or("").to_string();
-    let detail = match done["point_id"].as_str() {
-        Some(point) => format!("{action} {point} {state}"),
-        None => done["detail"].as_str().map(str::to_string).unwrap_or(format!("{action} {state}")),
-    };
-    Ok(keel_wire::Response::Done {
-        id: done["id"].as_str().unwrap_or("").to_string(),
-        state,
-        detail,
-    })
-}
-
-fn reload_requests(session: &mut Session) -> Result<Vec<keel_wire::Response>> {
+fn reload_requests(session: &mut crate::wire_client::WireClient) -> Result<Vec<keel_wire::Response>> {
     let response = session.call(&keel_wire::Request::Board, Duration::from_secs(5))?;
     let keel_wire::Response::Board(board) = response else {
         return Err(Error::Invalid("board frame was not a board".into()));
     };
     Ok(vec![keel_wire::Response::Board(board)])
-}
-
-impl Session {
-    fn open(config: &Config) -> Result<Self> {
-        let _ = daemon_json(config, "GET", "/v1/status", None)?;
-        let stream = UnixStream::connect(&config.socket_path)?;
-        Ok(Self { stream, next: 1, broken: false })
-    }
-
-    fn call(
-        &mut self,
-        request: &keel_wire::Request,
-        timeout: Duration,
-    ) -> Result<keel_wire::Response> {
-        self.broken = false;
-        if let Err(err) = self.stream.set_read_timeout(Some(timeout)) {
-            self.broken = true;
-            return Err(Error::Io(err));
-        }
-        if let Err(err) = self.stream.set_write_timeout(Some(Duration::from_secs(30))) {
-            self.broken = true;
-            return Err(Error::Io(err));
-        }
-        let corr = self.next;
-        self.next = self.next.wrapping_add(1).max(1);
-        if let Err(err) =
-            keel_wire::write_message(&mut self.stream, keel_wire::TAG_REQUEST, corr, request)
-        {
-            self.broken = true;
-            return Err(err.into());
-        }
-        let (header, payload) = match keel_wire::read_raw(&mut self.stream, None).map_err(frame_io)
-        {
-            Ok(frame) => frame,
-            Err(err) => {
-                self.broken = true;
-                return Err(err);
-            }
-        };
-        if header.corr != corr {
-            self.broken = true;
-            return Err(Error::Invalid("frame correlation mismatch".into()));
-        }
-        match header.tag {
-            keel_wire::TAG_RESPONSE => match keel_wire::decode_response(&payload) {
-                Ok(response) => Ok(response),
-                Err(err) => {
-                    self.broken = true;
-                    Err(Error::Invalid(format!("frame did not decode: {err}")))
-                }
-            },
-            keel_wire::TAG_ERROR => {
-                let err = match keel_wire::decode_error(&payload) {
-                    Ok(err) => err,
-                    Err(err) => {
-                        self.broken = true;
-                        return Err(Error::Invalid(format!("frame did not decode: {err}")));
-                    }
-                };
-                Err(Error::Invalid(err.message()))
-            }
-            tag => {
-                self.broken = true;
-                Err(Error::Invalid(format!("frame tag {tag}")))
-            }
-        }
-    }
-}
-
-fn frame_io(err: keel_wire::ReadError) -> Error {
-    match err {
-        keel_wire::ReadError::BadMagic => {
-            Error::Invalid("daemon does not speak the board frame. restart keel serve".into())
-        }
-        keel_wire::ReadError::UnknownVersion(version) => {
-            Error::Invalid(format!("frame version {version} is not {}", keel_wire::VERSION))
-        }
-        keel_wire::ReadError::TooLarge(len) => Error::Invalid(format!("frame is {len} bytes")),
-        keel_wire::ReadError::Decode(message) => {
-            Error::Invalid(format!("frame did not decode: {message}"))
-        }
-        keel_wire::ReadError::Io(err) => Error::Io(err),
-    }
 }
 
 fn effect_timeout(effect: &Effect) -> Duration {
@@ -3823,6 +3816,31 @@ pub(crate) fn effect_request(effect: &Effect) -> Option<keel_wire::Request> {
         }
         Effect::ShowCard { id } if render::safe_id(id) => {
             keel_wire::Request::Card { id: id.clone() }
+        }
+        Effect::Plan { id } if render::safe_id(id) => {
+            keel_wire::Request::StartPlan { id: id.clone() }
+        }
+        Effect::Waive { id, point_id }
+            if render::safe_id(id) && render::safe_id(point_id) =>
+        {
+            keel_wire::Request::Waive {
+                id: id.clone(),
+                point_id: point_id.clone(),
+                reason: None,
+            }
+        }
+        Effect::SetProject { id, project } if render::safe_id(id) => {
+            let project = project.trim();
+            if project.is_empty() {
+                keel_wire::Request::SetProject { id: id.clone(), project: None }
+            } else if crate::state::normalize_project(project).is_ok() {
+                keel_wire::Request::SetProject {
+                    id: id.clone(),
+                    project: Some(project.to_string()),
+                }
+            } else {
+                return None;
+            }
         }
         _ => return None,
     };
@@ -3966,8 +3984,10 @@ mod tests {
             remote: Default::default(),
             one_click_envs: Default::default(),
             artifacts: Default::default(),
+            firmware: Default::default(),
+            client: Default::default(),
         };
-        let err = run(&config).unwrap_err();
+        let err = run(&config, TuiOptions::default()).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
     }
 
@@ -3975,7 +3995,7 @@ mod tests {
     fn rpc_worker_drains_board_and_idle_events() {
         let _rm = crate::daemon::Rm(crate::daemon::scratch_dir());
         let (cfg, running) = crate::daemon::boot_at(&_rm.0).unwrap();
-        let worker = RpcWorker::spawn(cfg);
+        let worker = RpcWorker::spawn(cfg, TuiOptions::default());
         worker.send(RpcCmd::Reload);
         let mut saw_board = false;
         let mut saw_idle = false;
@@ -4434,13 +4454,46 @@ mod tests {
     }
 
     #[test]
-    fn set_project_goes_to_the_admin_route() {
-        let (path, body) = admin_call(&Effect::SetProject { id: "k_1".into(), project: "pilot".into() })
-            .unwrap()
+    fn list_f_m_open_flash_and_serial_and_remote_blocks_chat() {
+        let mut app = app(vec![item("k_1", "inbox")]);
+        app.on_key(Key::Char('F'));
+        assert_eq!(app.view, View::Flash);
+        app.on_key(Key::Esc);
+        assert_eq!(app.view, View::Board);
+        app.on_key(Key::Char('M'));
+        assert_eq!(app.view, View::Serial);
+        app.on_key(Key::Esc);
+        assert_eq!(app.view, View::Board);
+        app.options = TuiOptions {
+            wire: Some("tls://ai.tail6629e.ts.net:7432".into()),
+            token: Some("t".into()),
+            local: false,
+        };
+        app.on_key(Key::Char('g'));
+        assert_eq!(app.view, View::Board);
+        assert!(app.message.contains("local-only"), "{}", app.message);
+    }
+
+    #[test]
+    fn plan_action_maps_to_wire_v8() {
+        assert_eq!(
+            effect_request(&Effect::Plan { id: "k_1".into() }).unwrap(),
+            keel_wire::Request::StartPlan { id: "k_1".into() }
+        );
+    }
+
+    #[test]
+    fn set_project_goes_over_wire_v8() {
+        let request = effect_request(&Effect::SetProject { id: "k_1".into(), project: "pilot".into() })
             .unwrap();
-        assert_eq!(path, "/v1/items/k_1/project");
-        assert_eq!(body["project"], "pilot");
-        assert_eq!(admin_call(&Effect::SetProject { id: "k_1".into(), project: "bad tag".into() }), Some(None));
+        assert_eq!(
+            request,
+            keel_wire::Request::SetProject {
+                id: "k_1".into(),
+                project: Some("pilot".into()),
+            }
+        );
+        assert!(effect_request(&Effect::SetProject { id: "k_1".into(), project: "bad tag".into() }).is_none());
     }
 
     #[test]
@@ -4544,12 +4597,15 @@ mod tests {
             app.on_key(Key::Char('y')),
             vec![Effect::Waive { id: "k_w".into(), point_id: "p_1".into() }]
         );
-        let (path, body) = admin_call(&Effect::Waive { id: "k_w".into(), point_id: "p_1".into() })
-            .unwrap()
-            .unwrap();
-        assert_eq!(path, "/v1/items/k_w/waive");
-        assert_eq!(body["point_id"], "p_1");
-        assert_eq!(admin_call(&Effect::Waive { id: "k_w".into(), point_id: "a/b".into() }), Some(None));
+        assert_eq!(
+            effect_request(&Effect::Waive { id: "k_w".into(), point_id: "p_1".into() }).unwrap(),
+            keel_wire::Request::Waive {
+                id: "k_w".into(),
+                point_id: "p_1".into(),
+                reason: None,
+            }
+        );
+        assert!(effect_request(&Effect::Waive { id: "k_w".into(), point_id: "a/b".into() }).is_none());
 
         app.card.as_mut().unwrap().open_points.clear();
         assert!(app.on_key(Key::Char('W')).is_empty());

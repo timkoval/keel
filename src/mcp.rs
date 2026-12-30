@@ -2175,6 +2175,8 @@ mod tests {
             remote: Default::default(),
             one_click_envs: Default::default(),
             artifacts: Default::default(),
+        firmware: Default::default(),
+        client: Default::default(),
         };
         let mut oversized = format!("Content-Length: {}\r\n\r\n", BODY_MAX + 1);
         oversized.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n");

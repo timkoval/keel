@@ -26,6 +26,10 @@ pub(crate) mod render;
 pub mod state;
 pub mod remote;
 pub mod artifacts;
+pub mod firmware;
+pub mod wire_client;
+pub mod serial;
+pub mod flash;
 pub(crate) mod teams;
 pub(crate) mod tui;
 

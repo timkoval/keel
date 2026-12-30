@@ -4825,3 +4825,186 @@ fn artifact_validation_rejects_bad_inputs() {
     assert!(err.to_string().contains("409") || err.to_string().contains("too large") || err.to_string().contains("413"), "{err}");
     drop(running);
 }
+
+#[test]
+fn wire_v8_firmware_manifest_chunks_set_project_and_downloader() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    let app_path = root.join("app.bin");
+    let app_bytes: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(&app_path, &app_bytes).unwrap();
+    let sdk = root.join("sdk");
+    fs::create_dir_all(sdk.join("bin")).unwrap();
+    fs::write(sdk.join("bin/boot_v1.7.bin"), b"boot").unwrap();
+    fs::write(sdk.join("esp_init_data_default_v08.bin"), b"init").unwrap();
+    fs::write(sdk.join("blank.bin"), b"blank").unwrap();
+    cfg.firmware.targets.insert(
+        "esp".into(),
+        crate::config::FirmwareTarget {
+            profile: "esp8266".into(),
+            app: app_path.clone(),
+            sdk_dir: Some(sdk.clone()),
+            default_layout: "app".into(),
+        },
+    );
+    cfg.firmware.default_target = Some("esp".into());
+    cfg.firmware.targets.insert(
+        "nosdk".into(),
+        crate::config::FirmwareTarget {
+            profile: "esp8266".into(),
+            app: app_path.clone(),
+            sdk_dir: None,
+            default_layout: "full".into(),
+        },
+    );
+    let running = Running::start(cfg.clone()).unwrap();
+    let mut client = crate::wire_client::WireClient::connect_unix(&cfg.socket_path).unwrap();
+    let manifest = match client
+        .call(
+            &keel_wire::Request::FirmwareManifest { target: None, layout: None },
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    {
+        keel_wire::Response::FirmwareManifest(snap) => snap,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(manifest.available, "{:?}", manifest.error);
+    assert_eq!(manifest.target, "esp");
+    assert_eq!(manifest.layout, "app");
+    assert_eq!(manifest.available_targets, vec!["esp", "nosdk"]);
+    assert_eq!(manifest.images.len(), 1);
+    assert_eq!(manifest.images[0].id, "app");
+    assert_eq!(manifest.images[0].offset, 0x1000);
+    assert_eq!(manifest.images[0].size, app_bytes.len() as u64);
+
+    let full = match client
+        .call(
+            &keel_wire::Request::FirmwareManifest {
+                target: Some("esp".into()),
+                layout: Some("full".into()),
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    {
+        keel_wire::Response::FirmwareManifest(snap) => snap,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(full.available, "{:?}", full.error);
+    let ids: Vec<&str> = full.images.iter().map(|image| image.id.as_str()).collect();
+    assert_eq!(ids, vec!["boot", "app", "init-data", "blank-3fe000", "blank-3ff000"]);
+    assert!(full.protected_ranges.iter().any(|range| range.label == "config store"));
+
+    let first = match client
+        .call(
+            &keel_wire::Request::FirmwareImage {
+                target: "esp".into(),
+                id: "app".into(),
+                offset: 0,
+                max_len: 100_000,
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    {
+        keel_wire::Response::FirmwareChunk(chunk) => chunk,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(first.offset, 0);
+    assert_eq!(first.data.len(), 100_000);
+    assert!(!first.eof);
+    let second = match client
+        .call(
+            &keel_wire::Request::FirmwareImage {
+                target: "esp".into(),
+                id: "app".into(),
+                offset: 100_000,
+                max_len: keel_wire::FIRMWARE_CHUNK_MAX,
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    {
+        keel_wire::Response::FirmwareChunk(chunk) => chunk,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(second.offset, 100_000);
+    assert!(second.eof);
+    let mut joined = first.data.clone();
+    joined.extend_from_slice(&second.data);
+    assert_eq!(joined, app_bytes);
+
+    let nosdk = match client
+        .call(
+            &keel_wire::Request::FirmwareManifest {
+                target: Some("nosdk".into()),
+                layout: Some("full".into()),
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    {
+        keel_wire::Response::FirmwareManifest(snap) => snap,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(!nosdk.available);
+    assert!(nosdk.error.unwrap_or_default().contains("sdk_dir"));
+
+    // Downloader streams chunks into a temp dir and verifies SHA-256.
+    let temp = root.join("download");
+    fs::create_dir_all(&temp).unwrap();
+    let mut fetch = crate::flash::FirmwareWire::new(cfg.clone(), None, None, true);
+    let fetched = fetch.manifest(Some("esp".into()), Some("app".into())).unwrap();
+    let info = fetched.images.first().unwrap().clone();
+    let path = fetch
+        .download_image("esp", &info, &temp, &mut |_done, _total| {})
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), app_bytes);
+
+    // Wire v8 admin parity: SetProject returns Done and updates the card.
+    let created = post_item(&cfg, "wire v8 project", "body");
+    let item_id = created["id"].as_str().unwrap().to_string();
+    let done = client
+        .call(
+            &keel_wire::Request::SetProject {
+                id: item_id.clone(),
+                project: Some("pilot".into()),
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(matches!(done, keel_wire::Response::Done { .. }), "{done:?}");
+    let item = api(&cfg, "GET", &format!("/v1/items/{item_id}"), None);
+    let item: Value = serde_json::from_slice(&item.body).unwrap();
+    assert_eq!(item["project"], "pilot");
+    drop(running);
+}
+
+#[test]
+fn remote_tcp_wire_auth_accepts_token_and_rejects_bad_token() {
+    let root = scratch_dir();
+    let _rm = Rm(root.clone());
+    let mut cfg = crate::config::isolated(&root, free_port());
+    cfg.remote.enabled = true;
+    let wire_port = free_port();
+    cfg.remote.wire_bind = Some(format!("127.0.0.1:{wire_port}"));
+    cfg.remote.token = Some("test-token-0123456789".into());
+    let running = Running::start(cfg.clone()).unwrap();
+    let mut client = crate::wire_client::WireClient::connect_remote(
+        &format!("tcp://127.0.0.1:{wire_port}"),
+        "test-token-0123456789",
+        "keel-test",
+    )
+    .unwrap();
+    assert!(matches!(client.call(&keel_wire::Request::Ping, Duration::from_secs(3)).unwrap(), keel_wire::Response::Pong));
+    let err = crate::wire_client::WireClient::connect_remote(
+        &format!("tcp://127.0.0.1:{wire_port}"),
+        "wrong-token-0123456789",
+        "keel-test",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("unauthorized"), "{err}");
+    drop(running);
+}

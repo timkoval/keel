@@ -74,7 +74,60 @@ sudo tailscale serve --bg --tls-terminated-tcp=7432 tcp://127.0.0.1:7432
 sudo tailscale serve --bg --https=8445 http://127.0.0.1:7431
 ```
 
-The HTTP port also serves Bearer-authenticated `GET /v1/app/latest` and `GET /v1/app/apk` for in-app APK updates. Build the app from `~/git-local/keel-android` with `./gradlew :app:assembleDebug` (or `assembleRelease` with a persistent signing keystore), then point `[remote] apk` at the output directory; `keel serve` picks up a new APK by mtime without a restart. The phone checks versionCode, downloads with progress, verifies SHA-256, and prompts Android's package installer. Wire v7 handles the `TAG_AUTH` handshake and rejects admin frames on TCP.
+The HTTP port also serves Bearer-authenticated `GET /v1/app/latest` and `GET /v1/app/apk` for in-app APK updates. Build the app from `~/git-local/keel-android` with `./gradlew :app:assembleDebug` (or `assembleRelease` with a persistent signing keystore), then point `[remote] apk` at the output directory; `keel serve` picks up a new APK by mtime without a restart. The phone checks versionCode, downloads with progress, verifies SHA-256, and prompts Android's package installer. Wire v8 handles the `TAG_AUTH` handshake and rejects admin frames on TCP.
+
+## Remote TUI, firmware flashing, and serial monitor
+
+`keel tui` can run on a laptop and talk to `keel serve` over the authenticated Tailscale TLS/TCP postcard endpoint (wire v8):
+
+```bash
+keel tui --wire tls://ai.tail6629e.ts.net:7432 --token-file ~/.local/share/keel/default/remote.token
+keel tui --local   # force the local Unix socket
+```
+
+Precedence is CLI flags (`--wire`, `--token`, `--token-file`, `--local`) > environment (`KEEL_REMOTE_WIRE`, `KEEL_CLIENT_TOKEN`/`KEEL_REMOTE_TOKEN`, `KEEL_REMOTE_TOKEN_FILE`) > `[client]` config > local Unix socket. Remote TUI uses postcard wire v8 for board/card/review/actions and for firmware manifest/chunk transfer; `Chat` (`g`) stays local-only. `pair_ota` remains for Android APK OTA, `[client]` has no `http` key, and firmware has no HTTP endpoint or `--http` flag. Wire v8 requires updating `keel-android` clients alongside the daemon/TUI.
+
+Host firmware targets use stable build output paths (not `/tmp`):
+
+```toml
+[firmware]
+default_target = "esp8266"
+
+[firmware.esp8266]
+profile = "esp8266"
+app = "~/git-local/esp8266-rs/build/app.bin"
+sdk_dir = "~/git-local/esp8266-nonos-sdk"
+default_layout = "app"
+```
+
+`sdk_dir` may point at the SDK root (its `bin/` directory is searched too) or directly at the directory holding the SDK `.bin` files. The built-in `esp8266` profile has `app` (`0x1000`) and `full` (`0x0` boot, `0x1000` app, `0x3FC000` init data, `0x3FE000`/`0x3FF000` blank) layouts, protects `0x3F8000..0x3FA000` (config store) and `0x3FB000..0x3FC000` (RF calibration), and never exposes erase. `full` uses unique image IDs `blank-3fe000`/`blank-3ff000`. Profiles and tool adapters are built into Keel (`DeviceProfile`/`FlashTool` seam) so other MCUs can be added without changing wire v8.
+
+Laptop config:
+
+```toml
+[client]
+wire = "tls://ai.tail6629e.ts.net:7432"
+token_file = "~/.local/share/keel/default/remote.token"
+serial_port = "/dev/ttyUSB0"
+baud = 460800
+monitor_baud = 115200
+esptool = "esptool"
+reopen_monitor = true
+```
+
+`pkgs.esptool` is included in the Keel `devenv.nix` shell; on `prol` enter the Keel devenv (or install `esptool`) and ensure the user is in the `dialout` group. Discovery checks explicit override/`KEEL_ESPTOOL`, `esptool`, `esptool.py`, `python3 -m esptool`, then `nix shell nixpkgs#esptool -c esptool`.
+
+Flash view (`F` on the board list; card focus `F` stays fix-job):
+
+- `t` target, `l` layout, `p` cycle port, `P` edit port, `b` baud, `d` dry-run, `o` reopen monitor, `r` refresh manifest
+- `Enter`/`s` start (confirmation required for real flash; dry-run prints the exact esptool command), `c` cancel, `j`/`k`/PgUp/PgDn scroll, `m` serial monitor, `Esc` back
+
+Serial Monitor view (`M` from the board list or `m` from Flash):
+
+- `v` text/raw/hex, `t` timestamps, `a` autoscroll, `Space` pause, `x` clear, `w` save timestamped log, `/` filter, `i` send line, `s` raw send (Esc returns to line), `e` EOL, `D`/`R` DTR/RTS, `!` reset pulse
+- `o` connect/disconnect, `p` port, `b` baud, `m`/`f` Flash, `Esc` back
+
+Flash and Serial share an exclusive per-port lock: starting a real flash closes an open monitor and can reopen it after completion. `mtime+size` metadata and SHA-256 are cached on the daemon; the client verifies exact length and SHA-256 before invoking esptool.
 
 ## Hosted artifacts
 
