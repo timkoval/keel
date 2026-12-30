@@ -554,7 +554,8 @@ fn free_pane(bin: &Path, workspace: &str, cwd: &Path) -> Result<String> {
             // shell then sits in the deleted directory under the same path,
             // and Claude refuses to start there. Enter the new one first.
             let quoted = format!("cd '{}'", cwd_text.replace('\'', "'\\''"));
-            herdr(bin, cwd, &["pane".into(), "run".into(), id.into(), quoted])?;
+            // `pane run` prints nothing on success.
+            herdr_text(bin, cwd, &["pane".into(), "run".into(), id.into(), quoted])?;
             return Ok(id.to_string());
         }
     }
@@ -770,7 +771,7 @@ case "$1 $2" in
     fi
     ;;
   'pane run')
-    printf '%s\n' '{{"result":{{"type":"pane_ran"}}}}'
+    :
     ;;
   'agent start')
     if [ ! -f "$state/busy_once" ]; then
@@ -875,7 +876,7 @@ case "$1 $2" in
     fi
     ;;
   'pane run')
-    printf '%s\n' '{{"result":{{"type":"pane_ran"}}}}'
+    :
     ;;
   'agent start')
     printf '%s\n' "$3" > "$state/agent"
