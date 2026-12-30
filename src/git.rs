@@ -141,7 +141,9 @@ pub(crate) fn ensure_local_branch(repo: &Path, branch: &str) -> Result<()> {
     }
     let up = upstream(repo)?;
     if branch == up.base {
-        return Err(Error::Invalid(format!("target branch must not be the base {branch}")));
+        return Err(Error::Invalid(format!(
+            "target branch must not be the base {branch}"
+        )));
     }
     let fetched = fetch_base(repo, &up).is_ok();
     let tip = default_tip(repo, &up, fetched)?;
@@ -152,9 +154,23 @@ pub(crate) fn ensure_local_branch(repo: &Path, branch: &str) -> Result<()> {
 fn default_tip(repo: &Path, up: &Upstream, fetched: bool) -> Result<String> {
     let tracked = format!("{}/{}", up.remote, up.base);
     let mut names: Vec<&str> = if fetched {
-        vec![&tracked, &up.base, "origin/main", "origin/master", "main", "master"]
+        vec![
+            &tracked,
+            &up.base,
+            "origin/main",
+            "origin/master",
+            "main",
+            "master",
+        ]
     } else {
-        vec![&up.base, "main", "master", &tracked, "origin/main", "origin/master"]
+        vec![
+            &up.base,
+            "main",
+            "master",
+            &tracked,
+            "origin/main",
+            "origin/master",
+        ]
     };
     names.dedup();
     for name in names {
@@ -188,7 +204,9 @@ pub(crate) fn publish_remote(repo: &Path) -> Result<(String, Option<String>)> {
     let remote = match config_value(repo, "keel.remote") {
         Some(name) if names.contains(&name) => name,
         Some(name) => {
-            return Err(Error::Invalid(format!("keel.remote {name} is not a remote of this repo")))
+            return Err(Error::Invalid(format!(
+                "keel.remote {name} is not a remote of this repo"
+            )))
         }
         None => choose_remote(&names, |name| remote_url(repo, name)),
     };
@@ -233,16 +251,28 @@ fn pick_base(repo: &Path, remote: &str, slug: Option<&str>) -> String {
         }
     }
     if let Some(slug) = slug {
-        let args: Vec<String> = ["repo", "view", slug, "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]
-            .iter()
-            .map(|arg| arg.to_string())
-            .collect();
+        let args: Vec<String> = [
+            "repo",
+            "view",
+            slug,
+            "--json",
+            "defaultBranchRef",
+            "--jq",
+            ".defaultBranchRef.name",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
         if let Ok(name) = gh_text(repo, Path::new("gh"), &args) {
             let name = name.trim();
             if !name.is_empty() && check_rev(name).is_ok() {
                 let _ = git_ok(
                     repo,
-                    &["symbolic-ref", &head, &format!("refs/remotes/{remote}/{name}")],
+                    &[
+                        "symbolic-ref",
+                        &head,
+                        &format!("refs/remotes/{remote}/{name}"),
+                    ],
                 );
                 return name.to_string();
             }
@@ -259,7 +289,9 @@ fn config_value(repo: &Path, key: &str) -> Option<String> {
 }
 
 fn remote_url(repo: &Path, name: &str) -> Option<String> {
-    git_text(repo, &["remote", "get-url", name]).ok().map(|url| url.trim().to_string())
+    git_text(repo, &["remote", "get-url", name])
+        .ok()
+        .map(|url| url.trim().to_string())
 }
 
 /// `git <args>` against the remote. When that fails and the remote is on
@@ -286,13 +318,21 @@ fn remote_git(
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match git_https(repo, &args) {
         Ok(output) if output.status.success() => Ok(output),
-        Ok(output) => Err(Error::Invalid(format!("{err}; over https: {}", git_failure(&args, &output)))),
+        Ok(output) => Err(Error::Invalid(format!(
+            "{err}; over https: {}",
+            git_failure(&args, &output)
+        ))),
         Err(second) => Err(Error::Invalid(format!("{err}; over https: {second}"))),
     }
 }
 
 fn git_https(repo: &Path, args: &[&str]) -> Result<Output> {
-    let mut full = vec!["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"];
+    let mut full = vec![
+        "-c",
+        "credential.helper=",
+        "-c",
+        "credential.helper=!gh auth git-credential",
+    ];
     full.extend_from_slice(args);
     git_cmd_env(repo, &full, &[("GIT_CONFIG_GLOBAL", "/dev/null")])
 }
@@ -301,7 +341,12 @@ fn git_https(repo: &Path, args: &[&str]) -> Result<Output> {
 fn fetch_base(repo: &Path, up: &Upstream) -> Result<()> {
     let spec = format!("+refs/heads/{0}:refs/remotes/{1}/{0}", up.base, up.remote);
     remote_git(repo, &up.remote, up.slug.as_deref(), |target| {
-        vec!["fetch".into(), "--no-tags".into(), target.into(), spec.clone()]
+        vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            target.into(),
+            spec.clone(),
+        ]
     })?;
     Ok(())
 }
@@ -1098,8 +1143,22 @@ fn integrate_ready(worktree: &Path) -> Result<bool> {
 /// A commit whose parent is already HEAD is kept as that commit.
 fn replay_branch(worktree: &Path, branch: &str) -> Result<MergeResult> {
     check_rev(branch)?;
-    let range = format!("HEAD..{branch}");
-    let listed = git_text(worktree, &["rev-list", "--reverse", &range])?;
+    let start = rev_parse(worktree, "HEAD")?;
+    // A job that merged a sibling's branch to pick up its fix ends in a merge
+    // commit, and the sibling's commits may already be here as copies. Replay
+    // only the job's own changes: skip merges and patches HEAD already has.
+    let range = format!("HEAD...{branch}");
+    let listed = git_text(
+        worktree,
+        &[
+            "rev-list",
+            "--reverse",
+            "--right-only",
+            "--cherry-pick",
+            "--no-merges",
+            &range,
+        ],
+    )?;
     for sha in listed.lines() {
         let sha = sha.trim();
         if sha.is_empty() {
@@ -1112,7 +1171,12 @@ fn replay_branch(worktree: &Path, branch: &str) -> Result<MergeResult> {
         if cherry_pick_head(worktree)? || unmerged(worktree)? {
             return Ok(MergeResult::Conflict);
         }
-        return Err(git_failure(&["cherry-pick", "--ff", sha], &output));
+        // Not a conflict: put HEAD back so the recorded integrate sha still
+        // matches and the next attempt starts from the same place.
+        let failure = git_failure(&["cherry-pick", "--ff", sha], &output);
+        let _ = git_cmd(worktree, &["cherry-pick", "--abort"]);
+        git_ok(worktree, &["reset", "--hard", &start])?;
+        return Err(failure);
     }
     Ok(MergeResult::Clean)
 }
@@ -1377,10 +1441,20 @@ pub(crate) fn branch_needs_push(repo: &Path, branch: &str) -> Result<bool> {
     }
 }
 
-fn remote_tip(repo: &Path, remote: &str, slug: Option<&str>, branch: &str) -> Result<Option<String>> {
+fn remote_tip(
+    repo: &Path,
+    remote: &str,
+    slug: Option<&str>,
+    branch: &str,
+) -> Result<Option<String>> {
     check_rev(branch)?;
     let output = remote_git(repo, remote, slug, |target| {
-        vec!["ls-remote".into(), "--heads".into(), target.into(), branch.into()]
+        vec![
+            "ls-remote".into(),
+            "--heads".into(),
+            target.into(),
+            branch.into(),
+        ]
     })?;
     let text = String::from_utf8(output.stdout)
         .map_err(|_| Error::Invalid("git output is not utf-8".into()))?;
@@ -1408,7 +1482,11 @@ fn remember_remote(repo: &Path, remote: &str, branch: &str, sha: &str) -> Result
     }
     git_ok(
         repo,
-        &["update-ref", &format!("refs/remotes/{remote}/{branch}"), sha],
+        &[
+            "update-ref",
+            &format!("refs/remotes/{remote}/{branch}"),
+            sha,
+        ],
     )?;
     Ok(())
 }
@@ -1469,12 +1547,22 @@ pub(crate) fn pr_mergeable(repo: &Path, url: &str) -> Result<PrMergeable> {
 /// The head branch of a pull request, read from GitHub with `gh`.
 pub(crate) fn pr_head(repo: &Path, url: &str) -> Result<String> {
     if !crate::state::https_url(url) || !url.starts_with("https://github.com/") {
-        return Err(Error::Invalid("pull request url must be https://github.com/...".into()));
+        return Err(Error::Invalid(
+            "pull request url must be https://github.com/...".into(),
+        ));
     }
-    let args: Vec<String> = ["pr", "view", url, "--json", "headRefName", "--jq", ".headRefName"]
-        .iter()
-        .map(|arg| arg.to_string())
-        .collect();
+    let args: Vec<String> = [
+        "pr",
+        "view",
+        url,
+        "--json",
+        "headRefName",
+        "--jq",
+        ".headRefName",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
     let head = gh_text(repo, Path::new("gh"), &args)?;
     Ok(head.trim().to_string())
 }
@@ -1737,17 +1825,37 @@ fn push_branch(repo: &Path, branch: &str) -> Result<()> {
     // once are what GitHub rejects with "reference already exists".
     let spec = format!("refs/heads/{branch}:refs/remotes/{remote}/{branch}");
     let _ = remote_git(repo, &remote, slug.as_deref(), |target| {
-        vec!["fetch".into(), "--no-tags".into(), target.into(), spec.clone()]
+        vec![
+            "fetch".into(),
+            "--no-tags".into(),
+            target.into(),
+            spec.clone(),
+        ]
     });
     let head = format!("refs/heads/{branch}:refs/heads/{branch}");
     remote_git(repo, &remote, slug.as_deref(), |target| {
-        vec!["push".into(), "--no-follow-tags".into(), target.into(), head.clone()]
+        vec![
+            "push".into(),
+            "--no-follow-tags".into(),
+            target.into(),
+            head.clone(),
+        ]
     })?;
     // A push to the URL does not move the tracking ref. The next pass reads it.
     let sha = rev_parse(repo, branch)?;
     remember_remote(repo, &remote, branch, &sha)?;
-    let _ = git_ok(repo, &["config", &format!("branch.{branch}.remote"), &remote]);
-    let _ = git_ok(repo, &["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")]);
+    let _ = git_ok(
+        repo,
+        &["config", &format!("branch.{branch}.remote"), &remote],
+    );
+    let _ = git_ok(
+        repo,
+        &[
+            "config",
+            &format!("branch.{branch}.merge"),
+            &format!("refs/heads/{branch}"),
+        ],
+    );
     Ok(())
 }
 
@@ -2164,18 +2272,29 @@ mod pr_tests {
     use std::process::Command;
 
     fn example_up() -> Upstream {
-        Upstream { remote: "origin".into(), slug: None, base: "main".into() }
+        Upstream {
+            remote: "origin".into(),
+            slug: None,
+            base: "main".into(),
+        }
     }
 
     fn github_up() -> Upstream {
-        Upstream { remote: "origin".into(), slug: Some("example/repo".into()), base: "main".into() }
+        Upstream {
+            remote: "origin".into(),
+            slug: Some("example/repo".into()),
+            base: "main".into(),
+        }
     }
 
     #[test]
     fn the_github_remote_publishes_when_origin_is_not_github() {
         let urls = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
-                pairs.iter().find(|(n, _)| *n == name).map(|(_, url)| url.to_string())
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, url)| url.to_string())
             }
         };
         let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<Vec<_>>();
@@ -2183,18 +2302,27 @@ mod pr_tests {
             ("origin", "git@gitlab.example:team/archived.git"),
             ("gh", "ssh://git@github.com/Org/repo.git"),
         ];
-        assert_eq!(choose_remote(&names(&["gh", "origin"]), urls(&ARCHIVED)), "gh");
+        assert_eq!(
+            choose_remote(&names(&["gh", "origin"]), urls(&ARCHIVED)),
+            "gh"
+        );
         static BOTH: [(&str, &str); 2] = [
             ("origin", "git@github.com:me/repo.git"),
             ("up", "git@github.com:org/repo.git"),
         ];
-        assert_eq!(choose_remote(&names(&["origin", "up"]), urls(&BOTH)), "origin");
+        assert_eq!(
+            choose_remote(&names(&["origin", "up"]), urls(&BOTH)),
+            "origin"
+        );
         static TWO: [(&str, &str); 3] = [
             ("origin", "/srv/bare.git"),
             ("a", "git@github.com:org/a.git"),
             ("b", "git@github.com:org/b.git"),
         ];
-        assert_eq!(choose_remote(&names(&["origin", "a", "b"]), urls(&TWO)), "origin");
+        assert_eq!(
+            choose_remote(&names(&["origin", "a", "b"]), urls(&TWO)),
+            "origin"
+        );
         static NONE: [(&str, &str); 1] = [("origin", "/srv/bare.git")];
         assert_eq!(choose_remote(&names(&["origin"]), urls(&NONE)), "origin");
     }
@@ -2207,11 +2335,19 @@ mod pr_tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&root).unwrap();
         for bare in [&archive, &live] {
-            git_ok(&root, &["init", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+            git_ok(
+                &root,
+                &["init", "--bare", "-b", "main", bare.to_str().unwrap()],
+            )
+            .unwrap();
         }
         std::fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
-        git_ok(&repo, &["remote", "add", "origin", archive.to_str().unwrap()]).unwrap();
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", archive.to_str().unwrap()],
+        )
+        .unwrap();
         git_ok(&repo, &["remote", "add", "live", live.to_str().unwrap()]).unwrap();
         git_ok(&repo, &["push", "origin", "main"]).unwrap();
         git_ok(&repo, &["checkout", "-b", "develop"]).unwrap();
@@ -2225,7 +2361,10 @@ mod pr_tests {
 
         // No GitHub remote: origin and main, as before.
         let before = upstream(&repo).unwrap();
-        assert_eq!((before.remote.as_str(), before.base.as_str()), ("origin", "main"));
+        assert_eq!(
+            (before.remote.as_str(), before.base.as_str()),
+            ("origin", "main")
+        );
 
         git_ok(&repo, &["config", "keel.remote", "live"]).unwrap();
         git_ok(&repo, &["config", "keel.base", "develop"]).unwrap();
@@ -2245,7 +2384,11 @@ mod pr_tests {
         git_ok(&repo, &["config", "--unset", "keel.base"]).unwrap();
         git_ok(
             &repo,
-            &["symbolic-ref", "refs/remotes/live/HEAD", "refs/remotes/live/develop"],
+            &[
+                "symbolic-ref",
+                "refs/remotes/live/HEAD",
+                "refs/remotes/live/develop",
+            ],
         )
         .unwrap();
         assert_eq!(upstream(&repo).unwrap().base, "develop");
@@ -2352,7 +2495,15 @@ mod pr_tests {
         .unwrap();
         std::fs::set_permissions(&script, perms).unwrap();
         std::env::set_var("KEEL_GH_LOG", &created);
-        let url = ensure_pr(&repo, &script, &example_up(), "feat/two", "Title <x>", "Body").unwrap();
+        let url = ensure_pr(
+            &repo,
+            &script,
+            &example_up(),
+            "feat/two",
+            "Title <x>",
+            "Body",
+        )
+        .unwrap();
         assert_eq!(url, "https://github.com/example/repo/pull/9");
         let text = std::fs::read_to_string(&created).unwrap();
         assert!(text.contains("--draft"), "{text}");
@@ -2769,7 +2920,11 @@ mod branch_tests {
         let repo = root.join("repo");
         init_repo(&repo);
         super::git_ok(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]).unwrap();
-        super::git_ok(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        super::git_ok(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
         super::git_ok(&repo, &["push", "origin", "main"]).unwrap();
         (repo, origin)
     }
@@ -2778,7 +2933,13 @@ mod branch_tests {
         let writer = root.join("writer");
         git_ok(
             root,
-            &["clone", "-b", "main", origin.to_str().unwrap(), writer.to_str().unwrap()],
+            &[
+                "clone",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+                writer.to_str().unwrap(),
+            ],
         )
         .unwrap();
         git_ok(&writer, &["config", "user.email", "keel@example.com"]).unwrap();
@@ -2823,7 +2984,12 @@ mod branch_tests {
         newer_origin(&root, &origin);
         git_ok(
             &repo,
-            &["remote", "set-url", "origin", "/nonexistent/keel-origin.git"],
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/keel-origin.git",
+            ],
         )
         .unwrap();
 
@@ -2839,5 +3005,59 @@ mod branch_tests {
         assert!(ensure_local_branch(&repo, "main").is_err());
         assert!(ensure_local_branch(&repo, "master").is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod sibling_merge_tests {
+    use super::{git_ok, git_text, init_repo, replay_branch, rev_parse, MergeResult};
+
+    fn scratch() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keel-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn commit(dir: &std::path::Path, file: &str) {
+        std::fs::write(dir.join(file), format!("{file}\n")).unwrap();
+        git_ok(dir, &["add", file]).unwrap();
+        git_ok(dir, &["commit", "-m", file]).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_merged_a_sibling_fix_replays_only_its_own_commits() {
+        let dir = scratch();
+        init_repo(&dir);
+        // The fix job and two jobs stacked on main.
+        git_ok(&dir, &["checkout", "-b", "fix"]).unwrap();
+        commit(&dir, "fix.txt");
+        git_ok(&dir, &["checkout", "-b", "user", "main"]).unwrap();
+        commit(&dir, "user.txt");
+        // A worker picks up the fix by merging its branch in.
+        git_ok(&dir, &["merge", "--no-ff", "--no-edit", "fix"]).unwrap();
+        git_ok(&dir, &["checkout", "-b", "screens"]).unwrap();
+        commit(&dir, "screens.txt");
+        git_ok(&dir, &["checkout", "-b", "integrate", "main"]).unwrap();
+
+        for branch in ["fix", "user", "screens"] {
+            let result = replay_branch(&dir, branch).unwrap();
+            assert!(matches!(result, MergeResult::Clean), "{branch}");
+        }
+        let log = git_text(&dir, &["log", "--format=%s", "main..HEAD"]).unwrap();
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            ["screens.txt", "user.txt", "fix.txt"]
+        );
+        let merges = git_text(&dir, &["rev-list", "--merges", "main..HEAD"]).unwrap();
+        assert!(merges.trim().is_empty(), "{merges}");
+        assert!(rev_parse(&dir, "HEAD").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
