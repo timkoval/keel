@@ -48,9 +48,12 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `Ctrl-D` / `Ctrl-U` | Scroll down or up inside a tall card section |
 | `PgUp` / `PgDn` | Page through a card section |
 | `m`, then `y` or Enter | Merge locally. This key does not push. The daemon still opens the pull request |
+| `M` | Open the modes menu: Board, Projects, Calendar, Orchestrator chat, Flash, and Serial monitor. Use `j`/`k` or `1`–`6`, then Enter; `Esc` closes the menu |
+| `g` / `V` | Open Orchestrator chat from the board / return from chat to the board. The modes menu also lists chat |
+| `P` | Shortcut for the next project scope; the Projects entry in the modes menu picks any project directly |
 | `q` | Quit |
 
-Esc leaves the card for the list, or cancels the prompt. A confirmation asks before it acts; `y` or Enter confirms, and any other key cancels. `?` opens help, where `j` and `k` scroll.
+Esc leaves the card for the list, or cancels the prompt. `M` does not open the menu while you are typing, confirming, or sending raw bytes in Serial. A confirmation asks before it acts; `y` or Enter confirms, and any other key cancels. `?` opens help, where `j` and `k` scroll.
 
 ## Phone remote and OTA
 
@@ -85,7 +88,7 @@ keel tui --wire tls://ai.tail6629e.ts.net:7432 --token-file ~/.local/share/keel/
 keel tui --local   # force the local Unix socket
 ```
 
-Precedence is CLI flags (`--wire`, `--token`, `--token-file`, `--local`) > environment (`KEEL_REMOTE_WIRE`, `KEEL_CLIENT_TOKEN`/`KEEL_REMOTE_TOKEN`, `KEEL_REMOTE_TOKEN_FILE`) > `[client]` config > local Unix socket. Remote TUI uses postcard wire v8 for board/card/review/actions and for firmware manifest/chunk transfer; `Chat` (`g`) stays local-only. `pair_ota` remains for Android APK OTA, `[client]` has no `http` key, and firmware has no HTTP endpoint or `--http` flag. Wire v8 requires updating `keel-android` clients alongside the daemon/TUI.
+Precedence is CLI flags (`--wire`, `--token`, `--token-file`, `--local`) > environment (`KEEL_REMOTE_WIRE`, `KEEL_CLIENT_TOKEN`/`KEEL_REMOTE_TOKEN`, `KEEL_REMOTE_TOKEN_FILE`) > `[client]` config > local Unix socket. Remote TUI uses postcard wire v8 for board/card/review/actions and for firmware manifest/chunk transfer; `Chat` (`g`, or Orchestrator chat in the `M` modes menu) stays local-only. `pair_ota` remains for Android APK OTA, `[client]` has no `http` key, and firmware has no HTTP endpoint or `--http` flag. Wire v8 requires updating `keel-android` clients alongside the daemon/TUI.
 
 Host firmware targets use stable build output paths (not `/tmp`):
 
@@ -117,15 +120,15 @@ reopen_monitor = true
 
 `pkgs.esptool` is included in the Keel `devenv.nix` shell; on `prol` enter the Keel devenv (or install `esptool`) and ensure the user is in the `dialout` group. Discovery checks explicit override/`KEEL_ESPTOOL`, `esptool`, `esptool.py`, `python3 -m esptool`, then `nix shell nixpkgs#esptool -c esptool`.
 
-Flash view (`F` on the board list; card focus `F` stays fix-job):
+Flash view (press `M`, then choose Flash or press `5`; card focus `F` stays fix-job):
 
 - `t` target, `l` layout, `p` cycle port, `P` edit port, `b` baud, `d` dry-run, `o` reopen monitor, `r` refresh manifest
-- `Enter`/`s` start (confirmation required for real flash; dry-run prints the exact esptool command), `c` cancel, `j`/`k`/PgUp/PgDn scroll, `m` serial monitor, `Esc` back
+- `Enter`/`s` start (confirmation required for real flash; dry-run prints the exact esptool command), `c` cancel, `j`/`k`/PgUp/PgDn scroll, `M` modes, `Esc` back
 
-Serial Monitor view (`M` from the board list or `m` from Flash):
+Serial Monitor view (press `M`, then choose Serial monitor or press `6`):
 
 - `v` text/raw/hex, `t` timestamps, `a` autoscroll, `Space` pause, `x` clear, `w` save timestamped log, `/` filter, `i` send line, `s` raw send (Esc returns to line), `e` EOL, `D`/`R` DTR/RTS, `!` reset pulse
-- `o` connect/disconnect, `p` port, `b` baud, `m`/`f` Flash, `Esc` back
+- `o` connect/disconnect, `p` port, `b` baud, `M` modes, `Esc` back
 
 Flash and Serial share an exclusive per-port lock: starting a real flash closes an open monitor and can reopen it after completion. `mtime+size` metadata and SHA-256 are cached on the daemon; the client verifies exact length and SHA-256 before invoking esptool.
 

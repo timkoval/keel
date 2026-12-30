@@ -449,6 +449,13 @@ impl ChatState {
         self.typing || self.strong_typing
     }
 
+    pub(crate) fn can_open_modes(&self) -> bool {
+        !self.typing
+            && !self.strong_typing
+            && self.proposal.is_none()
+            && matches!(self.mode, ChatMode::Normal)
+    }
+
     pub(crate) fn input_text(&self) -> &str {
         &self.input
     }
@@ -1107,7 +1114,7 @@ impl ChatState {
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::REVERSED),
             ),
             Span::styled(format!(" {}{stats}", self.status), bar),
-            Span::styled("  i type  ctrl-s send  j/k scroll  V board  ? help  q quit", hint),
+            Span::styled("  i type  ctrl-s send  j/k scroll  V board  M modes  ? help  q quit", hint),
         ];
         frame.render_widget(Paragraph::new(Line::from(spans)), split[2]);
 
@@ -1127,6 +1134,7 @@ impl ChatState {
             Line::from("  a       toggle selected board card context"),
             Line::from("  p       pin/unpin the active card"),
             Line::from("  V       back to board"),
+            Line::from("  M       modes menu"),
             Line::from("  ?       this help"),
             Line::from("  q       quit"),
             Line::from(""),

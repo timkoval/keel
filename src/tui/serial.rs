@@ -20,7 +20,6 @@ use super::{clip, Key, TuiOptions};
 pub(crate) enum SerialAction {
     None,
     Back,
-    OpenFlash,
 }
 
 pub(crate) struct SerialView {
@@ -139,6 +138,10 @@ impl SerialView {
         }
     }
 
+    pub(crate) fn can_open_modes(&self) -> bool {
+        self.line_tx && self.search_edit.is_none() && self.input_edit.is_none()
+    }
+
     pub(crate) fn on_key(&mut self, key: Key) -> SerialAction {
         if let Some(mut buf) = self.search_edit.take() {
             match key {
@@ -198,7 +201,6 @@ impl SerialView {
         }
         match key {
             Key::Esc => SerialAction::Back,
-            Key::Char('m') | Key::Char('f') => SerialAction::OpenFlash,
             Key::Char('o') => {
                 if self.session.is_some() {
                     self.close();
@@ -497,7 +499,7 @@ impl SerialView {
         } else if !self.line_tx {
             "raw send: type to transmit · Enter sends EOL · Esc returns to LINE"
         } else {
-            "v mode · t ts · a auto · space pause · x clear · w save · / filter · i send · s raw · e eol · o connect · p port · b baud · D DTR · R RTS · ! reset · m flash · Esc back"
+            "v mode · t ts · a auto · space pause · x clear · w save · / filter · i send · s raw · e eol · o connect · p port · b baud · D DTR · R RTS · ! reset · M modes · Esc back"
         };
         frame.render_widget(
             Paragraph::new(Span::styled(
@@ -555,7 +557,7 @@ mod tests {
         let saved = view.timestamped_log_path();
         let name = saved.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("serial-") && name.ends_with(".log"), "{name}");
-        assert_eq!(view.on_key(Key::Char('m')), SerialAction::OpenFlash);
+        assert_eq!(view.on_key(Key::Char('m')), SerialAction::None);
         assert_eq!(view.on_key(Key::Esc), SerialAction::Back);
         view.buffer.push(b"boot ok\nwifi failed\n");
         assert!(view.render_output().contains("boot ok"));

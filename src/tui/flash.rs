@@ -23,7 +23,6 @@ use super::{clip, Key, TuiOptions};
 pub(crate) enum FlashAction {
     None,
     Back,
-    OpenSerial,
     StartRun,
 }
 
@@ -152,6 +151,10 @@ impl FlashView {
         items.get(next).cloned()
     }
 
+    pub(crate) fn can_open_modes(&self) -> bool {
+        !self.busy && !self.confirm && self.editing_port.is_none()
+    }
+
     pub(crate) fn on_key(&mut self, key: Key) -> FlashAction {
         if let Some(mut buf) = self.editing_port.take() {
             match key {
@@ -204,7 +207,6 @@ impl FlashView {
         }
         match key {
             Key::Esc | Key::Char('F') => FlashAction::Back,
-            Key::Char('m') => FlashAction::OpenSerial,
             Key::Char('r') => {
                 self.refresh_manifest();
                 FlashAction::None
@@ -589,7 +591,7 @@ impl FlashView {
         } else if self.busy {
             "flash running · c cancels · j/k scroll"
         } else {
-            "t target · l layout · p/P port · b baud · d dry-run · o reopen · r refresh · enter/s flash · m monitor · Esc back"
+            "t target · l layout · p/P port · b baud · d dry-run · o reopen · r refresh · enter/s flash · M modes · Esc back"
         };
         frame.render_widget(
             Paragraph::new(Span::styled(
@@ -655,7 +657,7 @@ mod tests {
         // Dry-run skips confirmation.
         view.dry_run = true;
         assert_eq!(view.on_key(Key::Char('s')), FlashAction::StartRun);
-        assert_eq!(view.on_key(Key::Char('m')), FlashAction::OpenSerial);
+        assert_eq!(view.on_key(Key::Char('m')), FlashAction::None);
         assert_eq!(view.on_key(Key::Esc), FlashAction::Back);
         assert_eq!(view.on_key(Key::Char('t')), FlashAction::None);
         // custom port editing

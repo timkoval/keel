@@ -35,9 +35,10 @@ also need a local minicom-style UART monitor for boot logs and debugging.
   clear, save log, search filter, line/raw send with EOL, DTR/RTS/reset
   controls, and exclusive `PortLock` shared with the flasher. Flashing closes
   an open monitor and can reopen it after completion.
-- TUI adds `View::Flash` (`F` on the board list; card focus `F` stays fix-job)
-  and `View::Serial` (`M` from the list, `m` from Flash) with background
-  workers so `RpcWorker` keepalives continue during long operations.
+- TUI adds `View::Flash` and `View::Serial` with background workers so
+  `RpcWorker` keepalives continue during long operations. A single `M` modes
+  menu lists Board, Projects, Calendar, Orchestrator chat, Flash, and Serial;
+  `g`/`V` remain chat shortcuts, and card focus `F` stays fix-job.
 
 ## Consequences
 

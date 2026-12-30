@@ -112,6 +112,10 @@ impl CalendarState {
         matches!(self.mode, Mode::Normal | Mode::Help)
     }
 
+    pub(crate) fn can_open_modes(&self) -> bool {
+        matches!(self.mode, Mode::Normal)
+    }
+
     fn range(&self) -> (String, String) {
         let last = calendar::days_in_month(self.month.year, self.month.month);
         (
@@ -1132,7 +1136,7 @@ impl CalendarState {
                 if compact {
                     "h/j/k/l  tab  n  L  v  ?".into()
                 } else {
-                    "h/j/k/l day  [ ] month  tab agenda  n new  L link  v board  ? help"
+                    "h/j/k/l day  [ ] month  tab agenda  n new  L link  v board  M modes  ? help"
                         .to_string()
                 }
             }
@@ -1140,7 +1144,7 @@ impl CalendarState {
                 if compact {
                     "j/k  enter  e  space  d  u  tab".into()
                 } else {
-                    "j/k select  enter open  e edit  space done  d delete  u unlink  tab grid"
+                    "j/k select  enter open  e edit  space done  d delete  u unlink  tab grid  M modes"
                         .to_string()
                 }
             }
@@ -1413,6 +1417,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("enter", "open linked card or edit entry"),
         ("r", "refresh"),
         ("v", "back to the board"),
+        ("M", "modes menu"),
         ("?", "this help"),
         ("q", "quit"),
     ];
