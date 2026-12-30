@@ -19,6 +19,8 @@
   packages = [
     pkgs.git
     pkgs.stdenv.cc
+    # Flasher tool for the local laptop TUI (ESP8266/ESP32 profile adapter).
+    pkgs.esptool
   ];
 
   enterShell = ''

@@ -89,6 +89,53 @@ pub struct Config {
     pub one_click_envs: BTreeSet<String>,
     /// Hosted artifact bundles and the dedicated artifact HTTP listener.
     pub artifacts: ArtifactsConfig,
+    /// Host-side firmware targets exposed over wire v8.
+    pub firmware: FirmwareConfig,
+    /// Client-side remote TUI / flash / serial defaults.
+    pub client: ClientConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareTarget {
+    pub profile: String,
+    pub app: PathBuf,
+    pub sdk_dir: Option<PathBuf>,
+    pub default_layout: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FirmwareConfig {
+    pub default_target: Option<String>,
+    pub targets: BTreeMap<String, FirmwareTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientConfig {
+    pub wire: Option<String>,
+    pub token: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub serial_port: Option<String>,
+    pub baud: Option<u32>,
+    pub monitor_baud: Option<u32>,
+    pub esptool: Option<String>,
+    pub target: Option<String>,
+    pub reopen_monitor: bool,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            wire: None,
+            token: None,
+            token_file: None,
+            serial_port: None,
+            baud: Some(460800),
+            monitor_baud: Some(115200),
+            esptool: None,
+            target: None,
+            reopen_monitor: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -257,6 +304,8 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut remote = RemoteConfig::default();
     let mut one_click_envs = BTreeSet::new();
     let mut artifacts = ArtifactsConfig::default();
+    let mut firmware = FirmwareConfig::default();
+    let mut client = ClientConfig::default();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -412,6 +461,113 @@ fn resolve(spec: Spec) -> Result<Config> {
                     }
                     artifacts.max_files = count;
                 }
+                for key in parsed.firmware.keys() {
+                    if key != "default_target" {
+                        return Err(Error::Invalid(format!("unknown firmware.{key}")));
+                    }
+                }
+                firmware.default_target = parsed.firmware.get("default_target").cloned();
+                for (name, table) in &parsed.firmware_targets {
+                    let mut profile = None;
+                    let mut app = None;
+                    let mut sdk_dir = None;
+                    let mut default_layout = "app".to_string();
+                    for (key, value) in table {
+                        match key.as_str() {
+                            "profile" => profile = Some(value.clone()),
+                            "app" => app = Some(PathBuf::from(value)),
+                            "sdk_dir" => sdk_dir = Some(PathBuf::from(value)),
+                            "default_layout" => default_layout = value.clone(),
+                            other => {
+                                return Err(Error::Invalid(format!(
+                                    "unknown firmware.{name}.{other}"
+                                )))
+                            }
+                        }
+                    }
+                    let profile = profile.ok_or_else(|| {
+                        Error::Invalid(format!("firmware.{name}.profile is required"))
+                    })?;
+                    if !crate::flash::profile::profile_exists(&profile) {
+                        return Err(Error::Invalid(format!(
+                            "firmware.{name}.profile {profile:?} is unknown"
+                        )));
+                    }
+                    let app = app.ok_or_else(|| {
+                        Error::Invalid(format!("firmware.{name}.app is required"))
+                    })?;
+                    if default_layout.trim().is_empty() {
+                        return Err(Error::Invalid(format!(
+                            "firmware.{name}.default_layout is empty"
+                        )));
+                    }
+                    if let Some(prof) = crate::flash::profile::profile(&profile) {
+                        if !prof.layouts.contains_key(default_layout.as_str()) {
+                            return Err(Error::Invalid(format!(
+                                "firmware.{name}.default_layout {default_layout:?} is not in profile {profile}"
+                            )));
+                        }
+                    }
+                    firmware.targets.insert(
+                        name.clone(),
+                        FirmwareTarget {
+                            profile,
+                            app,
+                            sdk_dir,
+                            default_layout,
+                        },
+                    );
+                }
+                for key in parsed.client.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "wire"
+                            | "token"
+                            | "token_file"
+                            | "serial_port"
+                            | "baud"
+                            | "monitor_baud"
+                            | "esptool"
+                            | "target"
+                            | "reopen_monitor"
+                    ) {
+                        return Err(Error::Invalid(format!("unknown client.{key}")));
+                    }
+                }
+                if let Some(value) = parsed.client.get("wire") {
+                    validate_client_wire(value)?;
+                    client.wire = Some(value.trim().trim_end_matches('/').to_string());
+                }
+                client.token = parsed.client.get("token").cloned();
+                client.token_file = parsed.client.get("token_file").cloned().map(PathBuf::from);
+                client.serial_port = parsed.client.get("serial_port").cloned();
+                if let Some(value) = parsed.client.get("baud") {
+                    let baud: u32 = value
+                        .parse()
+                        .map_err(|_| Error::Invalid("client.baud is not a number".into()))?;
+                    if !matches!(baud, 115200 | 460800 | 921600) {
+                        return Err(Error::Invalid("client.baud must be 115200, 460800, or 921600".into()));
+                    }
+                    client.baud = Some(baud);
+                }
+                if let Some(value) = parsed.client.get("monitor_baud") {
+                    let baud: u32 = value
+                        .parse()
+                        .map_err(|_| Error::Invalid("client.monitor_baud is not a number".into()))?;
+                    if !matches!(baud, 9600 | 57600 | 74880 | 115200 | 460800 | 921600) {
+                        return Err(Error::Invalid("client.monitor_baud is not a supported baud".into()));
+                    }
+                    client.monitor_baud = Some(baud);
+                }
+                client.esptool = parsed.client.get("esptool").cloned();
+                client.target = parsed.client.get("target").cloned();
+                if let Some(value) = parsed.client.get("reopen_monitor") {
+                    client.reopen_monitor = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(Error::Invalid("client.reopen_monitor must be true or false".into())),
+                    };
+                }
                 for key in parsed.remote.keys() {
                     if !matches!(
                         key.as_str(),
@@ -458,8 +614,10 @@ fn resolve(spec: Spec) -> Result<Config> {
             Err(err) => return Err(err.into()),
         }
     }
-    if let Some(token) = env_string("KEEL_REMOTE_TOKEN") {
-        remote.token = Some(token);
+    if remote.enabled {
+        if let Some(token) = env_string("KEEL_REMOTE_TOKEN") {
+            remote.token = Some(token);
+        }
     }
     if let Some(value) = spec.profile.as_deref() {
         profile = value.to_string();
@@ -528,6 +686,22 @@ fn resolve(spec: Spec) -> Result<Config> {
             ));
         }
     }
+    for target in firmware.targets.values_mut() {
+        target.app = expand_home(&target.app.to_string_lossy(), &spec.home, "firmware app")?;
+        if let Some(sdk) = target.sdk_dir.take() {
+            target.sdk_dir = Some(expand_home(&sdk.to_string_lossy(), &spec.home, "firmware sdk_dir")?);
+        }
+    }
+    if let Some(default) = &firmware.default_target {
+        if !firmware.targets.contains_key(default) {
+            return Err(Error::Invalid(format!(
+                "firmware.default_target {default:?} is not configured"
+            )));
+        }
+    }
+    if let Some(file) = client.token_file.take() {
+        client.token_file = Some(expand_home(&file.to_string_lossy(), &spec.home, "client.token_file")?);
+    }
     let chat_bridge = Some(default_chat_bridge(&runtime_dir));
     Ok(Config {
         profile,
@@ -558,6 +732,8 @@ fn resolve(spec: Spec) -> Result<Config> {
         remote,
         one_click_envs,
         artifacts,
+        firmware,
+        client,
     })
 }
 
@@ -657,6 +833,25 @@ pub(crate) fn scratch_dir(work_root: &Path) -> PathBuf {
     work_root.join("scratch")
 }
 
+fn validate_client_wire(value: &str) -> Result<()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let Some(rest) = value
+        .strip_prefix("tls://")
+        .or_else(|| value.strip_prefix("tcp://"))
+    else {
+        return Err(Error::Invalid("client.wire must start with tls:// or tcp://".into()));
+    };
+    let host = rest.rsplit_once(':').map(|(h, _)| h).unwrap_or("");
+    let port = rest.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
+    if host.is_empty() || port.is_none() {
+        return Err(Error::Invalid("client.wire must be host:port".into()));
+    }
+    Ok(())
+}
+
 fn validate_wire_bind(value: &str) -> Result<()> {
     validate_bind(value, "remote.wire_bind")
 }
@@ -696,6 +891,9 @@ struct ParsedConfig {
     remote: BTreeMap<String, String>,
     ops: BTreeMap<String, String>,
     artifacts: BTreeMap<String, String>,
+    firmware: BTreeMap<String, String>,
+    firmware_targets: BTreeMap<String, BTreeMap<String, String>>,
+    client: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -709,6 +907,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut remote: BTreeMap<String, String> = BTreeMap::new();
     let mut ops: BTreeMap<String, String> = BTreeMap::new();
     let mut artifacts: BTreeMap<String, String> = BTreeMap::new();
+    let mut firmware: BTreeMap<String, String> = BTreeMap::new();
+    let mut firmware_targets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut client: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -768,6 +969,18 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
             Section::Artifacts => {
                 artifacts.insert(key.to_string(), value);
+            }
+            Section::Firmware => {
+                firmware.insert(key.to_string(), value);
+            }
+            Section::FirmwareTarget(name) => {
+                firmware_targets
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(key.to_string(), value);
+            }
+            Section::Client => {
+                client.insert(key.to_string(), value);
             }
         }
     }
@@ -876,6 +1089,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         remote,
         ops,
         artifacts,
+        firmware,
+        firmware_targets,
+        client,
     })
 }
 
@@ -957,6 +1173,9 @@ enum Section {
     Remote,
     Ops,
     Artifacts,
+    Firmware,
+    FirmwareTarget(String),
+    Client,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -987,6 +1206,23 @@ fn parse_section(line: &str) -> Result<Section> {
     }
     if name == "artifacts" {
         return Ok(Section::Artifacts);
+    }
+    if name == "firmware" {
+        return Ok(Section::Firmware);
+    }
+    if name == "client" {
+        return Ok(Section::Client);
+    }
+    if let Some(rest) = name.strip_prefix("firmware.") {
+        let ok = !rest.is_empty()
+            && rest.len() <= 32
+            && rest
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+        if !ok {
+            return Err(Error::Invalid(format!("bad firmware target name {rest}")));
+        }
+        return Ok(Section::FirmwareTarget(rest.to_string()));
     }
     let Some(rest) = name.strip_prefix("intake.") else {
         return Ok(Section::Skip);
@@ -1120,6 +1356,8 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
             bind: None,
             ..ArtifactsConfig::default()
         },
+        firmware: FirmwareConfig::default(),
+        client: ClientConfig::default(),
     }
 }
 
@@ -1221,6 +1459,56 @@ mod tests {
         let mut bad = spec("/home/op");
         bad.xdg_config_home = Some(dir.join("cfg"));
         assert!(resolve(bad).unwrap_err().to_string().contains("unknown artifacts.bogus"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firmware_and_client_config_parse_and_validate() {
+        let dir = std::env::temp_dir().join(format!(
+            "keel-cfg-fw-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[firmware]\ndefault_target = \"esp\"\n[firmware.esp]\nprofile = \"esp8266\"\napp = \"~/esp/app.bin\"\nsdk_dir = \"~/esp/sdk\"\ndefault_layout = \"full\"\n[client]\nwire = \"tls://ai:7432\"\ntoken_file = \"~/keel.token\"\nserial_port = \"/dev/ttyUSB0\"\nbaud = 921600\nmonitor_baud = 115200\nesptool = \"/bin/esptool\"\nreopen_monitor = false\n",
+        )
+        .unwrap();
+        let mut good = spec("/home/op");
+        good.xdg_config_home = Some(dir.join("cfg"));
+        let cfg = resolve(good).unwrap();
+        assert_eq!(cfg.firmware.default_target.as_deref(), Some("esp"));
+        let target = cfg.firmware.targets.get("esp").unwrap();
+        assert_eq!(target.profile, "esp8266");
+        assert_eq!(target.app, PathBuf::from("/home/op/esp/app.bin"));
+        assert_eq!(target.sdk_dir, Some(PathBuf::from("/home/op/esp/sdk")));
+        assert_eq!(target.default_layout, "full");
+        assert_eq!(cfg.client.wire.as_deref(), Some("tls://ai:7432"));
+        assert_eq!(cfg.client.token_file, Some(PathBuf::from("/home/op/keel.token")));
+        assert_eq!(cfg.client.baud, Some(921600));
+        assert_eq!(cfg.client.monitor_baud, Some(115200));
+        assert!(!cfg.client.reopen_monitor);
+
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[firmware.esp]\nprofile = \"bogus\"\napp = \"/x\"\n",
+        )
+        .unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(bad).unwrap_err().to_string().contains("unknown"));
+        fs::write(
+            dir.join("cfg/keel/config.toml"),
+            "[client]\nhttp = \"https://x\"\n",
+        )
+        .unwrap();
+        let mut bad = spec("/home/op");
+        bad.xdg_config_home = Some(dir.join("cfg"));
+        assert!(resolve(bad).unwrap_err().to_string().contains("unknown client.http"));
         let _ = fs::remove_dir_all(&dir);
     }
 

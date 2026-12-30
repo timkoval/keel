@@ -788,6 +788,29 @@ fn handle_frame(
             require_frame_id(job_id)?;
             act_retry_job(shared, item_id, job_id)
         }
+        keel_wire::Request::StartPlan { id } => {
+            require_frame_id(id)?;
+            act_plan(shared, id)
+        }
+        keel_wire::Request::Waive { id, point_id, reason: _ } => {
+            require_frame_id(id)?;
+            require_frame_id(point_id)?;
+            act_waive(shared, id, point_id)
+        }
+        keel_wire::Request::SetProject { id, project } => {
+            require_frame_id(id)?;
+            act_set_project(shared, id, project.as_deref())
+        }
+        keel_wire::Request::FirmwareManifest { target, layout } => {
+            return Ok(keel_wire::Response::FirmwareManifest(
+                crate::firmware::manifest(&shared.config, target.as_deref(), layout.as_deref()),
+            ));
+        }
+        keel_wire::Request::FirmwareImage { target, id, offset, max_len } => {
+            return crate::firmware::chunk(&shared.config, target, id, *offset, *max_len)
+                .map(keel_wire::Response::FirmwareChunk)
+                .map_err(proto_fail);
+        }
     };
     done.map(act_wire).map_err(proto_fail)
 }
@@ -1804,6 +1827,45 @@ fn start_plan_response(shared: &Arc<Shared>, id: &str, surface_cli: bool) -> Res
         ),
         Err(err) => fail(err),
     }
+}
+
+fn act_waive(shared: &Arc<Shared>, id: &str, point_id: &str) -> Result<ActDone> {
+    let state_name = {
+        let mut conn = lock_db(&shared.db)?;
+        state::waive(&mut conn, id, point_id)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name.clone(),
+        detail: format!("waive {point_id} {state_name}"),
+    })
+}
+
+fn act_set_project(shared: &Arc<Shared>, id: &str, project: Option<&str>) -> Result<ActDone> {
+    let tag = project.unwrap_or("");
+    let changed = {
+        let mut conn = lock_db(&shared.db)?;
+        state::set_project(&mut conn, id, tag, "human", false)?
+    };
+    let _ = publish_card(shared, id);
+    let shown = match state::normalize_project(tag) {
+        Ok(Some(name)) => name,
+        _ => "cleared".into(),
+    };
+    let state_name = {
+        let conn = lock_db(&shared.db)?;
+        read_item_state(&conn, id)?
+    };
+    Ok(ActDone {
+        id: id.to_string(),
+        state: state_name,
+        detail: if changed {
+            format!("project {shown}")
+        } else {
+            format!("project already {shown}")
+        },
+    })
 }
 
 fn act_reopen(shared: &Arc<Shared>, id: &str) -> Result<ActDone> {

@@ -17,12 +17,14 @@ pub const MAGIC: &[u8; 4] = b"KEEL";
 /// `5` adds `RetryNeeds` for durable ops needs steps.
 /// `6` types the hot admin read requests and keeps `Route` for the rest.
 /// `7` adds TCP auth frames plus Reopen and RetryJob requests.
-pub const VERSION: u8 = 7;
+pub const VERSION: u8 = 8;
 pub const HEADER_LEN: usize = 16;
 /// Same cap as the HTTP body: a 256 KiB plan, the JSON-escape allowance, and the header slack.
 pub const FRAME_MAX: usize = 256 * 1024 + 32 * 1024 * 6 + 16 * 1024;
 /// The first frame on a TCP wire connection is small. Auth stops at 4 KiB.
 pub const AUTH_FRAME_MAX: usize = 4 * 1024;
+/// Firmware transfer chunk cap, leaving frame/header headroom under FRAME_MAX.
+pub const FIRMWARE_CHUNK_MAX: u32 = 128 * 1024;
 
 pub const TAG_REQUEST: u8 = 1;
 pub const TAG_RESPONSE: u8 = 2;
@@ -373,6 +375,56 @@ pub struct CalendarDraft {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareParam {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareProtectedRange {
+    pub start: u64,
+    pub end: u64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareImageInfo {
+    pub id: String,
+    pub name: String,
+    pub offset: u64,
+    pub size: u64,
+    pub sha256: String,
+    pub modified: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareManifestSnap {
+    pub available: bool,
+    pub error: Option<String>,
+    pub target: String,
+    pub profile: String,
+    pub tool: String,
+    pub layout: String,
+    pub available_targets: Vec<String>,
+    pub available_layouts: Vec<String>,
+    pub flash_limit: u64,
+    pub protected_ranges: Vec<FirmwareProtectedRange>,
+    pub params: Vec<FirmwareParam>,
+    pub images: Vec<FirmwareImageInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareChunk {
+    pub id: String,
+    pub target: String,
+    pub offset: u64,
+    pub total_size: u64,
+    pub sha256: String,
+    pub data: Vec<u8>,
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Ping,
     Board,
@@ -413,6 +465,19 @@ pub enum Request {
     RetryNeeds { id: String },
     Reopen { id: String },
     RetryJob { item_id: String, job_id: String },
+    StartPlan { id: String },
+    Waive { id: String, point_id: String, reason: Option<String> },
+    SetProject { id: String, project: Option<String> },
+    FirmwareManifest {
+        target: Option<String>,
+        layout: Option<String>,
+    },
+    FirmwareImage {
+        target: String,
+        id: String,
+        offset: u64,
+        max_len: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +489,8 @@ pub enum Response {
     Review(ReviewSnap),
     Done { id: String, state: String, detail: String },
     Calendar(Vec<CalendarEntry>),
+    FirmwareManifest(FirmwareManifestSnap),
+    FirmwareChunk(FirmwareChunk),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,6 +574,11 @@ pub fn request_name(request: &Request) -> &'static str {
         Request::RetryNeeds { .. } => "RetryNeeds",
         Request::Reopen { .. } => "Reopen",
         Request::RetryJob { .. } => "RetryJob",
+        Request::StartPlan { .. } => "StartPlan",
+        Request::Waive { .. } => "Waive",
+        Request::SetProject { .. } => "SetProject",
+        Request::FirmwareManifest { .. } => "FirmwareManifest",
+        Request::FirmwareImage { .. } => "FirmwareImage",
     }
 }
 
@@ -789,6 +861,17 @@ mod tests {
         assert_eq!(ProtoError::Unauthorized.message(), "unauthorized");
         assert_eq!(TAG_AUTH, 6);
         assert_eq!(TAG_AUTH_OK, 7);
+        assert_eq!(request_name(&Request::StartPlan { id: "k".into() }), "StartPlan");
+        assert_eq!(request_name(&Request::Waive { id: "k".into(), point_id: "p".into(), reason: None }), "Waive");
+        assert_eq!(request_name(&Request::SetProject { id: "k".into(), project: None }), "SetProject");
+        assert_eq!(request_name(&Request::FirmwareManifest { target: None, layout: None }), "FirmwareManifest");
+        assert_eq!(request_name(&Request::FirmwareImage { target: "t".into(), id: "i".into(), offset: 0, max_len: 1 }), "FirmwareImage");
+        let chunk = FirmwareChunk {
+            id: "app".into(), target: "esp".into(), offset: 3, total_size: 7,
+            sha256: "ff".into(), data: vec![9, 8], eof: false,
+        };
+        let bytes = postcard::to_allocvec(&Response::FirmwareChunk(chunk.clone())).unwrap();
+        assert_eq!(decode_response(&bytes).unwrap(), Response::FirmwareChunk(chunk));
     }
 
     #[test]
@@ -833,8 +916,8 @@ mod tests {
     }
 
     #[test]
-    fn golden_v7_vectors_match_pinned_bytes() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/v7");
+    fn golden_v8_vectors_match_pinned_bytes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/v8");
         let cases: &[(&str, u8, u32, Vec<u8>)] = &[
             (
                 "auth_request",
@@ -904,6 +987,101 @@ mod tests {
                 TAG_ERROR,
                 8,
                 postcard::to_allocvec(&ProtoError::UnknownVersion(6)).unwrap(),
+            ),
+            (
+                "request_start_plan",
+                TAG_REQUEST,
+                10,
+                postcard::to_allocvec(&Request::StartPlan { id: "k_1".into() }).unwrap(),
+            ),
+            (
+                "request_waive",
+                TAG_REQUEST,
+                11,
+                postcard::to_allocvec(&Request::Waive {
+                    id: "k_1".into(),
+                    point_id: "p_1".into(),
+                    reason: Some("covered".into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "request_set_project",
+                TAG_REQUEST,
+                12,
+                postcard::to_allocvec(&Request::SetProject {
+                    id: "k_1".into(),
+                    project: Some("pilot".into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "request_firmware_manifest",
+                TAG_REQUEST,
+                13,
+                postcard::to_allocvec(&Request::FirmwareManifest {
+                    target: Some("esp".into()),
+                    layout: Some("app".into()),
+                })
+                .unwrap(),
+            ),
+            (
+                "request_firmware_image",
+                TAG_REQUEST,
+                14,
+                postcard::to_allocvec(&Request::FirmwareImage {
+                    target: "esp".into(),
+                    id: "app".into(),
+                    offset: 128,
+                    max_len: FIRMWARE_CHUNK_MAX,
+                })
+                .unwrap(),
+            ),
+            (
+                "response_firmware_manifest",
+                TAG_RESPONSE,
+                15,
+                postcard::to_allocvec(&Response::FirmwareManifest(FirmwareManifestSnap {
+                    available: true,
+                    error: None,
+                    target: "esp".into(),
+                    profile: "esp8266".into(),
+                    tool: "esptool".into(),
+                    layout: "app".into(),
+                    available_targets: vec!["esp".into()],
+                    available_layouts: vec!["app".into()],
+                    flash_limit: 0x400000,
+                    protected_ranges: vec![FirmwareProtectedRange {
+                        start: 0x3F8000,
+                        end: 0x3FA000,
+                        label: "config store".into(),
+                    }],
+                    params: vec![FirmwareParam { name: "chip".into(), value: "esp8266".into() }],
+                    images: vec![FirmwareImageInfo {
+                        id: "app".into(),
+                        name: "app.bin".into(),
+                        offset: 0x1000,
+                        size: 4,
+                        sha256: "abcd".into(),
+                        modified: Some("1".into()),
+                    }],
+                }))
+                .unwrap(),
+            ),
+            (
+                "response_firmware_chunk",
+                TAG_RESPONSE,
+                16,
+                postcard::to_allocvec(&Response::FirmwareChunk(FirmwareChunk {
+                    id: "app".into(),
+                    target: "esp".into(),
+                    offset: 0,
+                    total_size: 4,
+                    sha256: "abcd".into(),
+                    data: vec![1, 2, 3, 4],
+                    eof: true,
+                }))
+                .unwrap(),
             ),
             (
                 "response_board",
