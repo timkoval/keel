@@ -49,11 +49,24 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `PgUp` / `PgDn` | Page through a card section |
 | `m`, then `y` or Enter | Merge locally. This key does not push. The daemon still opens the pull request |
 | `M` | Open the modes menu: Board, Projects, Calendar, Orchestrator chat, Flash, and Serial monitor. Use `j`/`k` or `1`–`6`, then Enter; `Esc` closes the menu |
+| `*` | Toggle seasonal visuals on or off for this TUI session (Board and Calendar normal mode) |
 | `g` / `V` | Open Orchestrator chat from the board / return from chat to the board. The modes menu also lists chat |
 | `P` | Shortcut for the next project scope; the Projects entry in the modes menu picks any project directly |
 | `q` | Quit |
 
 Esc leaves the card for the list, or cancels the prompt. `M` does not open the menu while you are typing, confirming, or sending raw bytes in Serial. A confirmation asks before it acts; `y` or Enter confirms, and any other key cancels. `?` opens help, where `j` and `k` scroll.
+
+### Seasonal visuals
+
+Between December 1 and January 7 the TUI paints a sparse, dim seasonal layer: a snowman in an empty board list or empty calendar agenda, a small evergreen tree in an unopened card pane, and light snow in trailing blank rows. Chat, Flash, Serial, prompts, confirmations, modes/help popups, and status bars stay clean. `*` toggles the layer for the current session. Configure it in `~/.config/keel/config.toml`:
+
+```toml
+[tui]
+seasonal = "auto"        # "auto" (Dec 1–Jan 7) | "on" | "off"
+seasonal_motion = true   # false keeps static snow
+```
+
+`KEEL_SEASONAL=auto|on|off` overrides `tui.seasonal`. `NO_COLOR` keeps the glyphs without decorative colors, and `TERM=dumb` disables seasonal rendering. Narrow terminals suppress the vignettes and reduce snow density.
 
 ## Phone remote and OTA
 

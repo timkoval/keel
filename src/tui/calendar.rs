@@ -7,6 +7,7 @@ use ratatui::Frame;
 
 use crate::calendar::{self, Date, KINDS, MONTHS, WEEKDAYS};
 
+use super::seasonal::{self, SeasonalState};
 use super::{Effect, Key};
 
 const FORM_FIELDS: usize = 6;
@@ -114,6 +115,10 @@ impl CalendarState {
 
     pub(crate) fn can_open_modes(&self) -> bool {
         matches!(self.mode, Mode::Normal)
+    }
+
+    pub(crate) fn set_message(&mut self, message: impl Into<String>) {
+        self.message = message.into();
     }
 
     fn range(&self) -> (String, String) {
@@ -639,7 +644,18 @@ impl CalendarState {
         self.message.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect) {
+        let state = SeasonalState::disabled();
+        self.draw_with_seasonal(frame, area, &state);
+    }
+
+    pub(crate) fn draw_with_seasonal(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        seasonal: &SeasonalState,
+    ) {
         let content = area;
         if content.width >= CALENDAR_MIN_SPLIT {
             let month_w = if content.width >= 96 {
@@ -649,8 +665,8 @@ impl CalendarState {
             };
             let split =
                 Layout::horizontal([Constraint::Length(month_w), Constraint::Min(30)]).split(content);
-            self.draw_month(frame, split[0]);
-            self.draw_agenda(frame, split[1]);
+            self.draw_month(frame, split[0], seasonal);
+            self.draw_agenda(frame, split[1], seasonal);
         } else {
             let weeks = calendar::month_grid(self.month.year, self.month.month).len() as u16;
             let month_h = (weeks + 3)
@@ -658,8 +674,8 @@ impl CalendarState {
                 .max(3.min(content.height));
             let split = Layout::vertical([Constraint::Length(month_h), Constraint::Min(0)])
                 .split(content);
-            self.draw_month(frame, split[0]);
-            self.draw_agenda(frame, split[1]);
+            self.draw_month(frame, split[0], seasonal);
+            self.draw_agenda(frame, split[1], seasonal);
         }
         match self.mode {
             Mode::Help => self.draw_help(frame, area),
@@ -669,7 +685,7 @@ impl CalendarState {
         }
     }
 
-    fn draw_month(&self, frame: &mut Frame, area: Rect) {
+    fn draw_month(&self, frame: &mut Frame, area: Rect, seasonal: &SeasonalState) {
         let focused = self.focus == Focus::Grid && matches!(self.mode, Mode::Normal);
         let block = pane_chrome(
             Line::from(Span::styled(
@@ -771,10 +787,21 @@ impl CalendarState {
                 Style::default().fg(Color::DarkGray),
             )));
         }
+        let used = (lines.len() as u16).min(inner.height);
         frame.render_widget(Paragraph::new(lines), inner);
+        let density = seasonal::screen_density(frame.area());
+        if density > 0 && used < inner.height {
+            let trailing = Rect {
+                x: inner.x,
+                y: inner.y + used,
+                width: inner.width,
+                height: inner.height - used,
+            };
+            seasonal::paint_snow(frame.buffer_mut(), trailing, seasonal, None, density);
+        }
     }
 
-    fn draw_agenda(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_agenda(&mut self, frame: &mut Frame, area: Rect, seasonal: &SeasonalState) {
         let focused = self.focus == Focus::Agenda && matches!(self.mode, Mode::Normal);
         let block = pane_chrome(
             Line::from(Span::styled(
@@ -795,14 +822,51 @@ impl CalendarState {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
+        let empty = self.agenda_items().is_empty();
         let (lines, cursor_line) = self.agenda_lines(inner.width as usize);
-        let max = lines.len().saturating_sub(inner.height as usize) as u16;
+        let line_count = lines.len();
+        let max = line_count.saturating_sub(inner.height as usize) as u16;
         let top = cursor_line
             .map(|line| reveal(self.agenda_scroll, line, inner.height))
             .unwrap_or(self.agenda_scroll)
             .min(max);
         self.agenda_scroll = top;
         frame.render_widget(Paragraph::new(lines).scroll((top, 0)), inner);
+        let density = seasonal::screen_density(frame.area());
+        if density > 0 {
+            if empty {
+                let below = Rect {
+                    x: inner.x,
+                    y: inner.y.saturating_add(1),
+                    width: inner.width,
+                    height: inner.height.saturating_sub(1),
+                };
+                if below.height > 0 {
+                    let mut avoid = seasonal::paint_snowman(frame.buffer_mut(), below, seasonal);
+                    if let Some(tree) = seasonal::paint_tree(frame.buffer_mut(), inner, seasonal) {
+                        avoid = Some(match avoid {
+                            Some(snowman) => seasonal::union_rect(snowman, tree),
+                            None => tree,
+                        });
+                    }
+                    seasonal::paint_snow(frame.buffer_mut(), below, seasonal, avoid, density);
+                }
+            } else {
+                let avoid = seasonal::paint_tree(frame.buffer_mut(), inner, seasonal);
+                let used = line_count
+                    .saturating_sub(top as usize)
+                    .min(inner.height as usize) as u16;
+                if used < inner.height {
+                    let trailing = Rect {
+                        x: inner.x,
+                        y: inner.y + used,
+                        width: inner.width,
+                        height: inner.height - used,
+                    };
+                    seasonal::paint_snow(frame.buffer_mut(), trailing, seasonal, avoid, density);
+                }
+            }
+        }
     }
 
     fn agenda_lines(&self, width: usize) -> (Vec<Line<'static>>, Option<u16>) {
@@ -1418,6 +1482,7 @@ fn help_lines() -> Vec<Line<'static>> {
         ("r", "refresh"),
         ("v", "back to the board"),
         ("M", "modes menu"),
+        ("*", "toggle seasonal visuals"),
         ("?", "this help"),
         ("q", "quit"),
     ];
