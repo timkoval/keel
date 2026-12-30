@@ -586,18 +586,21 @@ pub(crate) fn merge_local(
     let worktree = crate::config::worktree_slot(data_dir, work_root, item_id, "integrate");
     match mode {
         MergeMode::Abort => throw_integrate(db, item_id, &facts, &branch, &worktree)?,
+        // A person's merge lands like the automatic one: in the primary
+        // checkout when it is on the target branch and clean, otherwise in a
+        // daemon worktree, so the checkout does not have to be switched.
         MergeMode::Continue => {
             continue_integrate(db, item_id, &mut facts, &leaves, &branch, &worktree)?;
             // The commit just stored finished one leaf. Later accepted leaves
-            // still have to land before the primary merge.
-            if !resume_leaves(db, item_id, &mut facts, &leaves, &branch, &worktree)? {
-                primary_phase(db, item_id, &facts, &branch, &worktree)?;
-            }
+            // still have to land before the target merge.
+            finish_auto(
+                db, data_dir, work_root, item_id, &mut facts, &leaves, &branch, &worktree,
+            )?;
         }
         MergeMode::Plain => {
-            if !resume_leaves(db, item_id, &mut facts, &leaves, &branch, &worktree)? {
-                primary_phase(db, item_id, &facts, &branch, &worktree)?;
-            }
+            finish_auto(
+                db, data_dir, work_root, item_id, &mut facts, &leaves, &branch, &worktree,
+            )?;
         }
         MergeMode::Auto => {
             finish_auto(
@@ -977,20 +980,6 @@ fn ensure_land(repo: &Path, land: &Path, target_branch: &str) -> Result<()> {
     add_existing_branch(repo, land, target_branch)
 }
 
-fn primary_phase(
-    db: &Mutex<Connection>,
-    item_id: &str,
-    facts: &state::MergeFacts,
-    branch: &str,
-    worktree: &Path,
-) -> Result<()> {
-    let repo = &facts.repo;
-    if let Some(reason) = primary_block(repo, &facts.target_branch, &facts.base_sha)? {
-        return Err(Error::Invalid(reason));
-    }
-    merge_into(db, item_id, facts, branch, worktree, repo)
-}
-
 fn merge_into(
     db: &Mutex<Connection>,
     item_id: &str,
@@ -1104,23 +1093,6 @@ fn ensure_integrate(repo: &Path, worktree: &Path, branch: &str, expected: &str) 
         std::fs::create_dir_all(parent)?;
     }
     add_branch(repo, worktree, branch, expected)
-}
-
-fn primary_block(repo: &Path, target_branch: &str, base_sha: &str) -> Result<Option<String>> {
-    let snap = snapshot(repo)?;
-    if !snap.porcelain.trim().is_empty() {
-        return Ok(Some("primary checkout is dirty".into()));
-    }
-    if snap.branch != target_branch {
-        return Ok(Some(format!(
-            "primary branch is {}, not {target_branch}",
-            snap.branch
-        )));
-    }
-    if !is_ancestor(repo, base_sha, "HEAD")? {
-        return Ok(Some("base_sha is not an ancestor of primary HEAD".into()));
-    }
-    Ok(None)
 }
 
 fn primary_clean(repo: &Path) -> Result<bool> {

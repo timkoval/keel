@@ -565,7 +565,10 @@ fn cal_list(config: &Config, args: &[String]) -> Result<()> {
     );
     let entries = daemon_json(config, "GET", &path, None)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&entries).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).unwrap_or_default()
+        );
         return Ok(());
     }
     let Some(rows) = entries.as_array() else {
@@ -613,7 +616,10 @@ fn cal_show(config: &Config, args: &[String]) -> Result<()> {
         &format!("/v1/calendar/{}", url_encode(&args[0])),
         None,
     )?;
-    println!("{}", serde_json::to_string_pretty(&entry).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&entry).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -733,11 +739,21 @@ fn artifact_put(config: &Config, args: &[String]) -> Result<()> {
     let slug = positional[0].clone();
     let source = positional[1].clone();
     let mut body = json!({ "slug": slug });
-    if let Some(value) = title { body["title"] = json!(value); }
-    if let Some(value) = entry { body["entry"] = json!(value); }
-    if let Some(value) = sandbox { body["sandbox"] = json!(value); }
-    if let Some(value) = note { body["note"] = json!(value); }
-    if !items.is_empty() { body["items"] = json!(items); }
+    if let Some(value) = title {
+        body["title"] = json!(value);
+    }
+    if let Some(value) = entry {
+        body["entry"] = json!(value);
+    }
+    if let Some(value) = sandbox {
+        body["sandbox"] = json!(value);
+    }
+    if let Some(value) = note {
+        body["note"] = json!(value);
+    }
+    if !items.is_empty() {
+        body["items"] = json!(items);
+    }
     let mut temp: Option<std::path::PathBuf> = None;
     if source == "-" {
         let mut bytes = Vec::new();
@@ -804,7 +820,10 @@ fn artifact_list(config: &Config, args: &[String]) -> Result<()> {
     };
     let body = daemon_json(config, "GET", &path, None)?;
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&body).unwrap_or_default()
+        );
         return Ok(());
     }
     let items = body["artifacts"].as_array().cloned().unwrap_or_default();
@@ -827,11 +846,16 @@ fn artifact_list(config: &Config, args: &[String]) -> Result<()> {
 
 fn artifact_show(config: &Config, args: &[String]) -> Result<()> {
     if args.len() != 1 {
-        return Err(Error::Invalid("usage: keel artifact show ID_OR_SLUG".into()));
+        return Err(Error::Invalid(
+            "usage: keel artifact show ID_OR_SLUG".into(),
+        ));
     }
     let path = format!("/v1/artifacts/{}", url_encode(&args[0]));
     let body = daemon_json(config, "GET", &path, None)?;
-    println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&body).unwrap_or_default()
+    );
     Ok(())
 }
 
@@ -872,17 +896,22 @@ fn artifact_url(config: &Config, args: &[String]) -> Result<()> {
                 }
                 rev = Some(n);
             }
-            flag if flag.starts_with('-') => return Err(Error::Invalid(format!("unknown flag {flag}"))),
+            flag if flag.starts_with('-') => {
+                return Err(Error::Invalid(format!("unknown flag {flag}")))
+            }
             value => {
                 if key.is_some() {
-                    return Err(Error::Invalid("usage: keel artifact url ID_OR_SLUG [--rev N]".into()));
+                    return Err(Error::Invalid(
+                        "usage: keel artifact url ID_OR_SLUG [--rev N]".into(),
+                    ));
                 }
                 key = Some(value.to_string());
             }
         }
         index += 1;
     }
-    let key = key.ok_or_else(|| Error::Invalid("usage: keel artifact url ID_OR_SLUG [--rev N]".into()))?;
+    let key =
+        key.ok_or_else(|| Error::Invalid("usage: keel artifact url ID_OR_SLUG [--rev N]".into()))?;
     let value = daemon_json(
         config,
         "GET",
@@ -895,7 +924,9 @@ fn artifact_url(config: &Config, args: &[String]) -> Result<()> {
 
 fn artifact_open(config: &Config, args: &[String]) -> Result<()> {
     if args.len() != 1 {
-        return Err(Error::Invalid("usage: keel artifact open ID_OR_SLUG".into()));
+        return Err(Error::Invalid(
+            "usage: keel artifact open ID_OR_SLUG".into(),
+        ));
     }
     let value = daemon_json(
         config,
@@ -972,15 +1003,19 @@ fn artifact_import(config: &Config, args: &[String]) -> Result<()> {
         )
     })?;
     if sandbox != "strict" && sandbox != "interactive" {
-        return Err(Error::Invalid("--sandbox must be strict or interactive".into()));
+        return Err(Error::Invalid(
+            "--sandbox must be strict or interactive".into(),
+        ));
     }
     let root = fs::canonicalize(&dir)
         .map_err(|err| Error::Invalid(format!("artifact import dir {dir}: {err}")))?;
     if !root.is_dir() {
-        return Err(Error::Invalid(format!("{} is not a directory", root.display())));
+        return Err(Error::Invalid(format!(
+            "{} is not a directory",
+            root.display()
+        )));
     }
-    let mut entries = fs::read_dir(&root)?
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut entries = fs::read_dir(&root)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
     let mut imported = 0usize;
     let mut failed = 0usize;
@@ -1004,12 +1039,18 @@ fn artifact_import(config: &Config, args: &[String]) -> Result<()> {
         if !path.is_dir() {
             continue;
         }
-        let has_files = fs::read_dir(&path).map(|entries| {
-            entries.flatten().any(|entry| {
-                let p = entry.path();
-                p.is_file() || (p.is_dir() && fs::read_dir(&p).map(|mut d| d.next().is_some()).unwrap_or(false))
+        let has_files = fs::read_dir(&path)
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let p = entry.path();
+                    p.is_file()
+                        || (p.is_dir()
+                            && fs::read_dir(&p)
+                                .map(|mut d| d.next().is_some())
+                                .unwrap_or(false))
+                })
             })
-        }).unwrap_or(false);
+            .unwrap_or(false);
         if !has_files {
             println!("skip {name}: empty directory");
             continue;
@@ -1043,7 +1084,9 @@ fn artifact_import(config: &Config, args: &[String]) -> Result<()> {
     }
     println!("imported {imported}, failed {failed}");
     if failed > 0 {
-        return Err(Error::Invalid(format!("{failed} artifact directories failed to import")));
+        return Err(Error::Invalid(format!(
+            "{failed} artifact directories failed to import"
+        )));
     }
     Ok(())
 }
@@ -2189,8 +2232,8 @@ fn pair_cmd(config: &Config, args: &[String]) -> Result<()> {
         eprintln!("warning: [remote] enabled is false; the phone cannot connect yet");
     }
     let payload = crate::remote::pairing_json(config, &token);
-    let json = serde_json::to_string_pretty(&payload)
-        .map_err(|err| Error::Invalid(err.to_string()))?;
+    let json =
+        serde_json::to_string_pretty(&payload).map_err(|err| Error::Invalid(err.to_string()))?;
     if json_only {
         println!("{json}");
     } else {
@@ -2254,7 +2297,8 @@ fn pr_cmd(config: &Config, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-const PROJECT_USAGE: &str = "usage: keel project list | show NAME [--json] | check | set ID NAME|--clear";
+const PROJECT_USAGE: &str =
+    "usage: keel project list | show NAME [--json] | check | set ID NAME|--clear";
 
 /// Projects live in `<config>/projects/<name>.toml`. `check` reads the files
 /// here; `list`, `show`, and `set` ask the daemon, which owns the cards.
@@ -2264,8 +2308,16 @@ fn project_cmd(config: &Config, args: &[String]) -> Result<()> {
             let doc = daemon_json(config, "GET", "/v1/projects", None)?;
             for row in doc["projects"].as_array().into_iter().flatten() {
                 let counts = &row["counts"];
-                let mark = if row["file"].as_bool() == Some(true) { "" } else { " (no file)" };
-                let mark = if row["builtin"].as_bool() == Some(true) { " (built in)" } else { mark };
+                let mark = if row["file"].as_bool() == Some(true) {
+                    ""
+                } else {
+                    " (no file)"
+                };
+                let mark = if row["builtin"].as_bool() == Some(true) {
+                    " (built in)"
+                } else {
+                    mark
+                };
                 println!(
                     "{:<24} {:>3} open {:>3} pr {:>3} shipped  {}{}",
                     row["name"].as_str().unwrap_or(""),
@@ -2312,7 +2364,11 @@ fn project_cmd(config: &Config, args: &[String]) -> Result<()> {
             for known in &loaded.projects {
                 let problems = crate::project::check(known);
                 if problems.is_empty() {
-                    println!("ok    {} ({} components)", known.name, known.components.len());
+                    println!(
+                        "ok    {} ({} components)",
+                        known.name,
+                        known.components.len()
+                    );
                 } else {
                     bad = true;
                     println!("warn  {}", known.name);
@@ -2331,7 +2387,11 @@ fn project_cmd(config: &Config, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("set") if args.len() == 3 => {
-            let tag = if args[2] == "--clear" { String::new() } else { args[2].clone() };
+            let tag = if args[2] == "--clear" {
+                String::new()
+            } else {
+                args[2].clone()
+            };
             crate::state::normalize_project(&tag)?;
             let path = item_action_path(config, &args[1], "project")?;
             let body = json!({ "project": tag });
@@ -2362,7 +2422,11 @@ fn project_text(doc: &Value) -> String {
             .filter_map(|value| value.as_str().map(str::to_string))
             .collect()
     };
-    for (label, key) in [("owners", "owners"), ("repos", "repos"), ("runbooks", "runbooks")] {
+    for (label, key) in [
+        ("owners", "owners"),
+        ("repos", "repos"),
+        ("runbooks", "runbooks"),
+    ] {
         let values = list(key);
         if !values.is_empty() {
             out.push_str(&format!("{label}: {}\n", values.join(", ")));
@@ -2660,8 +2724,7 @@ fn admin_request(
         }
         if let Some(rest) = path_only.strip_prefix("/v1/reviews/") {
             let mut parts = rest.split('/');
-            if let (Some(item_id), Some(job_id), None) =
-                (parts.next(), parts.next(), parts.next())
+            if let (Some(item_id), Some(job_id), None) = (parts.next(), parts.next(), parts.next())
             {
                 if !item_id.is_empty() && !job_id.is_empty() {
                     return keel_wire::AdminRequest::Review {
@@ -2928,7 +2991,12 @@ mod tests {
     fn admin_request_maps_typed_read_paths_and_falls_back_to_route() {
         use keel_wire::AdminRequest;
         let list = admin_request("cli", "GET", "/v1/items?state=inbox", None);
-        assert_eq!(list, AdminRequest::List { state: Some("inbox".into()) });
+        assert_eq!(
+            list,
+            AdminRequest::List {
+                state: Some("inbox".into())
+            }
+        );
         let review = admin_request("cli", "GET", "/v1/reviews/k_1/j_2", None);
         assert_eq!(
             review,
@@ -2937,7 +3005,12 @@ mod tests {
                 job_id: "j_2".into()
             }
         );
-        let calendar = admin_request("cli", "GET", "/v1/calendar?from=2026-01-01&to=2026-01-02", None);
+        let calendar = admin_request(
+            "cli",
+            "GET",
+            "/v1/calendar?from=2026-01-01&to=2026-01-02",
+            None,
+        );
         assert_eq!(
             calendar,
             AdminRequest::Calendar {
@@ -2955,7 +3028,10 @@ mod tests {
         let _rm = Rm(root.clone());
         let (cfg, running) = boot_at(&root).unwrap();
         let err = dispatch(&cfg, &["restore".into(), "--from".into(), "--yes".into()]).unwrap_err();
-        assert!(err.to_string().contains("missing value for --from"), "{err}");
+        assert!(
+            err.to_string().contains("missing value for --from"),
+            "{err}"
+        );
         let id = create_ops_item(&cfg);
         let prefix = &id[..id.len() - 2];
         dispatch(&cfg, &["retry-needs".into(), prefix.into()]).unwrap_or_else(|err| {
@@ -2978,9 +3054,11 @@ mod tests {
         .unwrap();
         open(&cfg.db_path)
             .unwrap()
-            .query_row("SELECT id FROM items ORDER BY created_at DESC LIMIT 1", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT id FROM items ORDER BY created_at DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
             .unwrap()
     }
 
@@ -3081,11 +3159,7 @@ mod tests {
             &["cal".into(), "link".into(), id.clone(), item_id.clone()],
         )
         .unwrap();
-        dispatch(
-            &cfg,
-            &["cal".into(), "unlink".into(), id.clone(), item_id],
-        )
-        .unwrap();
+        dispatch(&cfg, &["cal".into(), "unlink".into(), id.clone(), item_id]).unwrap();
         dispatch(&cfg, &["cal".into(), "rm".into(), id]).unwrap();
         drop(running);
     }
@@ -3614,8 +3688,14 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            admin_exchange(&mut stream, "internal", "POST", "/v1/jobs/j_keep/accept", Some(b"{}"))
-                .unwrap()
+            admin_exchange(
+                &mut stream,
+                "internal",
+                "POST",
+                "/v1/jobs/j_keep/accept",
+                Some(b"{}"),
+            )
+            .unwrap()
         };
         assert_eq!(bare.status, 400, "{}", String::from_utf8_lossy(&bare.body));
         assert!(String::from_utf8_lossy(&bare.body).contains("cli only"));
@@ -3859,7 +3939,8 @@ mod tests {
         assert_eq!(crate::git::snapshot(&repo).unwrap().head, base);
         assert!(!crate::git::snapshot(&repo).unwrap().porcelain.is_empty());
         assert_eq!(state_of(&cfg, "k_dirty"), "awaiting_merge");
-        let integrate_sha: String = open(&cfg.db_path)
+        // A refused landing does not build integrate first.
+        let integrate_sha: Option<String> = open(&cfg.db_path)
             .unwrap()
             .query_row(
                 "SELECT integrate_sha FROM items WHERE id = 'k_dirty'",
@@ -3867,17 +3948,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            integrate_sha,
-            crate::git::rev_parse(&repo, "keel/k_dirty/integrate").unwrap()
-        );
+        assert_eq!(integrate_sha, None);
         fs::write(repo.join("README"), "one\n").unwrap();
         assert!(crate::git::snapshot(&repo).unwrap().porcelain.is_empty());
         dispatch(&cfg, &["merge".into(), "k_dirty".into()]).unwrap();
-        assert_eq!(
-            crate::git::rev_parse(&repo, "keel/k_dirty/integrate").unwrap(),
-            integrate_sha
-        );
         let primary = crate::git::snapshot(&repo).unwrap();
         assert!(primary.porcelain.is_empty(), "{}", primary.porcelain);
         assert_ne!(primary.head, base);
