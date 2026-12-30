@@ -224,7 +224,7 @@ fn draw_wide(frame: &mut Frame, area: Rect, app: &App, summary: &HomeSummary) {
 fn draw_medium(frame: &mut Frame, area: Rect, app: &App, summary: &HomeSummary) {
     let chunks = Layout::vertical([Constraint::Length(5), Constraint::Min(6)])
         .split(area);
-    draw_header_compact(frame, chunks[0], app, summary, false);
+    draw_header_compact(frame, chunks[0], app, summary);
     let body = Layout::horizontal([Constraint::Length(38), Constraint::Min(36)])
         .split(chunks[1]);
     draw_modes_pane(frame, body[0], app, summary);
@@ -234,7 +234,7 @@ fn draw_medium(frame: &mut Frame, area: Rect, app: &App, summary: &HomeSummary) 
 fn draw_compact(frame: &mut Frame, area: Rect, app: &App, summary: &HomeSummary) {
     let chunks = Layout::vertical([Constraint::Length(5), Constraint::Min(4)])
         .split(area);
-    draw_header_compact(frame, chunks[0], app, summary, true);
+    draw_header_compact(frame, chunks[0], app, summary);
     let body_h = chunks[1].height;
     let modes_h = if body_h >= 10 { 8 } else { body_h / 2 };
     let body = Layout::vertical([
@@ -352,6 +352,9 @@ fn draw_header_wide(frame: &mut Frame, area: Rect, app: &App, summary: &HomeSumm
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if seasonal::screen_density(frame.area()) > 0 {
+        seasonal::paint_border_garland(frame.buffer_mut(), area, &app.seasonal);
+    }
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -399,7 +402,6 @@ fn draw_header_compact(
     area: Rect,
     app: &App,
     summary: &HomeSummary,
-    narrow: bool,
 ) {
     let block = Block::default()
         .title(Span::styled(
@@ -411,6 +413,9 @@ fn draw_header_compact(
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if seasonal::screen_density(frame.area()) > 0 {
+        seasonal::paint_border_garland(frame.buffer_mut(), area, &app.seasonal);
+    }
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -548,7 +553,8 @@ fn draw_modes_pane(frame: &mut Frame, area: Rect, app: &App, summary: &HomeSumma
     let density = seasonal::screen_density(frame.area());
     if density > 0 {
         if let Some(trailing) = seasonal::trailing_blank_rect(frame.buffer_mut(), inner) {
-            seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, None, density);
+            let avoid = seasonal::paint_grove(frame.buffer_mut(), trailing, &app.seasonal);
+            seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, avoid, density);
         }
     }
 }
@@ -576,6 +582,7 @@ fn draw_attention_pane(frame: &mut Frame, area: Rect, app: &App, summary: &HomeS
     let width = inner.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let error = matches!(app.home.sync, SyncStatus::Error(_));
+    let loading_initial = matches!(app.home.sync, SyncStatus::Loading) && !app.home.ever_loaded;
     if error {
         let message = match &app.home.sync {
             SyncStatus::Error(message) => message.clone(),
@@ -593,17 +600,15 @@ fn draw_attention_pane(frame: &mut Frame, area: Rect, app: &App, summary: &HomeS
                 clip("press r to reconnect", width),
                 Style::default().fg(Color::DarkGray),
             )));
-            frame.render_widget(Paragraph::new(lines), inner);
-            return;
         }
-    } else if matches!(app.home.sync, SyncStatus::Loading) && !app.home.ever_loaded {
+    } else if loading_initial {
         lines.push(Line::from(Span::styled(
             clip("· loading board from daemon…", width),
             Style::default().fg(Color::DarkGray),
         )));
-        frame.render_widget(Paragraph::new(lines), inner);
-        return;
-    } else if summary.attention_rows.is_empty() {
+    }
+    let show_empty = !loading_initial && !error && summary.attention_rows.is_empty();
+    if show_empty {
         if summary.total == 0 {
             lines.push(Line::from(Span::styled(
                 clip("· no cards yet — press i to file one", width),
@@ -625,12 +630,12 @@ fn draw_attention_pane(frame: &mut Frame, area: Rect, app: &App, summary: &HomeS
                 )));
             }
         }
-        frame.render_widget(Paragraph::new(lines), inner);
-    } else {
-        let error_rows = error;
-        let available = (inner.height as usize)
-            .saturating_sub(lines.len())
-            .max(usize::from(error_rows));
+    }
+    let show_rows = !loading_initial
+        && !summary.attention_rows.is_empty()
+        && (!error || app.home.ever_loaded);
+    if show_rows && lines.len() < inner.height as usize {
+        let available = (inner.height as usize).saturating_sub(lines.len());
         let selected = app.home.attention_cursor.min(summary.attention_rows.len() - 1);
         let show = summary.attention_rows.len().min(available);
         let start = if selected >= show { selected + 1 - show } else { 0 };
@@ -638,18 +643,16 @@ fn draw_attention_pane(frame: &mut Frame, area: Rect, app: &App, summary: &HomeS
             let active = focused && index == selected;
             lines.push(attention_row_line(row, width, active));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
     }
+    frame.render_widget(Paragraph::new(lines), inner);
     let density = seasonal::screen_density(frame.area());
     if density > 0 {
-        let trailing = seasonal::trailing_blank_rect(frame.buffer_mut(), inner);
-        let avoid = seasonal::paint_tree(frame.buffer_mut(), inner, &app.seasonal);
-        if let Some(trailing) = trailing {
+        if let Some(trailing) = seasonal::trailing_blank_rect(frame.buffer_mut(), inner) {
+            let avoid = seasonal::paint_snowman_corner(frame.buffer_mut(), trailing, &app.seasonal);
             seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, avoid, density);
         }
     }
 }
-
 fn attention_row_line(row: &Row, width: usize, active: bool) -> Line<'static> {
     let glyph = if row.mark == ' ' { '·' } else { row.mark };
     let marker = if active { "▌" } else { " " };

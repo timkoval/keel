@@ -61,7 +61,7 @@ Esc leaves the card for the list, or cancels the prompt. `M` does not open the m
 
 ### Seasonal visuals
 
-Between December 1 and January 7 the TUI paints a sparse, dim seasonal layer: a snowman in an empty board list or empty calendar agenda, a small evergreen tree in an unopened card pane, and light snow in trailing blank rows. Chat, Flash, Serial, prompts, confirmations, modes/help popups, and status bars stay clean. `*` toggles the layer for the current session. Configure it in `~/.config/keel/config.toml`:
+Between December 1 and January 7 the TUI paints a sparse, dim seasonal layer: a snowman in an empty board list or empty calendar agenda, a small evergreen tree in an unopened card pane, and light snow in trailing blank rows. On Home it adds a winter grove in the modes pane, a snowman in the trailing needs-you space, and a subtle garland along the header border. Chat, Flash, Serial, prompts, confirmations, modes/help popups, status bars, and Home content rows stay clean. `*` toggles the layer for the current session. Configure it in `~/.config/keel/config.toml`:
 
 ```toml
 [tui]

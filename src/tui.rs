@@ -6150,15 +6150,40 @@ mod tests {
         let mut changed = 0;
         for (index, (old, new)) in base.iter().zip(active.iter()).enumerate() {
             if old != new {
-                assert_eq!(old.0, " ", "seasonal paint replaced content at {index}");
+                assert!(
+                    old.0 == " " || old.0 == "─",
+                    "seasonal paint replaced content at {index}: {:?}",
+                    old.0
+                );
                 changed += 1;
             }
         }
         assert!(changed > 0, "seasonal visuals did not paint on Home");
-        assert!(active.iter().any(|cell| cell.0 == "✦"), "tree missing on Home");
+        let home_text: String = active.iter().map(|cell| cell.0.as_str()).collect();
+        assert!(home_text.contains("═════") || home_text.contains("┴"), "grove missing on Home");
+        assert!(home_text.contains("___"), "snowman missing on Home");
+        assert!(active.iter().any(|cell| cell.0 == "✦"), "garland/star missing on Home");
         app.on_key(Key::Char('*'));
         assert!(!app.seasonal.active);
         assert!(app.message.contains("off"), "{}", app.message);
+    }
+
+    #[test]
+    fn home_compact_and_loading_still_fit_seasonal_motifs() {
+        let mut compact = home_sample_app();
+        compact.seasonal = seasonal::test_state(true, true, 42, 0);
+        let text = rendered_text(&mut compact, 60, 18);
+        assert!(text.contains("Board"), "{text}");
+        assert!(text.contains("HOME"), "{text}");
+        assert!(!text.contains("═════"), "grove should not paint over compact modes: {text}");
+        assert!(text.contains("✦") || text.contains("*") || text.contains("·"), "{text}");
+
+        let mut loading = self::app(Vec::new());
+        loading.view = View::Home;
+        loading.seasonal = seasonal::test_state(true, true, 42, 0);
+        let text = rendered_text(&mut loading, 120, 34);
+        assert!(text.contains("loading board"), "{text}");
+        assert!(text.contains("___"), "snowman should still paint below loading text: {text}");
     }
 
     #[test]
