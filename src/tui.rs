@@ -7,11 +7,13 @@
 mod calendar;
 mod chat;
 mod flash;
+mod seasonal;
 mod serial;
 
 use calendar::CalendarState;
 use chat::{CardChoice as ChatCardChoice, ChatState};
 use flash::{FlashAction, FlashView};
+use seasonal::SeasonalState;
 use serial::{SerialAction, SerialView};
 
 use std::io::{self, IsTerminal};
@@ -359,6 +361,7 @@ struct App {
     chat_error: Option<String>,
     flash: FlashView,
     serial: SerialView,
+    seasonal: SeasonalState,
     reopen_serial_after_flash: bool,
     config: Option<Config>,
     options: TuiOptions,
@@ -380,6 +383,16 @@ pub fn run(config: &Config, options: TuiOptions) -> Result<()> {
     let mut app = App::new();
     app.config = Some(config.clone());
     app.options = options.clone();
+    let no_color = std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty());
+    let dumb_term = std::env::var("TERM")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("dumb"));
+    app.seasonal = SeasonalState::from_config(
+        &config.tui,
+        crate::calendar::today(),
+        no_color,
+        dumb_term,
+        seasonal::session_seed(),
+    );
     let worker = RpcWorker::spawn(config.clone(), options);
     app.pending_rpc = 1;
     worker.send(RpcCmd::Reload);
@@ -403,6 +416,9 @@ fn event_loop(
             if enqueue_replying(app, worker, vec![effect], reply) {
                 return Ok(());
             }
+        }
+        if matches!(app.view, View::Board | View::Calendar) && app.modes.is_none() {
+            app.seasonal.advance(Instant::now());
         }
         terminal.draw(|frame| draw(frame, app))?;
         let wait = next_poll.saturating_duration_since(Instant::now());
@@ -588,7 +604,7 @@ fn draw_view(frame: &mut Frame, app: &mut App) {
     if app.view == View::Calendar {
         let area = frame.area();
         let chunks = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).split(area);
-        app.calendar.draw(frame, chunks[0]);
+        app.calendar.draw_with_seasonal(frame, chunks[0], &app.seasonal);
         frame.render_widget(
             Paragraph::new(app.calendar.status_line(chunks[1].width as usize)),
             chunks[1],
@@ -855,8 +871,32 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let (lines, scroll) = list_lines(app, inner.width as usize, inner.height as usize);
+    let used_rows = (lines.len() as u16).saturating_sub(scroll).min(inner.height);
     let paragraph = Paragraph::new(lines).scroll((scroll, 0));
     frame.render_widget(paragraph, inner);
+    let density = seasonal::screen_density(frame.area());
+    if density > 0 && !(app.rows.is_empty() && !app.query.is_empty()) {
+        if app.rows.is_empty() && app.query.is_empty() {
+            let below = Rect {
+                x: inner.x,
+                y: inner.y.saturating_add(1),
+                width: inner.width,
+                height: inner.height.saturating_sub(1),
+            };
+            if below.height > 0 {
+                let avoid = seasonal::paint_snowman(frame.buffer_mut(), below, &app.seasonal);
+                seasonal::paint_snow(frame.buffer_mut(), below, &app.seasonal, avoid, density);
+            }
+        } else if used_rows < inner.height {
+            let trailing = Rect {
+                x: inner.x,
+                y: inner.y + used_rows,
+                width: inner.width,
+                height: inner.height - used_rows,
+            };
+            seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, None, density);
+        }
+    }
 }
 
 fn list_lines(app: &App, width: usize, height: usize) -> (Vec<Line<'static>>, u16) {
@@ -1035,6 +1075,12 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
             let inner = block.inner(area);
             frame.render_widget(block, area);
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+            let density = seasonal::screen_density(frame.area());
+            if density > 0 {
+                if let Some(trailing) = seasonal::trailing_blank_rect(frame.buffer_mut(), inner) {
+                    seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, None, density);
+                }
+            }
             return;
         }
     }
@@ -1062,6 +1108,32 @@ fn draw_card(frame: &mut Frame, app: &mut App, area: Rect) {
     let scroll = section_scroll(app, pane.cursor, parts[1].height, line_count);
     let paragraph = Paragraph::new(pane.lines).scroll((scroll, 0));
     frame.render_widget(paragraph, parts[1]);
+    let density = seasonal::screen_density(frame.area());
+    if density > 0 {
+        if app.card.is_none() {
+            let below = Rect {
+                x: parts[1].x,
+                y: parts[1].y.saturating_add(1),
+                width: parts[1].width,
+                height: parts[1].height.saturating_sub(1),
+            };
+            if below.height > 0 {
+                let avoid = seasonal::paint_tree(frame.buffer_mut(), below, &app.seasonal);
+                seasonal::paint_snow(frame.buffer_mut(), below, &app.seasonal, avoid, density);
+            }
+        } else {
+            let used_rows = (line_count as u16).saturating_sub(scroll).min(parts[1].height);
+            if used_rows < parts[1].height {
+                let trailing = Rect {
+                    x: parts[1].x,
+                    y: parts[1].y + used_rows,
+                    width: parts[1].width,
+                    height: parts[1].height - used_rows,
+                };
+                seasonal::paint_snow(frame.buffer_mut(), trailing, &app.seasonal, None, density);
+            }
+        }
+    }
 }
 
 /// The project pane: what the file says, then where its cards stand on the board.
@@ -1923,6 +1995,7 @@ list
   /       search titles. enter keeps it, esc clears it
   f       all / needs you / plan review / feedback
   P       one project at a time, then quick, then all; the pane shows the project
+  *       toggle seasonal visuals
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
@@ -2342,6 +2415,7 @@ impl App {
             chat_error: None,
             flash: FlashView::default(),
             serial: SerialView::default(),
+            seasonal: SeasonalState::disabled(),
             reopen_serial_after_flash: false,
             config: None,
             options: TuiOptions::default(),
@@ -2389,6 +2463,15 @@ impl App {
         }
         self.view = View::Serial;
         vec![]
+    }
+
+    fn toggle_seasonal(&mut self) {
+        let on = self.seasonal.toggle();
+        self.message = if on {
+            "seasonal visuals on".into()
+        } else {
+            "seasonal visuals off".into()
+        };
     }
 
     fn can_open_modes(&self) -> bool {
@@ -2592,6 +2675,21 @@ impl App {
         if key == Key::Char('M') && self.can_open_modes() {
             self.open_modes();
             return vec![];
+        }
+        if key == Key::Char('*') {
+            if self.view == View::Board && matches!(self.mode, Mode::Normal) {
+                self.toggle_seasonal();
+                return vec![];
+            }
+            if self.view == View::Calendar && self.calendar.can_open_modes() {
+                let on = self.seasonal.toggle();
+                self.calendar.set_message(if on {
+                    "seasonal visuals on"
+                } else {
+                    "seasonal visuals off"
+                });
+                return vec![];
+            }
         }
         if self.view == View::Chat {
             return self.on_chat_key(key);
@@ -4293,6 +4391,7 @@ mod tests {
             artifacts: Default::default(),
             firmware: Default::default(),
             client: Default::default(),
+            tui: Default::default(),
         };
         let err = run(&config, TuiOptions::default()).unwrap_err();
         assert!(err.to_string().contains("tty"), "{err}");
@@ -5353,5 +5452,207 @@ mod tests {
         app.card.as_mut().unwrap().jobs = vec![job_row("j_no", false)];
         assert!(app.on_key(Key::Char('A')).is_empty());
         assert_eq!(app.message, "no job is ready to accept");
+    }
+
+    fn rendered_cells(app: &mut App, width: u16, height: u16) -> Vec<(String, Color, Color, Modifier)> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| (cell.symbol().to_string(), cell.fg, cell.bg, cell.modifier))
+            .collect()
+    }
+
+    fn rendered_text(app: &mut App, width: u16, height: u16) -> String {
+        let cells = rendered_cells(app, width, height);
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(&cells[(y * width + x) as usize].0);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn cell_at<'a>(
+        cells: &'a [(String, Color, Color, Modifier)],
+        width: u16,
+        x: u16,
+        y: u16,
+    ) -> &'a (String, Color, Color, Modifier) {
+        &cells[(y * width + x) as usize]
+    }
+
+    #[test]
+    fn seasonal_empty_board_draws_tree_and_snowman() {
+        let mut app = self::app(Vec::new());
+        app.seasonal = seasonal::test_state(true, true, 42, 0);
+        let text = rendered_text(&mut app, 100, 30);
+        assert!(text.contains("no cards"), "{text}");
+        assert!(text.contains("enter opens the card here"), "{text}");
+        assert!(text.contains('✦'), "tree missing: {text}");
+        assert!(text.contains("___"), "snowman missing: {text}");
+    }
+
+    #[test]
+    fn seasonal_populated_board_only_paints_blank_cells() {
+        let mut row = item("k_1", "inbox");
+        row.title = "KeepMe".into();
+        let mut app = self::app(vec![row]);
+        app.seasonal = seasonal::test_state(false, true, 42, 0);
+        let base = rendered_cells(&mut app, 100, 30);
+        let base_text = rendered_text(&mut app, 100, 30);
+        app.seasonal = seasonal::test_state(true, true, 42, 0);
+        let active = rendered_cells(&mut app, 100, 30);
+        assert!(base_text.contains("KeepMe"), "{base_text}");
+        let mut changed = 0;
+        for (index, (old, new)) in base.iter().zip(active.iter()).enumerate() {
+            if old != new {
+                assert_eq!(old.0, " ", "seasonal paint replaced content at cell {index}");
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "seasonal visuals did not paint anything");
+    }
+
+    #[test]
+    fn seasonal_popups_stay_clean() {
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        app.on_key(Key::Char('M'));
+        assert!(app.modes.is_some());
+        app.seasonal = seasonal::test_state(false, true, 42, 0);
+        let base = rendered_cells(&mut app, 100, 40);
+        app.seasonal = seasonal::test_state(true, true, 42, 0);
+        let active = rendered_cells(&mut app, 100, 40);
+        let popup = Rect { x: 14, y: 15, width: 72, height: 10 };
+        for y in popup.top()..popup.bottom() {
+            for x in popup.left()..popup.right() {
+                assert_eq!(
+                    cell_at(&base, 100, x, y),
+                    cell_at(&active, 100, x, y),
+                    "modes popup changed at {x},{y}"
+                );
+            }
+        }
+
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        app.on_key(Key::Char('?'));
+        app.seasonal = seasonal::test_state(false, true, 42, 0);
+        let base = rendered_cells(&mut app, 100, 40);
+        app.seasonal = seasonal::test_state(true, true, 42, 0);
+        let active = rendered_cells(&mut app, 100, 40);
+        let help_area = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(0),
+            Constraint::Length(1),
+        ])
+        .split(Rect::new(0, 0, 100, 40))[0];
+        let width = help_area.width.min(64);
+        let max_height = help_area.height.saturating_sub(4).max(6);
+        let height = (help_lines().len() as u16 + 2).min(max_height);
+        let x = help_area.x + help_area.width.saturating_sub(width) / 2;
+        let y = help_area.y + help_area.height.saturating_sub(height) / 2;
+        for yy in y..y + height {
+            for xx in x..x + width {
+                assert_eq!(
+                    cell_at(&base, 100, xx, yy),
+                    cell_at(&active, 100, xx, yy),
+                    "help popup changed at {xx},{yy}"
+                );
+            }
+        }
+
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        app.mode = Mode::Edit(Edit::Search);
+        app.seasonal = seasonal::test_state(false, true, 42, 0);
+        let base = rendered_cells(&mut app, 100, 30);
+        app.seasonal = seasonal::test_state(true, true, 42, 0);
+        let active = rendered_cells(&mut app, 100, 30);
+        let chunks = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(editor_height(&app)),
+            Constraint::Length(1),
+        ])
+        .split(Rect::new(0, 0, 100, 30));
+        let prompt = chunks[1];
+        for yy in prompt.top()..prompt.bottom() {
+            for xx in prompt.left()..prompt.right() {
+                assert_eq!(
+                    cell_at(&base, 100, xx, yy),
+                    cell_at(&active, 100, xx, yy),
+                    "prompt changed at {xx},{yy}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seasonal_narrow_terminal_and_clean_views() {
+        let mut app = self::app(Vec::new());
+        app.seasonal = seasonal::test_state(true, true, 42, 0);
+        let text = rendered_text(&mut app, 60, 18);
+        assert!(!text.contains("___"), "snowman should not fit: {text}");
+        assert!(!text.contains("/."), "tree should not fit: {text}");
+        let _ = rendered_text(&mut app, 40, 10);
+
+        for view in [View::Flash, View::Serial] {
+            let mut app = self::app(vec![item("k_1", "inbox")]);
+            app.view = view;
+            app.seasonal = seasonal::test_state(false, true, 42, 0);
+            let base = rendered_cells(&mut app, 100, 30);
+            app.seasonal = seasonal::test_state(true, true, 42, 0);
+            let active = rendered_cells(&mut app, 100, 30);
+            assert_eq!(base, active, "{view:?} should stay clean");
+        }
+
+        let mut calendar = self::app(Vec::new());
+        calendar.view = View::Calendar;
+        calendar.seasonal = seasonal::test_state(true, true, 42, 0);
+        let text = rendered_text(&mut calendar, 120, 30);
+        assert!(text.contains("nothing scheduled"), "{text}");
+        assert!(text.contains("___"), "calendar snowman missing: {text}");
+    }
+
+    #[test]
+    fn seasonal_toggle_only_in_normal_board_and_calendar() {
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        assert!(!app.seasonal.active);
+        app.on_key(Key::Char('*'));
+        assert!(app.seasonal.active);
+        assert!(app.message.contains("on"), "{}", app.message);
+        app.on_key(Key::Char('*'));
+        assert!(!app.seasonal.active);
+        assert!(app.message.contains("off"), "{}", app.message);
+
+        app.view = View::Calendar;
+        app.on_key(Key::Char('*'));
+        assert!(app.seasonal.active);
+        app.view = View::Board;
+
+        let mut editing = self::app(vec![item("k_1", "inbox")]);
+        editing.on_key(Key::Char('/'));
+        editing.on_key(Key::Char('*'));
+        assert!(!editing.seasonal.active);
+        assert!(editing.buffer.contains('*'), "{}", editing.buffer);
+
+        let mut chatting = self::app(vec![item("k_1", "inbox")]);
+        chatting.view = View::Chat;
+        chatting.chat = Some(chat::ChatState::test_state());
+        chatting.on_key(Key::Char('i'));
+        chatting.on_key(Key::Char('*'));
+        assert!(!chatting.seasonal.active);
+        assert!(chatting.chat.as_ref().unwrap().input_text().contains('*'));
+
+        let mut raw = self::app(vec![item("k_1", "inbox")]);
+        raw.view = View::Serial;
+        raw.on_key(Key::Char('s'));
+        raw.on_key(Key::Char('*'));
+        assert!(!raw.seasonal.active);
     }
 }

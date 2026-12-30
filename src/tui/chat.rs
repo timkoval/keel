@@ -1750,8 +1750,9 @@ mod tests {
             remote: Default::default(),
             one_click_envs: Default::default(),
             artifacts: Default::default(),
-        firmware: Default::default(),
-        client: Default::default(),
+            firmware: Default::default(),
+            client: Default::default(),
+            tui: Default::default(),
         };
         let err = worker::system_prompt(&config).unwrap_err();
         assert!(err.to_string().contains("missing-skill"), "{err}");
@@ -1940,8 +1941,9 @@ mod tests {
             remote: Default::default(),
             one_click_envs: Default::default(),
             artifacts: Default::default(),
-        firmware: Default::default(),
-        client: Default::default(),
+            firmware: Default::default(),
+            client: Default::default(),
+            tui: Default::default(),
         };
         let prompt = worker::system_prompt(&config).unwrap();
         assert!(prompt.contains("# Skill: ops-systems"), "{prompt}");

@@ -93,6 +93,8 @@ pub struct Config {
     pub firmware: FirmwareConfig,
     /// Client-side remote TUI / flash / serial defaults.
     pub client: ClientConfig,
+    /// Client-side TUI presentation settings.
+    pub tui: TuiConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +136,34 @@ impl Default for ClientConfig {
             esptool: None,
             target: None,
             reopen_monitor: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeasonalMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl Default for SeasonalMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TuiConfig {
+    pub seasonal: SeasonalMode,
+    pub seasonal_motion: bool,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            seasonal: SeasonalMode::Auto,
+            seasonal_motion: true,
         }
     }
 }
@@ -306,6 +336,7 @@ fn resolve(spec: Spec) -> Result<Config> {
     let mut artifacts = ArtifactsConfig::default();
     let mut firmware = FirmwareConfig::default();
     let mut client = ClientConfig::default();
+    let mut tui = TuiConfig::default();
     let mut work_root_raw = None;
     let mut teams_raw = None;
     if let Some(path) = file_path {
@@ -568,6 +599,21 @@ fn resolve(spec: Spec) -> Result<Config> {
                         _ => return Err(Error::Invalid("client.reopen_monitor must be true or false".into())),
                     };
                 }
+                for key in parsed.tui.keys() {
+                    if !matches!(key.as_str(), "seasonal" | "seasonal_motion") {
+                        return Err(Error::Invalid(format!("unknown tui.{key}")));
+                    }
+                }
+                if let Some(value) = parsed.tui.get("seasonal") {
+                    tui.seasonal = parse_seasonal_mode(value)?;
+                }
+                if let Some(value) = parsed.tui.get("seasonal_motion") {
+                    tui.seasonal_motion = match value.as_str() {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(Error::Invalid("tui.seasonal_motion must be true or false".into())),
+                    };
+                }
                 for key in parsed.remote.keys() {
                     if !matches!(
                         key.as_str(),
@@ -618,6 +664,9 @@ fn resolve(spec: Spec) -> Result<Config> {
         if let Some(token) = env_string("KEEL_REMOTE_TOKEN") {
             remote.token = Some(token);
         }
+    }
+    if let Some(value) = env_string("KEEL_SEASONAL") {
+        tui.seasonal = parse_seasonal_mode(&value)?;
     }
     if let Some(value) = spec.profile.as_deref() {
         profile = value.to_string();
@@ -734,6 +783,7 @@ fn resolve(spec: Spec) -> Result<Config> {
         artifacts,
         firmware,
         client,
+        tui,
     })
 }
 
@@ -894,6 +944,7 @@ struct ParsedConfig {
     firmware: BTreeMap<String, String>,
     firmware_targets: BTreeMap<String, BTreeMap<String, String>>,
     client: BTreeMap<String, String>,
+    tui: BTreeMap<String, String>,
 }
 
 /// Root keys stay flat. `[intake.<name>]` is a source. Other tables are ignored.
@@ -910,6 +961,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
     let mut firmware: BTreeMap<String, String> = BTreeMap::new();
     let mut firmware_targets: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut client: BTreeMap<String, String> = BTreeMap::new();
+    let mut tui: BTreeMap<String, String> = BTreeMap::new();
     let mut section = Section::Root;
     for (idx, raw) in text.lines().enumerate() {
         let line = strip_comment(raw).trim().to_string();
@@ -981,6 +1033,9 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
             }
             Section::Client => {
                 client.insert(key.to_string(), value);
+            }
+            Section::Tui => {
+                tui.insert(key.to_string(), value);
             }
         }
     }
@@ -1092,6 +1147,7 @@ fn parse_config(text: &str) -> Result<ParsedConfig> {
         firmware,
         firmware_targets,
         client,
+        tui,
     })
 }
 
@@ -1163,6 +1219,17 @@ fn parse_worker_adapter(value: &str) -> Result<String> {
     }
 }
 
+fn parse_seasonal_mode(value: &str) -> Result<SeasonalMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SeasonalMode::Auto),
+        "on" => Ok(SeasonalMode::On),
+        "off" => Ok(SeasonalMode::Off),
+        _ => Err(Error::Invalid(format!(
+            "tui.seasonal must be auto, on, or off, not {value:?}"
+        ))),
+    }
+}
+
 enum Section {
     Root,
     Intake(String),
@@ -1176,6 +1243,7 @@ enum Section {
     Firmware,
     FirmwareTarget(String),
     Client,
+    Tui,
     /// A table this binary does not read. Its keys are not root keys.
     Skip,
 }
@@ -1212,6 +1280,9 @@ fn parse_section(line: &str) -> Result<Section> {
     }
     if name == "client" {
         return Ok(Section::Client);
+    }
+    if name == "tui" {
+        return Ok(Section::Tui);
     }
     if let Some(rest) = name.strip_prefix("firmware.") {
         let ok = !rest.is_empty()
@@ -1358,6 +1429,7 @@ pub(crate) fn isolated(root: &std::path::Path, port: u16) -> Config {
         },
         firmware: FirmwareConfig::default(),
         client: ClientConfig::default(),
+        tui: TuiConfig::default(),
     }
 }
 
@@ -1509,6 +1581,57 @@ mod tests {
         let mut bad = spec("/home/op");
         bad.xdg_config_home = Some(dir.join("cfg"));
         assert!(resolve(bad).unwrap_err().to_string().contains("unknown client.http"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tui_seasonal_config_parses_defaults_and_env_override() {
+        struct EnvGuard(Option<String>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("KEEL_SEASONAL", value),
+                    None => std::env::remove_var("KEEL_SEASONAL"),
+                }
+            }
+        }
+        let _guard = EnvGuard(std::env::var("KEEL_SEASONAL").ok());
+        std::env::remove_var("KEEL_SEASONAL");
+        let dir = std::env::temp_dir().join(format!(
+            "keel-cfg-tui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("cfg/keel")).unwrap();
+        let path = dir.join("cfg/keel/config.toml");
+        let spec = || {
+            let mut spec = spec("/home/op");
+            spec.xdg_config_home = Some(dir.join("cfg"));
+            spec
+        };
+        let cfg = resolve(spec()).unwrap();
+        assert_eq!(cfg.tui.seasonal, SeasonalMode::Auto);
+        assert!(cfg.tui.seasonal_motion);
+
+        fs::write(&path, "[tui]\nseasonal = \"off\"\nseasonal_motion = false\n").unwrap();
+        let cfg = resolve(spec()).unwrap();
+        assert_eq!(cfg.tui.seasonal, SeasonalMode::Off);
+        assert!(!cfg.tui.seasonal_motion);
+
+        std::env::set_var("KEEL_SEASONAL", "on");
+        let cfg = resolve(spec()).unwrap();
+        assert_eq!(cfg.tui.seasonal, SeasonalMode::On);
+        std::env::remove_var("KEEL_SEASONAL");
+
+        fs::write(&path, "[tui]\nseasonal = \"maybe\"\n").unwrap();
+        assert!(resolve(spec()).unwrap_err().to_string().contains("tui.seasonal"));
+        fs::write(&path, "[tui]\nsparkle = true\n").unwrap();
+        assert!(resolve(spec()).unwrap_err().to_string().contains("unknown tui.sparkle"));
+        fs::write(&path, "[tui]\nseasonal_motion = \"yes\"\n").unwrap();
+        assert!(resolve(spec()).unwrap_err().to_string().contains("tui.seasonal_motion"));
         let _ = fs::remove_dir_all(&dir);
     }
 
