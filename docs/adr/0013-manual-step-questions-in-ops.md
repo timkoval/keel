@@ -53,6 +53,6 @@ whether the step is done. `retry_needs` clears the stored prepare/apply result d
 
 ## References
 
-- Commit: `39781b1` (PR #52, merged as `7819a3d`).
+- Commits: `39781b1` (PR #52, merged as `7819a3d`), `4c871ea` (PR #64, durable needs steps and `RetryNeeds`).
 - Code: `src/claim.rs` (`push_manual_step_guidance`, Prepare/Apply prompts).
 - Tests: claim prompt tests for both roles.

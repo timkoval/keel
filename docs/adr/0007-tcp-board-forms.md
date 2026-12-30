@@ -29,6 +29,8 @@ page. Those actions must work without exposing a general API to the tailnet.
   owner-only. The current exceptions are `note`, `message`, `answer`, `ask`,
   and `submit`, which do not check the surface. They are reachable over the
   socket by any local client that knows the route; MCP does not expose them.
+- Board form bodies normalize textarea line endings before parsing, so
+  browser CRLF posts match CLI input.
 - Teams and reply flows are file/outbox based: the daemon writes drafts or
   outbox files, marks stuck drafts, and does not call Teams. A person sends.
 - The board remains GET-only outside the listed form routes; there is no

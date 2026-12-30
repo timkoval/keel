@@ -52,7 +52,7 @@ form posts.
 
 ## References
 
-- Commit: `21fe31a` (PR #58, merged as `e55f44c`).
+- Commits: `21fe31a` (PR #58, merged as `e55f44c`), `ed158e2` (PR #67, typed hot admin reads).
 - Code: `keel-wire/src/lib.rs` (`AdminRequest`, `TAG_ADMIN`),
   `src/daemon.rs` (`handle_unix`, `frame_session`, `admin_response`),
   `src/cli.rs` (`admin_exchange`), `src/mcp.rs`, `src/claim.rs`, `src/http.rs`.
