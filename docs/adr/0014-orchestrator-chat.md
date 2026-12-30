@@ -75,8 +75,11 @@ views.
 ## References
 
 - Design doc: `~/agent-artifacts/shared/plans/keel-orchestrator-chat.md`.
-- Commits: `ad1cbbe` (PR #54, read-only chat), `1815814` (proposal bridge),
-  `0beb15b`, `ff1e9b3`, `d94773f` (proposal queue, preview, context).
+- Commits/PRs: `ad1cbbe` (PR #54, read-only chat), `1815814` (proposal bridge),
+  `0beb15b`, `ff1e9b3`, `d94773f` (PR #56, proposal queue/preview/context),
+  `35eee15` (PR #60, calendar reads, transcript resume, usage stats),
+  `f833278` (PR #65, skills and card autocomplete), `e6c34cc` (PR #75, blocking
+  bridge read), `c5d1a97` (PR #78, card references).
 - Code: `src/tui.rs` (`View`, `event_loop`), `src/tui/chat.rs`,
   `src/tui/chat/worker.rs`, `src/orchestrator_bridge.rs`, `src/mcp.rs`.
 - ADR 0001 (wire/surface boundary), ADR 0002 (thread model), ADR 0007

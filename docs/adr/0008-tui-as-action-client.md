@@ -16,9 +16,11 @@ search, list-width controls, and session recovery.
 
 - The TUI talks to the daemon over one long-lived wire session and never opens
   SQLite. It does not spawn workers itself.
-- `View` currently has `Board` and `Calendar` (`src/tui.rs`). The board is the
-  primary list/card view; the calendar is a separate view in
-  `src/tui/calendar.rs`.
+- `View` has `Board`, `Calendar`, `Chat`, `Flash`, and `Serial` (`src/tui.rs`).
+  The board is the primary list/card view; the calendar, chat, flasher, and
+  serial monitor are separate views (later ADRs 0014, 0019, and 0020). The `M`
+  modes menu is the shared switcher. The original ADR covered `Board` and
+  `Calendar` when the view set was first introduced.
 - Every mutation is an `Effect` mapped to a `keel_wire::Request`. Actions use
   explicit target IDs; card actions use the open card, list actions use the
   selected row.
@@ -44,9 +46,10 @@ search, list-width controls, and session recovery.
 
 ## References
 
-- Commits: `6ff3b1c` (PR #41, terminal board), `6d1c4dd` (PR #48, action
-  safety and card context), `31e3da7` (PR #49, calendar), `abfe06e` (PR #46,
-  accept-all), `cf06b85` (PR #51, TUI search and feedback rows).
+- Commits: `6ff3b1c` (PR #41, terminal board), `52a801f` (PR #43, list width),
+  `2667201` (PR #45, open-card refresh and planned jobs), `6d1c4dd` (PR #48,
+  action safety and card context), `31e3da7` (PR #49, calendar), `abfe06e`
+  (PR #46, accept-all), `cf06b85` (PR #51, TUI search and feedback rows).
 - Code: `src/tui.rs`, `src/tui/calendar.rs`, `src/calendar.rs`,
   `keel-wire/src/lib.rs`, `src/daemon.rs` (`handle_frame`, action routes).
 - Spec: "PR 13" and "Documents, URLs, and the design system" (TUI scope

@@ -26,6 +26,9 @@ non-code work.
   accepted.
 - `keel retry` is still the dirty-worktree recovery. Parallel implement leaves
   can share one card session and be claimed/run together.
+- A later leaf starts at the latest earlier accepted commit when that commit
+  fast-forwards the approved base, and the review diff starts there too. A
+  branch that already has its own commits stays where it is (PR #27).
 
 ## Consequences
 
@@ -37,7 +40,8 @@ non-code work.
 
 ## References
 
-- Commits: initial stack PR 12 (`0140db0` / `2a1a47d`, depth-2 jobs), `8437d83`
+- Commits: initial stack PR 12 (`0140db0` / `2a1a47d`, depth-2 jobs), `43de3ac`
+  (PR #27, start a later leaf at the accepted commit), `8437d83`
   (PR #31, job kind/tag/ask), `2615641` (PR #30, parallel leaves), `2667201`
   (PR #45, list planned jobs), `d96cf70` (PR #29, fixer passes).
 - Code: `src/state.rs` (`validate_plan_json`, `approve`, `parse_plan_job`,
