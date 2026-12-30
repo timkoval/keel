@@ -48,6 +48,7 @@ Status values:
 | [0030](0030-build-toolchain-version-and-ci.md) | Build toolchain, version identity, and CI gate | Accepted |
 | [0031](0031-macos-process-identity-and-host-support.md) | macOS process identity and host support | Accepted |
 | [0032](0032-card-filing-flow-and-worker-selection.md) | Card filing flow and per-action worker selection | Accepted |
+| [0033](0033-tui-home-screen.md) | TUI Home screen and launch page | Accepted |
 
 ## Merged PR coverage
 
@@ -87,7 +88,7 @@ v1 intent, but these areas no longer match the tree:
 | Teams | Not described | Message drafts, outbox files, stuck detection, reply targets | 0007 |
 | Calendar | Not described | Schema 15, added at wire v3; personal entries, links to Keel cards, TUI view, CLI | 0009 |
 | Intake | Not described | `[intake.*]` timed skill runs with adapter selection, checkpoint cursors, timeout, and session close | 0005, 0027, 0032 |
-| TUI | Basic list over the socket (PR 13) | Board/calendar/chat/flash/serial action client behind the `M` modes menu: confirmations, questions, permits, search, attention ordering, background RPC worker with keepalive, replay, session recovery | 0008, 0014, 0019, 0020, 0024, 0025 |
+| TUI | Basic list over the socket (PR 13) | Home launch page with logo/live summary/modes, plus board/calendar/chat/flash/serial action client behind the `M` modes menu: confirmations, questions, permits, search, attention ordering, background RPC worker with keepalive, replay, session recovery | 0008, 0014, 0019, 0020, 0024, 0025, 0033 |
 | Worker results | Shared result JSON | Per-id/role result files reset before each prompt; review verdict required; clean-failure retry | 0029 |
 | MCP | Eight worker/intake tools, no human verbs | Worker mode keeps those eight tools; orchestrator mode adds read-only board/card/review tools, opt-in calendar reads, and TUI-confirmed write proposals | 0007, 0014 |
 | Socket surface | CLI-only routes check `x-keel-surface: cli` | Admin frames carry `surface` (`cli`, `mcp`, `internal`); most routes guard on CLI; `note`, `message`, `answer`, `ask`, and `submit` remain socket-only exceptions | 0007, 0015 |

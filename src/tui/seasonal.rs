@@ -443,6 +443,7 @@ pub(crate) fn trailing_blank_rect(buf: &Buffer, area: Rect) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TuiStart;
     use ratatui::style::Modifier;
 
     fn snapshot(buf: &Buffer) -> Vec<(String, Color, Color, Modifier)> {
@@ -461,7 +462,7 @@ mod tests {
 
     #[test]
     fn date_window_and_config_resolution() {
-        let cfg_auto = TuiConfig { seasonal: SeasonalMode::Auto, seasonal_motion: true };
+        let cfg_auto = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::Auto, seasonal_motion: true };
         let date = |month, day| Date { year: 2026, month, day };
         assert!(!is_holiday_date(date(11, 30)));
         assert!(is_holiday_date(date(12, 1)));
@@ -472,18 +473,18 @@ mod tests {
         assert!(SeasonalState::from_config(&cfg_auto, date(12, 1), false, false, 1).active);
         assert!(!SeasonalState::from_config(&cfg_auto, date(12, 25), false, true, 1).active);
 
-        let cfg_on = TuiConfig { seasonal: SeasonalMode::On, seasonal_motion: false };
+        let cfg_on = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::On, seasonal_motion: false };
         let on = SeasonalState::from_config(&cfg_on, date(6, 1), true, false, 9);
         assert!(on.active);
         assert!(!on.motion);
         assert!(on.no_color);
-        let cfg_off = TuiConfig { seasonal: SeasonalMode::Off, seasonal_motion: true };
+        let cfg_off = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::Off, seasonal_motion: true };
         assert!(!SeasonalState::from_config(&cfg_off, date(12, 25), false, false, 9).active);
     }
 
     #[test]
     fn advance_toggle_and_screen_density() {
-        let cfg = TuiConfig { seasonal: SeasonalMode::On, seasonal_motion: true };
+        let cfg = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::On, seasonal_motion: true };
         let mut state = SeasonalState::from_config(&cfg, Date { year: 2026, month: 12, day: 25 }, false, false, 7);
         let start = Instant::now();
         assert!(!state.advance(start));

@@ -21,7 +21,9 @@ keel open --board
 
 `keel url --board` prints the board on this host, `http://127.0.0.1:7431/board`. `keel --version` prints the package version, git SHA when built from a checkout, wire version, and schema version. `keel url ID` and `keel open ID` are the item card. A tailnet device cannot open `127.0.0.1`. Publishing the document port is a Tailscale Serve of that port. Serve forwards the whole port, so the only writes on it are the board's own forms (inbox, comment, approve, apply, reject, retry-needs, message, answer, drop, repo, resolve-pr, and job accept/fix/return).
 
-`keel tui` is the board in the terminal. The list is on the left and the card is on the right. It uses the same socket as the other commands. It does not open the database, and it does not open a browser. The web board is still there.
+`keel tui` opens on a **Home** page with the Keel logo, connection/profile and version info, live queue counts, the six modes, and the top `needs you` cards. The default startup page is Home; set `[tui] start = "board"` (or `KEEL_TUI_START=board`) to open the board directly. From Home, `j`/`k` or arrows move, `Enter` opens the selected mode or card, `1`–`6` jump to Board, Projects, Calendar, Orchestrator chat, Flash, or Serial, `Tab` switches between the modes and attention panes, `b`/`n` open the board with all/needs-you filters, `i` files a card, `r` refreshes, and `?` lists the keys. Press `H` from any normal mode to return Home; `M` opens the modes menu, where `7` or `0` also opens Home.
+
+After leaving Home, the board list is on the left and the card is on the right. It uses the same socket as the other commands. It does not open the database, and it does not open a browser. The web board is still there.
 
 The card has five sections: facts, plan, jobs, talk, and rest. Talk is the thread: comments to the agent, the agent's turns, and Teams messages. Rest is what is left after the plan: the original description, an ops note, and the diff. `?` lists the keys. A prompt appears at the bottom only while a key is asking for text. Ctrl-S sends that text.
 
@@ -48,8 +50,9 @@ The card has five sections: facts, plan, jobs, talk, and rest. Talk is the threa
 | `Ctrl-D` / `Ctrl-U` | Scroll down or up inside a tall card section |
 | `PgUp` / `PgDn` | Page through a card section |
 | `m`, then `y` or Enter | Merge locally. This key does not push. The daemon still opens the pull request |
-| `M` | Open the modes menu: Board, Projects, Calendar, Orchestrator chat, Flash, and Serial monitor. Use `j`/`k` or `1`–`6`, then Enter; `Esc` closes the menu |
-| `*` | Toggle seasonal visuals on or off for this TUI session (Board and Calendar normal mode) |
+| `M` | Open the modes menu: Board, Projects, Calendar, Orchestrator chat, Flash, Serial monitor, and Home. Use `j`/`k` or `1`–`7` (`0` also opens Home), then Enter; `Esc` closes the menu |
+| `H` | Return to Home from Board, Calendar, Chat, Flash, or Serial in normal/line mode |
+| `*` | Toggle seasonal visuals on or off for this TUI session (Home, Board, and Calendar normal mode) |
 | `g` / `V` | Open Orchestrator chat from the board / return from chat to the board. The modes menu also lists chat |
 | `P` | Shortcut for the next project scope; the Projects entry in the modes menu picks any project directly |
 | `q` | Quit |
@@ -62,11 +65,12 @@ Between December 1 and January 7 the TUI paints a sparse, dim seasonal layer: a 
 
 ```toml
 [tui]
-seasonal = "auto"        # "auto" (Dec 1–Jan 7) | "on" | "off"
-seasonal_motion = true   # false keeps static snow
+start = "home"            # "home" | "board"
+seasonal = "auto"         # "auto" (Dec 1–Jan 7) | "on" | "off"
+seasonal_motion = true    # false keeps static snow
 ```
 
-`KEEL_SEASONAL=auto|on|off` overrides `tui.seasonal`. `NO_COLOR` keeps the glyphs without decorative colors, and `TERM=dumb` disables seasonal rendering. Narrow terminals suppress the vignettes and reduce snow density.
+`KEEL_TUI_START=home|board` overrides `tui.start`. `KEEL_SEASONAL=auto|on|off` overrides `tui.seasonal`. `NO_COLOR` keeps the glyphs without decorative colors, and `TERM=dumb` disables seasonal rendering. Narrow terminals suppress the vignettes and reduce snow density. Home uses the same seasonal layer in its attention pane and stays clean in the header, popups, and prompts.
 
 ## Phone remote and OTA
 

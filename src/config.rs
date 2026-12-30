@@ -153,8 +153,16 @@ impl Default for SeasonalMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TuiStart {
+    #[default]
+    Home,
+    Board,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TuiConfig {
+    pub start: TuiStart,
     pub seasonal: SeasonalMode,
     pub seasonal_motion: bool,
 }
@@ -162,6 +170,7 @@ pub struct TuiConfig {
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
+            start: TuiStart::Home,
             seasonal: SeasonalMode::Auto,
             seasonal_motion: true,
         }
@@ -600,9 +609,12 @@ fn resolve(spec: Spec) -> Result<Config> {
                     };
                 }
                 for key in parsed.tui.keys() {
-                    if !matches!(key.as_str(), "seasonal" | "seasonal_motion") {
+                    if !matches!(key.as_str(), "start" | "seasonal" | "seasonal_motion") {
                         return Err(Error::Invalid(format!("unknown tui.{key}")));
                     }
+                }
+                if let Some(value) = parsed.tui.get("start") {
+                    tui.start = parse_tui_start(value)?;
                 }
                 if let Some(value) = parsed.tui.get("seasonal") {
                     tui.seasonal = parse_seasonal_mode(value)?;
@@ -667,6 +679,9 @@ fn resolve(spec: Spec) -> Result<Config> {
     }
     if let Some(value) = env_string("KEEL_SEASONAL") {
         tui.seasonal = parse_seasonal_mode(&value)?;
+    }
+    if let Some(value) = env_string("KEEL_TUI_START") {
+        tui.start = parse_tui_start(&value)?;
     }
     if let Some(value) = spec.profile.as_deref() {
         profile = value.to_string();
@@ -1230,6 +1245,16 @@ fn parse_seasonal_mode(value: &str) -> Result<SeasonalMode> {
     }
 }
 
+fn parse_tui_start(value: &str) -> Result<TuiStart> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "home" => Ok(TuiStart::Home),
+        "board" => Ok(TuiStart::Board),
+        _ => Err(Error::Invalid(format!(
+            "tui.start must be home or board, not {value:?}"
+        ))),
+    }
+}
+
 enum Section {
     Root,
     Intake(String),
@@ -1586,17 +1611,19 @@ mod tests {
 
     #[test]
     fn tui_seasonal_config_parses_defaults_and_env_override() {
-        struct EnvGuard(Option<String>);
+        struct EnvGuard(&'static str, Option<String>);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
-                match &self.0 {
-                    Some(value) => std::env::set_var("KEEL_SEASONAL", value),
-                    None => std::env::remove_var("KEEL_SEASONAL"),
+                match &self.1 {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
                 }
             }
         }
-        let _guard = EnvGuard(std::env::var("KEEL_SEASONAL").ok());
+        let _seasonal_guard = EnvGuard("KEEL_SEASONAL", std::env::var("KEEL_SEASONAL").ok());
+        let _start_guard = EnvGuard("KEEL_TUI_START", std::env::var("KEEL_TUI_START").ok());
         std::env::remove_var("KEEL_SEASONAL");
+        std::env::remove_var("KEEL_TUI_START");
         let dir = std::env::temp_dir().join(format!(
             "keel-cfg-tui-{}-{}",
             std::process::id(),
@@ -1613,18 +1640,30 @@ mod tests {
             spec
         };
         let cfg = resolve(spec()).unwrap();
+        assert_eq!(cfg.tui.start, TuiStart::Home);
         assert_eq!(cfg.tui.seasonal, SeasonalMode::Auto);
         assert!(cfg.tui.seasonal_motion);
 
-        fs::write(&path, "[tui]\nseasonal = \"off\"\nseasonal_motion = false\n").unwrap();
+        fs::write(
+            &path,
+            "[tui]\nstart = \"board\"\nseasonal = \"off\"\nseasonal_motion = false\n",
+        )
+        .unwrap();
         let cfg = resolve(spec()).unwrap();
+        assert_eq!(cfg.tui.start, TuiStart::Board);
         assert_eq!(cfg.tui.seasonal, SeasonalMode::Off);
         assert!(!cfg.tui.seasonal_motion);
 
         std::env::set_var("KEEL_SEASONAL", "on");
+        std::env::set_var("KEEL_TUI_START", "home");
         let cfg = resolve(spec()).unwrap();
         assert_eq!(cfg.tui.seasonal, SeasonalMode::On);
+        assert_eq!(cfg.tui.start, TuiStart::Home);
         std::env::remove_var("KEEL_SEASONAL");
+        std::env::remove_var("KEEL_TUI_START");
+
+        fs::write(&path, "[tui]\nstart = \"sideways\"\n").unwrap();
+        assert!(resolve(spec()).unwrap_err().to_string().contains("tui.start"));
 
         fs::write(&path, "[tui]\nseasonal = \"maybe\"\n").unwrap();
         assert!(resolve(spec()).unwrap_err().to_string().contains("tui.seasonal"));
