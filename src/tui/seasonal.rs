@@ -30,6 +30,24 @@ const SNOWMAN_ART: [&str; 6] = [
     r" ───────── ",
 ];
 
+const GROVE_ART: [&str; 7] = [
+    "           ✦           ",
+    "          /.\\          ",
+    "  ✦      /..*\\      ✦  ",
+    " /.\\    /.'..'\\    /.\\ ",
+    "/.*.\\  /.*..'.*\\  /.*.\\",
+    "  |       |||       |  ",
+    " ─┴─     ═════     ─┴─ ",
+];
+
+const SMALL_TREE_ART: [&str; 5] = [
+    "  ✦  ",
+    " /.\\ ",
+    "/.*.\\",
+    "  |  ",
+    " ─┴─ ",
+];
+
 #[derive(Clone, Debug)]
 pub(crate) struct SeasonalState {
     pub active: bool,
@@ -225,7 +243,8 @@ pub(crate) fn paint_snow(
 #[derive(Clone, Copy)]
 enum ArtPlacement {
     Center,
-    BottomRight,
+    BottomRight(u16),
+    BottomCenter(u16),
 }
 
 pub(crate) fn paint_tree(buf: &mut Buffer, area: Rect, state: &SeasonalState) -> Option<Rect> {
@@ -236,7 +255,7 @@ pub(crate) fn paint_tree(buf: &mut Buffer, area: Rect, state: &SeasonalState) ->
         (30, 12),
         state,
         tree_style,
-        ArtPlacement::BottomRight,
+        ArtPlacement::BottomRight(1),
         true,
     )
 }
@@ -254,13 +273,56 @@ pub(crate) fn paint_snowman(buf: &mut Buffer, area: Rect, state: &SeasonalState)
     )
 }
 
+pub(crate) fn paint_snowman_corner(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &SeasonalState,
+) -> Option<Rect> {
+    paint_art(
+        buf,
+        area,
+        &SNOWMAN_ART,
+        (18, 6),
+        state,
+        snowman_style,
+        ArtPlacement::BottomRight(1),
+        false,
+    )
+}
+
+pub(crate) fn paint_grove(buf: &mut Buffer, area: Rect, state: &SeasonalState) -> Option<Rect> {
+    if area.width >= 28 && area.height >= 7 {
+        paint_art(
+            buf,
+            area,
+            &GROVE_ART,
+            (28, 7),
+            state,
+            tree_style,
+            ArtPlacement::BottomCenter(0),
+            false,
+        )
+    } else {
+        paint_art(
+            buf,
+            area,
+            &SMALL_TREE_ART,
+            (12, 5),
+            state,
+            tree_style,
+            ArtPlacement::BottomCenter(0),
+            false,
+        )
+    }
+}
+
 fn paint_art(
     buf: &mut Buffer,
     area: Rect,
     art: &[&str],
     min: (u16, u16),
     state: &SeasonalState,
-    style_for: fn(char, usize, bool) -> Option<Style>,
+    style_for: fn(char, usize, &SeasonalState) -> Option<Style>,
     placement: ArtPlacement,
     clip_to_blank: bool,
 ) -> Option<Rect> {
@@ -298,11 +360,19 @@ fn paint_art(
                 visible_top.checked_sub(min_row)?,
             )
         }
-        ArtPlacement::BottomRight => {
-            const MARGIN: u16 = 1;
-            let visible_right = area.right().checked_sub(1 + MARGIN)?;
-            let visible_bottom = area.bottom().checked_sub(1 + MARGIN)?;
+        ArtPlacement::BottomRight(margin) => {
+            let visible_right = area.right().checked_sub(1 + margin)?;
+            let visible_bottom = area.bottom().checked_sub(1 + margin)?;
             let visible_left = visible_right.checked_sub(visible_width - 1)?;
+            let visible_top = visible_bottom.checked_sub(visible_height - 1)?;
+            (
+                visible_left.checked_sub(min_col)?,
+                visible_top.checked_sub(min_row)?,
+            )
+        }
+        ArtPlacement::BottomCenter(margin) => {
+            let visible_left = area.x + (area.width - visible_width) / 2;
+            let visible_bottom = area.bottom().checked_sub(1 + margin)?;
             let visible_top = visible_bottom.checked_sub(visible_height - 1)?;
             (
                 visible_left.checked_sub(min_col)?,
@@ -344,7 +414,7 @@ fn paint_art(
             if clip_to_blank && !cell_blank(buf, cx, cy) {
                 continue;
             }
-            let style = style_for(ch, col, state.no_color).unwrap_or_default();
+            let style = style_for(ch, col, state).unwrap_or_default();
             if let Some(cell) = buf.cell_mut((cx, cy)) {
                 let mut encoded = [0u8; 4];
                 let symbol = ch.encode_utf8(&mut encoded);
@@ -379,9 +449,9 @@ pub(crate) fn union_rect(a: Rect, b: Rect) -> Rect {
     }
 }
 
-fn tree_style(ch: char, col: usize, no_color: bool) -> Option<Style> {
+fn tree_style(ch: char, col: usize, state: &SeasonalState) -> Option<Style> {
     let mut style = Style::default();
-    if no_color {
+    if state.no_color {
         if ch == '✦' {
             style = style.add_modifier(Modifier::BOLD);
         }
@@ -390,15 +460,23 @@ fn tree_style(ch: char, col: usize, no_color: bool) -> Option<Style> {
     match ch {
         '✦' => Some(style.fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         '/' | '\\' | '.' | '\'' => Some(style.fg(Color::Green)),
-        '*' => Some(style.fg(if col % 2 == 0 { Color::Red } else { Color::Cyan })),
-        '|' | '═' => Some(style.fg(Color::DarkGray)),
+        '*' => {
+            let phase = (state.tick / 3) as usize + col;
+            let color = match phase % 3 {
+                0 => Color::Red,
+                1 => Color::Cyan,
+                _ => Color::Yellow,
+            };
+            Some(style.fg(color))
+        }
+        '|' | '═' | '┴' | '─' => Some(style.fg(Color::DarkGray)),
         _ => None,
     }
 }
 
-fn snowman_style(ch: char, _col: usize, no_color: bool) -> Option<Style> {
+fn snowman_style(ch: char, _col: usize, state: &SeasonalState) -> Option<Style> {
     let style = Style::default();
-    if no_color {
+    if state.no_color {
         return Some(style);
     }
     match ch {
@@ -406,6 +484,56 @@ fn snowman_style(ch: char, _col: usize, no_color: bool) -> Option<Style> {
         '·' | ':' => Some(style.fg(Color::Cyan)),
         '_' | '|' | '─' => Some(style.fg(Color::DarkGray)),
         _ => None,
+    }
+}
+
+pub(crate) fn paint_border_garland(buf: &mut Buffer, area: Rect, state: &SeasonalState) {
+    if !state.active || area.width < 8 || area.height == 0 {
+        return;
+    }
+    let y = area.top();
+    let left = area.left();
+    let right = area.right();
+    let phase = (state.tick / 3) as usize;
+    let mut x = left.saturating_add(3);
+    let mut index = 0usize;
+    while x < right.saturating_sub(1) {
+        if buf[(x, y)].symbol() == "─" {
+            let (glyph, color, bold) = match (index + phase) % 3 {
+                0 => ("✦", Color::Yellow, true),
+                1 => ("*", Color::Red, false),
+                _ => ("*", Color::Cyan, false),
+            };
+            let mut style = Style::default();
+            if state.no_color {
+                style = style.add_modifier(if bold { Modifier::BOLD } else { Modifier::DIM });
+            } else {
+                style = style.fg(color).add_modifier(if bold { Modifier::BOLD } else { Modifier::DIM });
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol(glyph);
+                cell.set_style(style);
+            }
+            for nx in [x.saturating_sub(1), x.saturating_add(1)] {
+                if nx <= left || nx >= right {
+                    continue;
+                }
+                if buf[(nx, y)].symbol() == "─" {
+                    let mut dot = Style::default().add_modifier(Modifier::DIM);
+                    if !state.no_color {
+                        dot = dot.fg(Color::Green);
+                    }
+                    if let Some(cell) = buf.cell_mut((nx, y)) {
+                        cell.set_symbol("·");
+                        cell.set_style(dot);
+                    }
+                }
+            }
+            index += 1;
+            x = x.saturating_add(6);
+        } else {
+            x = x.saturating_add(1);
+        }
     }
 }
 
@@ -443,6 +571,7 @@ pub(crate) fn trailing_blank_rect(buf: &Buffer, area: Rect) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TuiStart;
     use ratatui::style::Modifier;
 
     fn snapshot(buf: &Buffer) -> Vec<(String, Color, Color, Modifier)> {
@@ -461,7 +590,7 @@ mod tests {
 
     #[test]
     fn date_window_and_config_resolution() {
-        let cfg_auto = TuiConfig { seasonal: SeasonalMode::Auto, seasonal_motion: true };
+        let cfg_auto = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::Auto, seasonal_motion: true };
         let date = |month, day| Date { year: 2026, month, day };
         assert!(!is_holiday_date(date(11, 30)));
         assert!(is_holiday_date(date(12, 1)));
@@ -472,18 +601,18 @@ mod tests {
         assert!(SeasonalState::from_config(&cfg_auto, date(12, 1), false, false, 1).active);
         assert!(!SeasonalState::from_config(&cfg_auto, date(12, 25), false, true, 1).active);
 
-        let cfg_on = TuiConfig { seasonal: SeasonalMode::On, seasonal_motion: false };
+        let cfg_on = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::On, seasonal_motion: false };
         let on = SeasonalState::from_config(&cfg_on, date(6, 1), true, false, 9);
         assert!(on.active);
         assert!(!on.motion);
         assert!(on.no_color);
-        let cfg_off = TuiConfig { seasonal: SeasonalMode::Off, seasonal_motion: true };
+        let cfg_off = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::Off, seasonal_motion: true };
         assert!(!SeasonalState::from_config(&cfg_off, date(12, 25), false, false, 9).active);
     }
 
     #[test]
     fn advance_toggle_and_screen_density() {
-        let cfg = TuiConfig { seasonal: SeasonalMode::On, seasonal_motion: true };
+        let cfg = TuiConfig { start: TuiStart::Home, seasonal: SeasonalMode::On, seasonal_motion: true };
         let mut state = SeasonalState::from_config(&cfg, Date { year: 2026, month: 12, day: 25 }, false, false, 7);
         let start = Instant::now();
         assert!(!state.advance(start));
@@ -607,6 +736,82 @@ mod tests {
         assert_eq!((clipped.width, clipped.height), (9, 7));
         assert_eq!(occupied[(74, 19)].symbol(), "#");
         assert!(occupied.content.iter().any(|cell| cell.symbol() == "✦"));
+    }
+
+    #[test]
+    fn grove_and_small_tree_render_at_expected_scale() {
+        let state = test_state(true, false, 7, 0);
+        for line in GROVE_ART {
+            assert_eq!(line.chars().count(), 23, "{line:?}");
+        }
+        for line in SMALL_TREE_ART {
+            assert_eq!(line.chars().count(), 5, "{line:?}");
+        }
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let grove = paint_grove(&mut buf, area, &state).unwrap();
+        assert_eq!((grove.width, grove.height), (23, 7));
+        assert!(buf.content.iter().any(|cell| cell.symbol() == "┴"));
+        assert!(buf.content.iter().any(|cell| cell.symbol() == "✧") || buf.content.iter().any(|cell| cell.symbol() == "✦"));
+
+        let small_area = Rect::new(0, 0, 13, 6);
+        let mut buf = Buffer::empty(small_area);
+        let small = paint_grove(&mut buf, small_area, &state).unwrap();
+        assert_eq!((small.width, small.height), (5, 5));
+
+        let tiny = Rect::new(0, 0, 8, 4);
+        let mut buf = Buffer::empty(tiny);
+        assert!(paint_grove(&mut buf, tiny, &state).is_none());
+
+        let mut buf = Buffer::empty(area);
+        let snowman = paint_snowman_corner(&mut buf, area, &state).unwrap();
+        assert_eq!((snowman.width, snowman.height), (9, 6));
+        assert!(buf.content.iter().any(|cell| cell.symbol() == "─"));
+    }
+
+    #[test]
+    fn border_garland_only_touches_border_cells_and_respects_toggle() {
+        let area = Rect::new(0, 0, 40, 3);
+        let build = || {
+            let mut buf = Buffer::empty(area);
+            for x in area.left()..area.right() {
+                buf.cell_mut((x, 0)).unwrap().set_symbol("─");
+            }
+            for (offset, ch) in " keel ".chars().enumerate() {
+                buf.cell_mut((1 + offset as u16, 0)).unwrap().set_symbol(&ch.to_string());
+            }
+            buf.cell_mut((0, 0)).unwrap().set_symbol("╭");
+            buf.cell_mut((39, 0)).unwrap().set_symbol("╮");
+            buf.cell_mut((5, 1)).unwrap().set_symbol("x");
+            buf
+        };
+        let state = test_state(true, false, 7, 0);
+        let mut buf = build();
+        let before = snapshot(&buf);
+        paint_border_garland(&mut buf, area, &state);
+        assert_eq!(buf[(0, 0)].symbol(), "╭");
+        assert_eq!(buf[(39, 0)].symbol(), "╮");
+        for (offset, ch) in " keel ".chars().enumerate() {
+            assert_eq!(buf[(1 + offset as u16, 0)].symbol(), ch.to_string());
+        }
+        assert_eq!(buf[(5, 1)].symbol(), "x");
+        assert!(buf.content.iter().any(|cell| cell.symbol() == "✦" || cell.symbol() == "*"));
+        assert!(buf.content.iter().any(|cell| cell.symbol() == "·"));
+        // Only top-row border cells may change.
+        for (index, (old, new)) in before.iter().zip(snapshot(&buf).iter()).enumerate() {
+            if old != new {
+                assert!(index < 40, "changed non-border cell {index}");
+            }
+        }
+
+        let mut inactive = build();
+        let before = snapshot(&inactive);
+        paint_border_garland(&mut inactive, area, &test_state(false, false, 7, 0));
+        assert_eq!(snapshot(&inactive), before);
+
+        let mut twinkled = build();
+        paint_border_garland(&mut twinkled, area, &test_state(true, false, 7, 3));
+        assert_ne!(snapshot(&buf), snapshot(&twinkled));
     }
 
     #[test]

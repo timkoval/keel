@@ -7,12 +7,14 @@
 mod calendar;
 mod chat;
 mod flash;
+mod home;
 mod seasonal;
 mod serial;
 
 use calendar::CalendarState;
 use chat::{CardChoice as ChatCardChoice, ChatState};
 use flash::{FlashAction, FlashView};
+use home::{HomeFocus, HomeState, SyncStatus};
 use seasonal::SeasonalState;
 use serial::{SerialAction, SerialView};
 
@@ -57,6 +59,7 @@ enum Focus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
+    Home,
     Board,
     Calendar,
     Chat,
@@ -235,15 +238,17 @@ enum ModeChoice {
     Chat,
     Flash,
     Serial,
+    Home,
 }
 
-const MODE_ENTRIES: [(ModeChoice, &str, &str); 6] = [
+const MODE_ENTRIES: [(ModeChoice, &str, &str); 7] = [
     (ModeChoice::Board, "Board", "tasks and card view"),
     (ModeChoice::Projects, "Projects", "pick a project view"),
     (ModeChoice::Calendar, "Calendar", "month and agenda"),
     (ModeChoice::Chat, "Orchestrator chat", "discussion with the orchestrator"),
     (ModeChoice::Flash, "Flash", "firmware manifest and flashing"),
     (ModeChoice::Serial, "Serial monitor", "UART monitor"),
+    (ModeChoice::Home, "Home", "start page and live overview"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,6 +367,8 @@ struct App {
     flash: FlashView,
     serial: SerialView,
     seasonal: SeasonalState,
+    home: HomeState,
+    return_view: View,
     reopen_serial_after_flash: bool,
     config: Option<Config>,
     options: TuiOptions,
@@ -380,7 +387,7 @@ pub fn run(config: &Config, options: TuiOptions) -> Result<()> {
     if !io::stdout().is_terminal() {
         return Err(Error::Invalid("keel tui needs a tty".into()));
     }
-    let mut app = App::new();
+    let mut app = App::with_start(config.tui.start);
     app.config = Some(config.clone());
     app.options = options.clone();
     let no_color = std::env::var("NO_COLOR").is_ok_and(|value| !value.is_empty());
@@ -417,7 +424,9 @@ fn event_loop(
                 return Ok(());
             }
         }
-        if matches!(app.view, View::Board | View::Calendar) && app.modes.is_none() {
+        if matches!(app.view, View::Home | View::Board | View::Calendar)
+            && app.modes.is_none()
+        {
             app.seasonal.advance(Instant::now());
         }
         terminal.draw(|frame| draw(frame, app))?;
@@ -502,6 +511,8 @@ fn drain_rpc(app: &mut App, worker: &RpcWorker) {
                 let done = matches!(response, keel_wire::Response::Done { .. });
                 match response {
                     keel_wire::Response::Board(board) => {
+                        app.home.sync = SyncStatus::Connected;
+                        app.home.ever_loaded = true;
                         apply_board(app, board);
                         if let Some(id) = stale_open_card(app) {
                             worker.send(RpcCmd::Request {
@@ -532,7 +543,9 @@ fn drain_rpc(app: &mut App, worker: &RpcWorker) {
                 }
             }
             RpcEvent::Frame(Err(err)) => {
-                app.message = one_line(&err);
+                let message = one_line(&err);
+                app.message = message.clone();
+                app.home.sync = SyncStatus::Error(message);
             }
             RpcEvent::Idle => {
                 app.pending_rpc = app.pending_rpc.saturating_sub(1);
@@ -549,6 +562,29 @@ fn draw(frame: &mut Frame, app: &mut App) {
 }
 
 fn draw_view(frame: &mut Frame, app: &mut App) {
+    if app.view == View::Home {
+        let area = frame.area();
+        let editing = matches!(app.mode, Mode::Edit(_));
+        let prompt_h = if editing { editor_height(app) } else { 0 };
+        let chunks = Layout::vertical([
+            Constraint::Min(3),
+            Constraint::Length(prompt_h),
+            Constraint::Length(1),
+        ])
+        .split(area);
+        home::draw(frame, chunks[0], app);
+        if let Mode::Edit(edit) = &app.mode {
+            draw_prompt(frame, app, edit, chunks[1]);
+        }
+        if matches!(app.mode, Mode::Help) {
+            draw_help(frame, chunks[0], app.help_scroll);
+        }
+        frame.render_widget(
+            Paragraph::new(status_line(app, chunks[2].width as usize)),
+            chunks[2],
+        );
+        return;
+    }
     if app.view == View::Chat {
         if app.chat.is_none() && app.chat_error.is_none() {
             match app.config.clone().map(|cfg| ChatState::new(&cfg)) {
@@ -707,6 +743,7 @@ fn draw_modes(frame: &mut Frame, app: &App, panel: &ModesPanel) {
     let (title, width, entries, selected, hint) = match panel {
         ModesPanel::Main { selected } => {
             let current = match app.view {
+                View::Home => ModeChoice::Home,
                 View::Board if app.show_project => ModeChoice::Projects,
                 View::Board => ModeChoice::Board,
                 View::Calendar => ModeChoice::Calendar,
@@ -741,7 +778,7 @@ fn draw_modes(frame: &mut Frame, app: &App, panel: &ModesPanel) {
                 72u16,
                 entries,
                 *selected,
-                "j/k move · enter open · 1-6 jump · M/Esc close",
+                "j/k move · enter open · 1-7 jump · M/Esc close",
             )
         }
         ModesPanel::Projects { selected } => {
@@ -1934,6 +1971,45 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
     if app.view == View::Calendar {
         return app.calendar.status_line(width);
     }
+    if app.view == View::Home {
+        let mode = match &app.mode {
+            Mode::Normal => "HOME",
+            Mode::Confirm { .. } => "CONFIRM",
+            Mode::Help => "HELP",
+            Mode::Edit(_) => "EDIT",
+        };
+        let hints = match &app.mode {
+            Mode::Help => "j/k scroll  esc closes".to_string(),
+            Mode::Edit(_) => "ctrl-s  esc".to_string(),
+            Mode::Confirm { prompt, .. } => prompt.clone(),
+            Mode::Normal if width < 78 => {
+                "j/k · enter · 1-6 · tab · r · M · ? · q".to_string()
+            }
+            Mode::Normal => "j/k move  enter open  1-6 jump  tab attention  i file  r refresh  M modes  ? help  q quit".to_string(),
+        };
+        let bar = Style::default().bg(Color::DarkGray).fg(Color::White);
+        let hint_style = Style::default().bg(Color::DarkGray).fg(Color::Gray);
+        let mode_style = match &app.mode {
+            Mode::Confirm { .. } => Style::default().fg(Color::Yellow).add_modifier(Modifier::REVERSED),
+            Mode::Help => Style::default().add_modifier(Modifier::REVERSED),
+            Mode::Edit(_) | Mode::Normal => Style::default().fg(Color::Cyan).add_modifier(Modifier::REVERSED),
+        };
+        let mut spans = vec![Span::styled(format!(" {mode} "), mode_style)];
+        if let Some(host) = app.options.host_label() {
+            spans.push(Span::styled(
+                format!(" remote:{host} "),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        if app.message.is_empty() {
+            spans.push(Span::styled(format!(" {hints}"), hint_style));
+        } else {
+            spans.push(Span::styled(format!(" {}", clip(&app.message, 80)), bar));
+            spans.push(Span::styled(format!("  {hints}"), hint_style));
+        }
+        pad_line(&mut spans, width, bar);
+        return Line::from(spans);
+    }
     let mode = match &app.mode {
         Mode::Normal => match app.focus {
             Focus::List => "LIST",
@@ -1995,6 +2071,20 @@ fn status_line(app: &App, width: usize) -> Line<'static> {
 }
 
 const HELP: &str = "\
+home
+  j k     move in modes or needs you
+  enter   open the selected mode or card
+  1-6     jump to Board, Projects, Calendar, Orchestrator chat, Flash, Serial
+  tab     switch between modes and needs you (h/l also)
+  b n     board all / needs you
+  i       file a card
+  r       refresh or reconnect
+  H       return to home from any mode
+  M       modes menu (0 or 7 opens home)
+  *       toggle seasonal visuals
+  ?       this help
+  q       quit
+
 list
   j k     move
   enter   open the card in the pane
@@ -2006,7 +2096,7 @@ list
   a       approve a plan, or apply a ready dry-run
   x       reject a dry-run
   d       drop (the prompt shows the word)
-  M       modes menu: board, projects, calendar, orchestrator chat, flash, serial
+  M       modes menu: board, projects, calendar, orchestrator chat, flash, serial, home
   m       merge locally (asks first, nothing is pushed)
   y n A   permit
   1-9     one question
@@ -2380,6 +2470,14 @@ fn reset_answer(app: &mut App, parts: usize) {
 }
 
 impl App {
+    fn with_start(start: crate::config::TuiStart) -> Self {
+        let mut app = Self::new();
+        if matches!(start, crate::config::TuiStart::Home) {
+            app.view = View::Home;
+        }
+        app
+    }
+
     fn new() -> Self {
         Self {
             cache: BoardCache {
@@ -2423,6 +2521,8 @@ impl App {
             flash: FlashView::default(),
             serial: SerialView::default(),
             seasonal: SeasonalState::disabled(),
+            home: HomeState::new(),
+            return_view: View::Board,
             reopen_serial_after_flash: false,
             config: None,
             options: TuiOptions::default(),
@@ -2439,7 +2539,8 @@ impl App {
     }
 
     fn mode_allows_poll(&self) -> bool {
-        self.view == View::Board && matches!(self.mode, Mode::Normal | Mode::Help)
+        matches!(self.view, View::Home | View::Board)
+            && matches!(self.mode, Mode::Normal | Mode::Help)
     }
 
     fn open_calendar(&mut self) -> Vec<Effect> {
@@ -2460,6 +2561,9 @@ impl App {
         if let Some(config) = self.config.clone() {
             self.flash.ensure(&config, &self.options);
         }
+        if matches!(self.view, View::Home | View::Board) {
+            self.return_view = self.view;
+        }
         self.view = View::Flash;
         vec![]
     }
@@ -2467,6 +2571,9 @@ impl App {
     fn open_serial(&mut self) -> Vec<Effect> {
         if let Some(config) = self.config.clone() {
             self.serial.ensure(&config, &self.options);
+        }
+        if matches!(self.view, View::Home | View::Board) {
+            self.return_view = self.view;
         }
         self.view = View::Serial;
         vec![]
@@ -2483,6 +2590,7 @@ impl App {
 
     fn can_open_modes(&self) -> bool {
         match self.view {
+            View::Home => matches!(self.mode, Mode::Normal),
             View::Board => matches!(self.mode, Mode::Normal),
             View::Calendar => self.calendar.can_open_modes(),
             View::Chat => self.chat.as_ref().map_or(true, |chat| chat.can_open_modes()),
@@ -2493,6 +2601,7 @@ impl App {
 
     fn open_modes(&mut self) {
         let selected = match self.view {
+            View::Home => 6,
             View::Board if self.show_project => 1,
             View::Board => 0,
             View::Calendar => 2,
@@ -2542,6 +2651,161 @@ impl App {
             }
             ModeChoice::Flash => self.open_flash(),
             ModeChoice::Serial => self.open_serial(),
+            ModeChoice::Home => {
+                self.view = View::Home;
+                self.focus = Focus::List;
+                self.home.focus = HomeFocus::Modes;
+                vec![]
+            }
+        }
+    }
+
+    fn home_open_mode(&mut self, choice: ModeChoice) -> Vec<Effect> {
+        if choice == ModeChoice::Chat && self.options.remote() {
+            self.message = "chat is local-only in remote TUI".into();
+            return vec![];
+        }
+        self.select_mode(choice)
+    }
+
+    fn on_home_key(&mut self, key: Key) -> Vec<Effect> {
+        let attention_len = visible_rows(&self.cache, Filter::NeedsYou, "").len();
+        self.home.clamp_attention(attention_len);
+        match key {
+            Key::Up | Key::Char('k') => {
+                match self.home.focus {
+                    HomeFocus::Modes => {
+                        let max = MODE_ENTRIES.len().min(6).saturating_sub(1);
+                        self.home.mode_cursor = self.home.mode_cursor.min(max).saturating_sub(1);
+                    }
+                    HomeFocus::Attention => {
+                        self.home.attention_cursor = self.home.attention_cursor.saturating_sub(1);
+                    }
+                }
+                vec![]
+            }
+            Key::Down | Key::Char('j') => {
+                match self.home.focus {
+                    HomeFocus::Modes => {
+                        let max = MODE_ENTRIES.len().min(6).saturating_sub(1);
+                        self.home.mode_cursor = (self.home.mode_cursor + 1).min(max);
+                    }
+                    HomeFocus::Attention => {
+                        if attention_len > 0 {
+                            self.home.attention_cursor =
+                                (self.home.attention_cursor + 1).min(attention_len - 1);
+                        }
+                    }
+                }
+                vec![]
+            }
+            Key::Tab | Key::BackTab => {
+                if attention_len > 0 {
+                    self.home.focus = match self.home.focus {
+                        HomeFocus::Modes => HomeFocus::Attention,
+                        HomeFocus::Attention => HomeFocus::Modes,
+                    };
+                }
+                vec![]
+            }
+            Key::Char('h') | Key::Left => {
+                self.home.focus = HomeFocus::Modes;
+                vec![]
+            }
+            Key::Char('l') | Key::Right => {
+                if attention_len > 0 {
+                    self.home.focus = HomeFocus::Attention;
+                }
+                vec![]
+            }
+            Key::Enter | Key::Char('o') => match self.home.focus {
+                HomeFocus::Modes => {
+                    let index = self.home.mode_cursor.min(MODE_ENTRIES.len().min(6) - 1);
+                    let (choice, _, _) = MODE_ENTRIES[index];
+                    self.home_open_mode(choice)
+                }
+                HomeFocus::Attention => self.open_home_attention(),
+            },
+            Key::Char(ch @ ('1'..='6')) => {
+                let index = (ch as u8 - b'1') as usize;
+                if let Some((choice, _, _)) = MODE_ENTRIES.get(index).copied() {
+                    self.home_open_mode(choice)
+                } else {
+                    vec![]
+                }
+            }
+            Key::Char('b') => {
+                self.view = View::Board;
+                self.filter = Filter::All;
+                self.query.clear();
+                self.scope = None;
+                self.show_project = false;
+                self.focus = Focus::List;
+                self.refilter();
+                vec![Effect::Refresh]
+            }
+            Key::Char('n') => {
+                self.view = View::Board;
+                self.filter = Filter::NeedsYou;
+                self.query.clear();
+                self.scope = None;
+                self.show_project = false;
+                self.focus = Focus::List;
+                self.refilter();
+                vec![Effect::Refresh]
+            }
+            Key::Char('v') => self.open_calendar(),
+            Key::Char('g') => {
+                if self.options.remote() {
+                    self.message = "chat is local-only in remote TUI".into();
+                    vec![]
+                } else {
+                    self.view = View::Chat;
+                    vec![]
+                }
+            }
+            Key::Char('i') => {
+                self.mode = Mode::Edit(Edit::Inbox);
+                self.buffer.clear();
+                self.message.clear();
+                vec![]
+            }
+            Key::Char('r') => vec![Effect::Refresh],
+            Key::Char('?') => {
+                self.mode = Mode::Help;
+                self.help_scroll = 0;
+                vec![]
+            }
+            Key::Char('q') => vec![Effect::Quit],
+            Key::Esc => vec![],
+            _ => vec![],
+        }
+    }
+
+    fn open_home_attention(&mut self) -> Vec<Effect> {
+        let rows = visible_rows(&self.cache, Filter::NeedsYou, "");
+        if rows.is_empty() {
+            return vec![];
+        }
+        let row = rows[self.home.attention_cursor.min(rows.len() - 1)].clone();
+        self.view = View::Board;
+        self.filter = Filter::NeedsYou;
+        self.scope = None;
+        self.show_project = false;
+        self.query.clear();
+        self.refilter();
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|candidate| candidate.kind == row.kind && candidate.id == row.id)
+        {
+            self.selected = index;
+        }
+        if row.kind == Kind::Item {
+            self.open_card()
+        } else {
+            self.focus = Focus::List;
+            vec![]
         }
     }
 
@@ -2567,7 +2831,8 @@ impl App {
                         return vec![];
                     }
                     Key::Enter | Key::Char(' ') => selected,
-                    Key::Char(ch) if ('1'..='6').contains(&ch) => {
+                    Key::Char('0') => MODE_ENTRIES.len() - 1,
+                    Key::Char(ch) if ('1'..='7').contains(&ch) => {
                         (ch as u8 - b'1') as usize
                     }
                     _ => {
@@ -2629,7 +2894,7 @@ impl App {
         match self.flash.on_key(key) {
             FlashAction::None => vec![],
             FlashAction::Back => {
-                self.view = View::Board;
+                self.view = self.return_view;
                 vec![Effect::Refresh]
             }
             FlashAction::StartRun => {
@@ -2647,7 +2912,7 @@ impl App {
         match self.serial.on_key(key) {
             SerialAction::None => vec![],
             SerialAction::Back => {
-                self.view = View::Board;
+                self.view = self.return_view;
                 vec![Effect::Refresh]
             }
         }
@@ -2684,7 +2949,9 @@ impl App {
             return vec![];
         }
         if key == Key::Char('*') {
-            if self.view == View::Board && matches!(self.mode, Mode::Normal) {
+            if matches!(self.view, View::Home | View::Board)
+                && matches!(self.mode, Mode::Normal)
+            {
                 self.toggle_seasonal();
                 return vec![];
             }
@@ -2697,6 +2964,12 @@ impl App {
                 });
                 return vec![];
             }
+        }
+        if key == Key::Char('H') && self.view != View::Home && self.can_open_modes() {
+            self.view = View::Home;
+            self.mode = Mode::Normal;
+            self.home.focus = HomeFocus::Modes;
+            return vec![];
         }
         if self.view == View::Chat {
             return self.on_chat_key(key);
@@ -2736,6 +3009,7 @@ impl App {
             }
             Mode::Confirm { .. } => self.on_confirm(key),
             Mode::Edit(_) => self.on_edit(key),
+            Mode::Normal if self.view == View::Home => self.on_home_key(key),
             Mode::Normal => match self.focus {
                 Focus::List => self.on_list(key),
                 Focus::Card => self.on_card(key),
@@ -4993,7 +5267,8 @@ mod tests {
             "local only",
             "Flash",
             "Serial monitor",
-            "1-6 jump",
+            "Home",
+            "1-7 jump",
         ] {
             assert!(text.contains(expected), "missing {expected:?}:\n{text}");
         }
@@ -5661,5 +5936,261 @@ mod tests {
         raw.on_key(Key::Char('s'));
         raw.on_key(Key::Char('*'));
         assert!(!raw.seasonal.active);
+    }
+
+    fn home_sample_app() -> App {
+        let mut app = self::app(Vec::new());
+        app.view = View::Home;
+        app.home.sync = SyncStatus::Connected;
+        app.home.ever_loaded = true;
+        let mut conflict = sample_board_row("k_1", "merge_conflict");
+        conflict.title = "Fix merge on feature".into();
+        let mut merged = sample_board_row("k_2", "merged");
+        merged.title = "Ship project".into();
+        app.cache.items = vec![conflict, merged];
+        app.refilter();
+        app
+    }
+
+    #[test]
+    fn home_renders_logo_attention_counts_and_modes() {
+        let mut app = home_sample_app();
+        let text = rendered_text(&mut app, 120, 34);
+        for expected in [
+            "keel",
+            "╲╱",
+            "local queue · pipeline",
+            "connected · local (default)",
+            "needs you: 1",
+            "conflicts: 1",
+            "Fix merge on feature",
+            "1. Board",
+            "2. Projects",
+            "3. Calendar",
+            "4. Orchestrator chat",
+            "5. Flash",
+            "6. Serial monitor",
+            "HOME",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn home_layouts_render_without_panic_and_keep_logo_or_modes() {
+        for (width, height, expected) in [
+            (120, 34, "local queue · pipeline"),
+            (80, 24, "Board"),
+            (60, 18, "Board"),
+            (40, 10, "KEEL"),
+        ] {
+            let mut app = home_sample_app();
+            let text = rendered_text(&mut app, width, height);
+            assert!(text.contains(expected), "missing {expected:?} at {width}x{height}:\n{text}");
+            assert!(text.contains("HOME") || height < 10, "status missing at {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn home_loading_error_and_remote_states() {
+        let mut loading = self::app(Vec::new());
+        loading.view = View::Home;
+        let text = rendered_text(&mut loading, 120, 34);
+        assert!(text.contains("connecting"), "{text}");
+        assert!(text.contains("loading board"), "{text}");
+        assert!(text.contains("HOME"), "{text}");
+
+        let mut error = self::app(Vec::new());
+        error.view = View::Home;
+        error.home.sync = SyncStatus::Error("daemon is not connected".into());
+        let text = rendered_text(&mut error, 120, 34);
+        assert!(text.contains("offline"), "{text}");
+        assert!(text.contains("daemon is not connected"), "{text}");
+        assert!(text.contains("reconnect"), "{text}");
+        assert_eq!(error.on_key(Key::Char('r')), vec![Effect::Refresh]);
+
+        let mut remote = home_sample_app();
+        remote.options = TuiOptions {
+            wire: Some("tls://ai.tail6629e.ts.net:7432".into()),
+            token: Some("t".into()),
+            local: false,
+        };
+        let text = rendered_text(&mut remote, 120, 34);
+        assert!(text.contains("connected · remote:ai.tail6629e.ts.net"), "{text}");
+        assert!(text.contains("local only"), "{text}");
+        assert!(text.contains("remote queue · pipeline"), "{text}");
+        assert!(remote.on_key(Key::Char('4')).is_empty());
+        assert_eq!(remote.view, View::Home);
+        assert!(remote.message.contains("local-only"), "{}", remote.message);
+        assert!(remote.on_key(Key::Char('g')).is_empty());
+        assert_eq!(remote.view, View::Home);
+    }
+
+    #[test]
+    fn home_navigation_modes_attention_and_filing() {
+        let mut app = home_sample_app();
+        assert_eq!(app.home.focus, HomeFocus::Modes);
+        assert_eq!(app.home.mode_cursor, 0);
+        app.on_key(Key::Char('j'));
+        assert_eq!(app.home.mode_cursor, 1);
+        app.on_key(Key::Char('k'));
+        assert_eq!(app.home.mode_cursor, 0);
+        app.on_key(Key::Char('2'));
+        assert!(matches!(app.modes, Some(ModesPanel::Projects { .. })));
+        app.on_key(Key::Esc);
+        assert!(matches!(app.modes, Some(ModesPanel::Main { .. })));
+        app.on_key(Key::Char('M'));
+
+        let mut app = home_sample_app();
+        app.on_key(Key::Char('5'));
+        assert_eq!(app.view, View::Flash);
+        assert_eq!(app.on_key(Key::Esc), vec![Effect::Refresh]);
+        assert_eq!(app.view, View::Home);
+
+        let mut app = home_sample_app();
+        app.on_key(Key::Char('6'));
+        assert_eq!(app.view, View::Serial);
+        assert_eq!(app.on_key(Key::Esc), vec![Effect::Refresh]);
+        assert_eq!(app.view, View::Home);
+
+        let mut app = home_sample_app();
+        app.on_key(Key::Char('b'));
+        assert_eq!(app.view, View::Board);
+        assert_eq!(app.filter, Filter::All);
+        let _ = app.on_key(Key::Char('H'));
+        app.view = View::Home;
+        app.on_key(Key::Char('n'));
+        assert_eq!(app.view, View::Board);
+        assert_eq!(app.filter, Filter::NeedsYou);
+
+        let mut app = home_sample_app();
+        app.on_key(Key::Char('i'));
+        assert!(matches!(app.mode, Mode::Edit(Edit::Inbox)));
+        for ch in "new card".chars() {
+            app.on_key(Key::Char(ch));
+        }
+        let effects = app.on_key(Key::Submit);
+        assert!(matches!(effects.as_slice(), [Effect::Inbox { text }] if text == "new card"));
+
+        let mut app = home_sample_app();
+        app.on_key(Key::Tab);
+        assert_eq!(app.home.focus, HomeFocus::Attention);
+        let effects = app.on_key(Key::Enter);
+        assert_eq!(app.view, View::Board);
+        assert_eq!(app.focus, Focus::Card);
+        assert!(matches!(effects.as_slice(), [Effect::LoadCard { id }] if id == "k_1"));
+    }
+
+    #[test]
+    fn home_return_key_and_modes_entry() {
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        assert_eq!(app.view, View::Board);
+        app.on_key(Key::Char('H'));
+        assert_eq!(app.view, View::Home);
+        assert_eq!(app.home.focus, HomeFocus::Modes);
+
+        // M modes menu still maps 1-6 and adds 7/0 for Home.
+        app.on_key(Key::Char('M'));
+        app.on_key(Key::Char('1'));
+        assert_eq!(app.view, View::Board);
+        app.on_key(Key::Char('M'));
+        app.on_key(Key::Char('7'));
+        assert_eq!(app.view, View::Home);
+        app.on_key(Key::Char('M'));
+        app.on_key(Key::Char('0'));
+        assert_eq!(app.view, View::Home);
+
+        // H works from Calendar/Chat/Flash/Serial normal modes.
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        app.view = View::Calendar;
+        app.on_key(Key::Char('H'));
+        assert_eq!(app.view, View::Home);
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        app.view = View::Chat;
+        app.on_key(Key::Char('H'));
+        assert_eq!(app.view, View::Home);
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        app.view = View::Flash;
+        app.on_key(Key::Char('H'));
+        assert_eq!(app.view, View::Home);
+        let mut app = self::app(vec![item("k_1", "inbox")]);
+        app.view = View::Serial;
+        app.on_key(Key::Char('H'));
+        assert_eq!(app.view, View::Home);
+
+        // H stays literal while editing, chat typing, or serial raw mode.
+        let mut editing = self::app(vec![item("k_1", "inbox")]);
+        editing.mode = Mode::Edit(Edit::Search);
+        editing.on_key(Key::Char('H'));
+        assert_eq!(editing.view, View::Board);
+        assert!(editing.buffer.contains('H'));
+
+        let mut chatting = self::app(vec![item("k_1", "inbox")]);
+        chatting.view = View::Chat;
+        chatting.chat = Some(chat::ChatState::test_state());
+        chatting.on_key(Key::Char('i'));
+        chatting.on_key(Key::Char('H'));
+        assert_eq!(chatting.view, View::Chat);
+        assert!(chatting.chat.as_ref().unwrap().input_text().contains('H'));
+
+        let mut raw = self::app(vec![item("k_1", "inbox")]);
+        raw.view = View::Serial;
+        raw.on_key(Key::Char('s'));
+        raw.on_key(Key::Char('H'));
+        assert_eq!(raw.view, View::Serial);
+    }
+
+    #[test]
+    fn home_seasonal_paints_only_blank_cells_and_stays_in_home() {
+        let mut app = home_sample_app();
+        app.seasonal = seasonal::test_state(false, true, 42, 0);
+        let base = rendered_cells(&mut app, 120, 34);
+        app.seasonal = seasonal::test_state(true, true, 42, 0);
+        let active = rendered_cells(&mut app, 120, 34);
+        let mut changed = 0;
+        for (index, (old, new)) in base.iter().zip(active.iter()).enumerate() {
+            if old != new {
+                assert!(
+                    old.0 == " " || old.0 == "─",
+                    "seasonal paint replaced content at {index}: {:?}",
+                    old.0
+                );
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "seasonal visuals did not paint on Home");
+        let home_text: String = active.iter().map(|cell| cell.0.as_str()).collect();
+        assert!(home_text.contains("═════") || home_text.contains("┴"), "grove missing on Home");
+        assert!(home_text.contains("___"), "snowman missing on Home");
+        assert!(active.iter().any(|cell| cell.0 == "✦"), "garland/star missing on Home");
+        app.on_key(Key::Char('*'));
+        assert!(!app.seasonal.active);
+        assert!(app.message.contains("off"), "{}", app.message);
+    }
+
+    #[test]
+    fn home_compact_and_loading_still_fit_seasonal_motifs() {
+        let mut compact = home_sample_app();
+        compact.seasonal = seasonal::test_state(true, true, 42, 0);
+        let text = rendered_text(&mut compact, 60, 18);
+        assert!(text.contains("Board"), "{text}");
+        assert!(text.contains("HOME"), "{text}");
+        assert!(!text.contains("═════"), "grove should not paint over compact modes: {text}");
+        assert!(text.contains("✦") || text.contains("*") || text.contains("·"), "{text}");
+
+        let mut loading = self::app(Vec::new());
+        loading.view = View::Home;
+        loading.seasonal = seasonal::test_state(true, true, 42, 0);
+        let text = rendered_text(&mut loading, 120, 34);
+        assert!(text.contains("loading board"), "{text}");
+        assert!(text.contains("___"), "snowman should still paint below loading text: {text}");
+    }
+
+    #[test]
+    fn keel_tui_start_config_selects_home_or_board() {
+        let home = App::with_start(crate::config::TuiStart::Home);
+        assert_eq!(home.view, View::Home);
+        let board = App::with_start(crate::config::TuiStart::Board);
+        assert_eq!(board.view, View::Board);
     }
 }
